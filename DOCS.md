@@ -13,20 +13,21 @@ Complete API, architecture, and contract documentation covering every namespace,
 5. [`InfinityOfficialNetwork.Utilities.DnsServer.Models.RData`](#5-infinityofficialnetworkutilitiesdnsservermodelsrdata)
 6. [`InfinityOfficialNetwork.Utilities.DnsServer.Protocol`](#6-infinityofficialnetworkutilitiesdnsserverprotocol)
 7. [`InfinityOfficialNetwork.Utilities.DnsServer.Caching`](#7-infinityofficialnetworkutilitiesdnsservercaching)
-8. [`InfinityOfficialNetwork.Utilities.DnsServer.Transport`](#8-infinityofficialnetworkutilitiesdnsservertransport)
-9. [`InfinityOfficialNetwork.Utilities.DnsServer.Resolution`](#9-infinityofficialnetworkutilitiesdnsserverresolution)
-10. [`InfinityOfficialNetwork.Utilities.DnsServer.Hosting`](#10-infinityofficialnetworkutilitiesdnsserverhosting)
+8. [`InfinityOfficialNetwork.Utilities.DnsServer.Dnssec`](#8-infinityofficialnetworkutilitiesdnsserverdnssec)
+9. [`InfinityOfficialNetwork.Utilities.DnsServer.Transport`](#9-infinityofficialnetworkutilitiesdnsservertransport)
+10. [`InfinityOfficialNetwork.Utilities.DnsServer.Resolution`](#10-infinityofficialnetworkutilitiesdnsserverresolution)
+11. [`InfinityOfficialNetwork.Utilities.DnsServer.Hosting`](#11-infinityofficialnetworkutilitiesdnsserverhosting)
 
 ---
 
 ## 1. `InfinityOfficialNetwork.Utilities.DnsServer`
 
 ### `internal static class Program` (`Program.cs`)
-- **Purpose**: Application entry point configuring .NET 10 Generic Host DI, strict configuration precedence (`appsettings.json` < Environment Variables < CLI overrides), strict CLI flag parsing, scoped multi-line console logging, and DNS hosted services under NativeAOT.
+- **Purpose**: Application entry point configuring .NET 10 Generic Host DI, strict configuration precedence (`appsettings.json` < Environment Variables < CLI overrides), strict CLI flag parsing, scoped multi-line console logging, and DNS hosted services.
 - **Contract**: Validates CLI arguments and `DnsServerOptions` prior to socket binding. Emits lifecycle logs inside an explicit `Internal` (`Program.Main`) log scope. Returns exit code `0` on clean exit and `1` on CLI errors, validation errors, `SocketException (AccessDenied)`, or unhandled fatal host failures.
 - **Methods & Nested Types**:
   - `public static async Task<int> Main(string[] args)`:
-    - Parses CLI overrides via `TryParseCliOverrides`, filters custom flags (`FilterHostArgs`), initializes `Host.CreateApplicationBuilder`, inserts `AppContext.BaseDirectory/appsettings.json` *before* environment/CLI sources when it differs from `ContentRootPath/appsettings.json`, configures `SimpleConsole` (`IncludeScopes=true`, `Trace` under `DEBUG`, `Debug` under `-v`/`--verbose` in Release), registers `IValidateOptions<DnsServerOptions>`, singleton services (`IDnsRecordCache`, `IDnsTcpConnectionPool`, `IDnsRecursiveResolver`), and hosted services (`DnsServerHost`, `DnsServerTelemetryService`), logs startup configuration, and executes `await host.RunAsync()`.
+    - Parses CLI overrides via `TryParseCliOverrides`, filters custom flags (`FilterHostArgs`), initializes `Host.CreateApplicationBuilder`, inserts `AppContext.BaseDirectory/appsettings.json` *before* environment/CLI sources when it differs from `ContentRootPath/appsettings.json`, configures `SimpleConsole` (`IncludeScopes=true`, `Trace` under `DEBUG`, `Debug` under `-v`/`--verbose` in Release), registers `IValidateOptions<DnsServerOptions>`, singleton services (`IDnsRecordCache`, `IDnssecValidator`, `IDnsTcpConnectionPool`, `IDnsRecursiveResolver`), and hosted services (`DnsServerHost`, `DnsServerTelemetryService`, `DnsCacheScrubberService`), logs startup configuration (including `DnssecValidation`, `MaximizeNamespace`, `PriorityThreshold`, `ScrubberInterval`, `CacheStatsInterval`), and executes `await host.RunAsync()`.
     - **Params**: `args` (process CLI arguments). **Returns**: Exit code `0` or `1`.
   - `private sealed record CliOverrides(bool Verbose, string? Host, int? UdpPort, int? TcpPort, DnsResolutionMode? Mode, List<string>? UpstreamServers)`:
     - Immutable container holding parsed CLI overrides prior to options binding.
@@ -53,12 +54,12 @@ Complete API, architecture, and contract documentation covering every namespace,
   - `BindHost` (`string = "127.0.0.1"`), `UdpPort` (`int = 53`), `TcpPort` (`int = 53`), `ResolutionMode` (`DnsResolutionMode = RecursiveFromRoots`), `PredefinedUpstreamServers` (`List<string> = ["1.1.1.1:53", "8.8.8.8:53"]`).
   - Hedging & Limits: `EnableUpstreamHedging` (`true`), `UpstreamHedgingDelay` (`450ms`), `MaxConcurrentClientHandlers` (`4096`), `MaxConcurrentTcpConnections` (`1024`), `MaxInFlightQueriesPerTcpConnection` (`100`), `ServerTcpIdleTimeoutSeconds` (`120`, RFC 7828 range `5..6553`).
   - Upstream TCP Timeouts & Keep-Alive: `PerClientQueryBudget` (`25s`), `UpstreamQueryTimeout` (`2500ms`), `UpstreamConnectTimeout` (`1500ms`), `UpstreamIdleTimeout` (`2m`), `UpstreamKeepAliveInterval` (`25s`), `EndpointBackoffDuration` (`45s`), `EnableDsoKeepAliveProbe` (`true`), `EnableDummyKeepAliveQuery` (`true`), `DummyKeepAliveQueryInterval` (`20s`), `DummyKeepAliveQueryName` (`"."`), `DummyKeepAliveQueryType` (`"NS"`).
-  - Response & Cache Policies: `MinimalResponses` (`true`), `MaxResponseUdpSize` (`1232`), `MaxPositiveTtlSeconds` (`86400`), `MaxNegativeTtlSeconds` (`3600`), `MaxRecordCacheEntries` (`20000`), `MaxDelegationCacheEntries` (`10000`).
+  - Response, DNSSEC, Namespace & Cache Policies: `MinimalResponses` (`false` to allow namespace enrichment), `EnableDnssecValidation` (`true`), `DnssecClockSkewSeconds` (`300`), `MaximizeNamespaceResponses` (`true`), `NamespaceHarvestTimeout` (`1500ms`), `NamespaceHarvestTypes` (`["A", "AAAA", "NS", "MX", "TXT", "SOA", "CAA", "HTTPS"]`), `PriorityDomainRequestThreshold` (`10`), `PriorityRefreshLeadTimeSeconds` (`60`), `CacheScrubberIntervalSeconds` (`10`), `CacheStatsIntervalSeconds` (`60`), `MaxResponseUdpSize` (`1232`), `MaxPositiveTtlSeconds` (`86400`), `MaxNegativeTtlSeconds` (`3600`), `MaxRecordCacheEntries` (`20000`), `MaxDelegationCacheEntries` (`10000`).
   - Security & Diagnostics: `EnableSpecialUseLocalDomains` (`true`), `AllowPrivateNameserverIps` (`false`), `AllowLoopbackNameserverIps` (`false`), `TelemetryIntervalSeconds` (`30`), `Verbose` (`false`).
 
 ### `internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOptions>` (`Configuration/DnsServerOptionsValidator.cs`)
 - **Purpose**: Enforces configuration invariants before listener sockets bind.
-- **Contract**: Validates IP literals, port bounds (`1..65535`), non-hostname upstream IP endpoints, anti-self-loop rules (including IPv4-mapped IPv6 loopback normalization), positive/bounded timeouts, dummy keep-alive QNAME (`DnsNameUtil.ParseWireLabels`) & non-meta QTYPE (`DnsTypes.TryParseRecordType`), and cache capacities.
+- **Contract**: Validates IP literals, port bounds (`1..65535`), non-hostname upstream IP endpoints, anti-self-loop rules (including IPv4-mapped IPv6 loopback normalization), positive/bounded timeouts, dummy keep-alive QNAME (`DnsNameUtil.ParseWireLabels`) & non-meta QTYPE (`DnsTypes.TryParseRecordType`), DNSSEC clock skew (`0..86400`), namespace harvest types & timeout (`> 0`), priority domain request threshold (`>= 0`), scrubber/refresh/stats intervals (`>= 1`), and cache capacities.
 - **Methods**:
   - `public ValidateOptionsResult Validate(string? name, DnsServerOptions options)`: Runs all checks and aggregates failure descriptions into `ValidateOptionsResult`.
   - `public static bool TryParseUpstreamIpEndPoint(string raw, out IPEndPoint? endPoint)`: Parses bare IPs (default port `53`) or `IP:Port`/`[IPv6]:Port` strings while strictly rejecting hostnames and explicit port `0`.
@@ -96,9 +97,9 @@ Immutable data-transfer records representing parsed wire queries, headers, EDNS 
 - `EdnsInfo` (`Models/EdnsInfo.cs`): Parsed OPT pseudo-RR (`ExtendedRcode`, `Version`, `UdpPayloadSize`, `DnssecOk`, `KeepaliveTimeoutCs`, `KeepaliveRequested`, `OptionsSummary`).
 - `DnsQuestion` (`Models/DnsQuestion.cs`): `(string Name, ushort QType, ushort QClass)`.
 - `DnsQuerySpec` (`Models/DnsQuerySpec.cs`): Normalized query specification `(string DomainName, ushort QType, ushort QClass)`.
-- `IncomingDnsQuery` (`Models/IncomingDnsQuery.cs`): Decoded client request (`Id`, `Opcode`, `RecursionDesired`, `CheckingDisabled`, `Question`, `Edns`).
+- `IncomingDnsQuery` (`Models/IncomingDnsQuery.cs`): Decoded client request (`Id`, `Opcode`, `RecursionDesired`, `CheckingDisabled`, `Question`, `Edns`, `AuthenticData = false`).
 - `DnsResourceRecord` (`Models/DnsResourceRecord.cs`): Parsed RR (`Name`, `Type`, `RawClass`, `Ttl`, `RdLength`, `RData`, `RawRData`, `ParsedData = null`) enabling zero-reflection re-serialization.
-- `DnsMessage` (`Models/DnsMessage.cs`): Full message model (`Header`, `EffectiveResponseCode`, `EdnsInfo`, `Questions`, `Answers`, `Authorities`, `Additionals`) plus `public static DnsMessage CreateError(DnsQuestion? question, uint rcode)` synthesizing non-recursive error messages.
+- `DnsMessage` (`Models/DnsMessage.cs`): Full message model (`Header`, `EffectiveResponseCode`, `EdnsInfo`, `Questions`, `Answers`, `Authorities`, `Additionals`, `DnssecStatus = Indeterminate`), computed `IsAuthenticData` (`DnssecStatus == Secure`), plus `public static DnsMessage CreateError(DnsQuestion? question, uint rcode, DnssecStatus dnssecStatus = Indeterminate)` synthesizing non-recursive error messages.
 - `DnsQueryResult` (`Models/DnsQueryResult.cs`): Upstream TCP exchange result (`RemoteEndPoint`, `ReusedConnection`, `ByteCount`, `NegotiatedIdleTimeout`, `Message`).
 - `RecursiveResolutionResult` (`Models/RecursiveResolutionResult.cs`): Final resolver result (`Message`, `FromCache`, `Coalesced`, `FinalResponder`, `NetworkQueries`, `Elapsed`, `TraceSteps`).
 - `WireResponsePacket` (`Models/WireResponsePacket.cs`): Serialized outgoing response packet (`Bytes`, `Truncated`, `AnswerCount`, `AuthorityCount`, `AdditionalCount`).
@@ -115,11 +116,14 @@ Immutable data-transfer records representing parsed wire queries, headers, EDNS 
   - `TwoDomainRecordData(string First, string Second)` (`MINFO`, `RP`)
   - `PrefDomainRecordData(ushort Preference, string TargetDomain)` (`MX`, `AFSDB`, `RT`, `KX`)
   - `SrvRecordData(ushort Priority, ushort Weight, ushort Port, string Target)` (`SRV`)
-  - `NaptrRecordData(ushort Order, ushort Preference, byte[] Flags, byte[] Service, byte[] Regexp, string Replacement)` (`NAPTR`)
+  - `NaptrRecordData(ushort Order, ushort Preference, byte[] Flags, byte[] Services, byte[] Regexp, string Replacement)` (`NAPTR`)
   - `RrsigRecordData(byte[] Header18, string Signer, byte[] Signature)` (`RRSIG`)
   - `NsecRecordData(string NextDomain, byte[] TypeBitMaps)` (`NSEC`)
   - `SvcbRecordData(ushort Priority, string Target, byte[] SvcParams)` (`SVCB`/`HTTPS`)
   - `SoaRecordData(string MName, string RName, uint Serial, uint Refresh, uint Retry, uint Expire, uint Minimum)` (`SOA`)
+  - `DsRecordData(ushort KeyTag, byte Algorithm, byte DigestType, byte[] Digest)` (`DS`/`CDS`/`DLV`)
+  - `DnskeyRecordData(ushort Flags, byte Protocol, byte Algorithm, byte[] PublicKey, ushort ComputedKeyTag)` (`DNSKEY`/`CDNSKEY`)
+  - `Nsec3RecordData(byte HashAlgorithm, byte Flags, ushort Iterations, byte[] Salt, byte[] NextHashedOwnerName, byte[] TypeBitMaps)` (`NSEC3`)
 
 ---
 
@@ -139,18 +143,18 @@ Immutable data-transfer records representing parsed wire queries, headers, EDNS 
 - **Purpose**: Strict RFC-compliant binary DNS wire serializer/deserializer without external libraries.
 - **Contract**: Synchronous wire codec (zero `Span<T>` across `await`). Throws `InvalidDataException` on truncated headers, invalid query flags (`QR=1`, `TC=1`), forward compression pointers in queries, compression pointer loops/out-of-bounds jumps, misplaced/multiple `OPT` records, non-`.` OPT owners, mismatched upstream questions, or trailing query garbage. Enforces atomic RFC 2181 §9 RRSet inclusion in Answer, Authority, and Additional sections.
 - **Public & Private Methods**:
-  - `public static IncomingDnsQuery ParseIncomingQuery(ReadOnlySpan<byte> packet, ILogger? logger = null)`: Validates incoming client requests, enforces `QDCOUNT=1` & `AN=NS=0` for `Opcode=0`, parses OPT EDNS0 options, and checks packet boundaries.
+  - `public static IncomingDnsQuery ParseIncomingQuery(ReadOnlySpan<byte> packet, ILogger? logger = null)`: Validates incoming client requests, enforces `QDCOUNT=1` & `AN=NS=0` for `Opcode=0`, extracts client `AD`/`CD`/`RD` header bits, parses OPT EDNS0 options, and checks packet boundaries.
   - `private static void SkipRawResourceRecords(ReadOnlySpan<byte> packet, ref int offset, ushort count, bool rejectOpt, bool strictNoForwardPointers)`: Bounds-checks and advances past non-question query sections while optionally banning misplaced OPT RRs.
   - `public static byte[] BuildSimpleErrorResponse(ReadOnlySpan<byte> rawRequest, byte rcode)`: Emits a minimal 12-byte error packet preserving TxId, Opcode, RD, and CD flags with `QR=1` and `RA=1`.
-  - `public static WireResponsePacket BuildWireResponse(IncomingDnsQuery request, DnsMessage resolved, int maxBytes, int advertisedUdpPayloadSize, bool isTcp, int tcpKeepaliveSeconds, bool minimalResponses, ILogger? logger = null)`: Reserves EDNS0 OPT budget, writes `Answers`, `Authorities`, and `Additionals` grouped atomically per `(NormalizedName, Type, RawClass)` RRSet using `WriterCheckpoint` rollback on overflow (setting `TC=1` for Answer/Authority truncation), and stamps header flags.
-  - `private static bool ShouldIncludeRecordForClient(DnsResourceRecord rr, ushort clientQType, bool clientDnssecOk)`: Strips DNSSEC proof/key RRs unless `DO=1` or explicitly queried.
-  - `public static byte[] BuildTcpDnsQuery(ushort txId, DnsQuerySpec spec, bool recursionDesired, bool includeEdns, bool dnssecOk)`: Encodes an upstream DNS wire query (uncompressed question + optional EDNS0 OPT with `UdpPayloadSize=4096` and RFC 7828 empty `edns-tcp-keepalive` option).
+  - `public static WireResponsePacket BuildWireResponse(IncomingDnsQuery request, DnsMessage resolved, int maxBytes, int advertisedUdpPayloadSize, bool isTcp, int tcpKeepaliveSeconds, bool minimalResponses, ILogger? logger = null)`: Reserves EDNS0 OPT budget, writes `Answers`, `Authorities`, and `Additionals` grouped atomically per `(NormalizedName, Type, RawClass)` RRSet using `WriterCheckpoint` rollback on overflow (setting `TC=1` for Answer/Authority truncation), and stamps header flags including `AD` (`0x0020`) only when `resolved.IsAuthenticData && !isBadVers && (clientDnssecOk || request.AuthenticData)` per RFC 6840 §5.7–5.8.
+  - `private static bool ShouldIncludeRecordForClient(DnsResourceRecord rr, ushort clientQType, bool clientDnssecOk)`: Strips DNSSEC proof/key RRs (`RRSIG`, `NSEC`, `NSEC3`) unless `DO=1` or explicitly queried.
+  - `public static byte[] BuildTcpDnsQuery(ushort txId, DnsQuerySpec spec, bool recursionDesired, bool includeEdns, bool dnssecOk, bool checkingDisabled = false)`: Encodes an upstream DNS wire query (uncompressed question, optional `CD=1` header bit `0x0010`, and optional EDNS0 OPT with `UdpPayloadSize=4096` and RFC 7828 empty `edns-tcp-keepalive` option).
   - `public static byte[] EncodeDomainName(string domainName)`: Encodes normalized labels into RFC 1035 wire octets ending in `0x00`.
   - `public static DnsMessage ParseDnsResponse(ReadOnlySpan<byte> packet, ushort expectedTxId, DnsQuerySpec expectedQuestion, ILogger? logger = null)`: Validates `QR=1`, matching TxId, echoed Question equivalence (`NormalizeFqdn`, `QType`, `QClass`), reads Answer/Authority/Additional RRs, extracts single root-owned OPT info, and computes 12-bit extended RCODE.
-  - `private static List<DnsResourceRecord> ReadResourceRecords(ReadOnlySpan<byte> packet, ref int offset, int count, string sectionName, ILogger? logger)`: Decodes RRs sequentially and emits trace parse entries under `#if DEBUG`.
+  - `private static List<DnsResourceRecord> ReadResourceRecords(ReadOnlySpan<byte> packet, ref int offset, int count, string sectionName, ref EdnsInfo? ednsInfo, ILogger? logger)`: Decodes RRs sequentially and emits trace parse entries under `#if DEBUG`.
   - `private static EdnsInfo ParseOptRecord(ReadOnlySpan<byte> rdata, ushort udpPayloadSize, uint ttlField, bool strictClientChecks, ILogger? logger)`: Extracts EDNS version, extended RCODE, `DO` bit, and RFC 7828 `edns-tcp-keepalive` TLV (`code=11`, strict length validation `0` or `2`).
   - `private static string ReadDnsName(ReadOnlySpan<byte> packet, ref int offset, bool strictNoForwardPointers)`: Decodes label sequences and compression pointers (`0xC0`), enforcing max 128 jumps, max 255 wire length, zero forward-pointer exploits, and RFC 1035 label escaping (`b <= 0x20` escaped as `\DDD`).
-  - `private static (string Display, DnsRDataDetails? Structured) ParseRData(...)`: Parses known RDATA structures (`A`, `AAAA`, `NS`, `CNAME`, `PTR`, `DNAME`, `SOA`, `MX`, `TXT`, `SRV`, `CAA`, `DS`, `DNSKEY`, `RRSIG`, `NSEC`, `NSEC3`, `SVCB`, `HTTPS`, etc.) cleanly with typed `DnsRDataDetails` records for lossless compression re-encoding.
+  - `private static (string Display, DnsRDataDetails? Structured) ParseRData(...)`: Parses known RDATA structures (`A`, `AAAA`, `NS`, `CNAME`, `PTR`, `DNAME`, `SOA`, `MX`, `TXT`, `SRV`, `CAA`, `DS`/`CDS`/`DLV` into `DsRecordData`, `DNSKEY`/`CDNSKEY` into `DnskeyRecordData` with computed KeyTag, `RRSIG` into `RrsigRecordData`, `NSEC` into `NsecRecordData`, `NSEC3` into `Nsec3RecordData`, `SVCB`, `HTTPS`, etc.) cleanly with typed `DnsRDataDetails` records for lossless compression re-encoding and DNSSEC verification.
   - `private static string DecodeTypeBitMaps(ReadOnlySpan<byte> span)`: Decodes RFC 4034 §4.1.2 / 5155 window bitmaps into mnemonic names.
   - `private static string ReadCharacterString(ReadOnlySpan<byte> packet, ref int pos, int end)` & `ReadRawCharString(...)`: Parses single length-prefixed `<character-string>`.
   - `private static string EscapeDnsLabel(ReadOnlySpan<byte> labelBytes)`: Lowercases ASCII A-Z and escapes `.`, `\`, and bytes `<= 0x20` or `>= 0x7F` as `\DDD` (preserving space `\032`).
@@ -165,25 +169,100 @@ Immutable data-transfer records representing parsed wire queries, headers, EDNS 
 
 - `internal enum CredibilityRank` (`Caching/CredibilityRank.cs`): RFC 2181 §5.4.1 trust hierarchy (`AdditionalGlue=1`, `AuthorityGlue=2`, `AnswerDelegated=3`, `Authoritative=4`).
 - `internal enum CachedResultKind` (`Caching/CachedResultKind.cs`): Cache outcome enum (`Positive`, `NxDomain`, `NoData`).
-- `internal sealed record CachedRecordResult` (`Caching/CachedRecordResult.cs`): `(CachedResultKind Kind, bool IsCnameAlias, IReadOnlyList<DnsResourceRecord> Records, IReadOnlyList<DnsResourceRecord> AuthorityRecords)`.
+- `internal sealed record CachedRecordResult` (`Caching/CachedRecordResult.cs`): `(CachedResultKind Kind, bool IsCnameAlias, IReadOnlyList<DnsResourceRecord> Records, IReadOnlyList<DnsResourceRecord> AuthorityRecords, DnssecStatus DnssecStatus = DnssecStatus.Indeterminate)`.
 - `internal sealed record NsTarget` (`Caching/NsTarget.cs`): `(string HostName, uint Ttl, IReadOnlyList<IPAddress> GlueAddresses)`.
-- `internal sealed record DnsRecordCacheStats` (`Caching/DnsRecordCacheStats.cs`): `(int RecordEntries, int NxDomainEntries, int DelegationEntries)`.
-- `internal interface IDnsRecordCache` (`Caching/IDnsRecordCache.cs`): Contract for `TryGetEntry`, `StorePositive`, `StoreNegative`, `TryGetDelegation`, `StoreDelegation`, and `GetStats`.
+- `internal sealed record PriorityDomainRefreshTarget` (`Caching/PriorityDomainRefreshTarget.cs`): `(string Domain, ushort QType, ushort QClass, bool DnssecOk, long ExpiresAtTicks, long RemainingMs, long EffectiveTtlMs)`.
+- `internal sealed record DnsRecordCacheStats` (`Caching/DnsRecordCacheStats.cs`): `(int RecordEntries, int NxDomainEntries, int DelegationEntries, int ActiveCachedDomains = 0, int ActiveCacheEntries = 0, int PriorityDomainCount = 0, long TotalTrackedDomainRequests = 0)`.
+- `internal interface IDnsRecordCache` (`Caching/IDnsRecordCache.cs`): Contract for `TryGetEntry`, `StorePositive`, `StoreNegative`, `TryGetDelegation`, `StoreDelegation`, `RecordDomainRequest`, `GetNamespaceRecords`, `ScrubExpiredEntries`, `GetPriorityRefreshTargets`, `MarkPriorityRefreshAttempt`, `GetPriorityDomainsSnapshot`, and `GetStats`.
 - `internal sealed class DnsRecordCache : IDnsRecordCache` (`Caching/DnsRecordCache.cs`):
-  - **Purpose**: Thread-safe concurrent cache enforcing TTL countdown, RFC 2181 credibility protection, RFC 2308 negative SOA caching, DNSSEC `DO` isolation, and capacity eviction.
+  - **Purpose**: Thread-safe concurrent cache enforcing TTL countdown, RFC 2181 credibility protection, RFC 2308 negative SOA caching, DNSSEC `DO` & trust isolation (never caching `Bogus`), namespace RR collection, lifetime domain request tracking, Priority Domain List promotion (`> PriorityDomainRequestThreshold`), atomic scrubber sweeps, and capacity eviction.
   - **Methods & Nested Types**:
-    - `public DnsRecordCache(...)`: Initializes dependencies.
-    - `public bool TryGetEntry(string qname, ushort qtype, ushort qclass, bool dnssecOk, out CachedRecordResult? result)`: Checks domain-wide NXDOMAIN partition, exact RR/NODATA partition, and `CNAME` indirection partition, decrementing remaining TTLs on hits and pruning expired entries. Emits `LogDebug` diagnostics visible in both DEBUG and Release `-v`.
-    - `public void StorePositive(...)`: Computes uniform minimum TTL (rejecting MSB-negative/0 TTLs), guards higher-credibility existing records, triggers eviction when at capacity, and stores normalized RRs.
-    - `public void StoreNegative(...)`: Enforces RFC 2308 §5 SOA presence, clamps negative TTL to `min(SOA.TTL, SOA.Minimum, MaxNegativeTtlSeconds)`, and caches in NXDOMAIN or NODATA partitions.
-    - `public bool TryGetDelegation(string zoneCut, out List<NsTarget>? servers)` & `StoreDelegation(...)`: Manages zone cut NS delegation caching.
-    - `public DnsRecordCacheStats GetStats()`: Returns snapshot dictionary counts.
-    - `private void EvictExpiredOrOldest<TKey>(...)` & `private void EvictExpiredOrOldestDelegations(long now)`: Two-pass pruning (expired entries first, else oldest 10%).
-    - Private records: `CacheKey`, `DomainKey`, `CachedRecordEntry`, `CachedDelegationEntry`.
+    - `public DnsRecordCache(IOptions<DnsServerOptions> options, ILogger<DnsRecordCache> logger)`: Initializes dependencies.
+    - `public bool TryGetEntry(string qname, ushort qtype, ushort qclass, bool dnssecOk, out CachedRecordResult? result)`: Checks domain-wide NXDOMAIN partition, exact RR/NODATA partition, and `CNAME` indirection partition, decrementing remaining TTLs on hits, preserving `DnssecStatus`, and atomically compare-and-removing expired entries via `TryRemove(KeyValuePair<...>)` so post-expiration/pre-scrub queries miss cleanly and re-resolve live data.
+    - `public void StorePositive(string qname, ushort qtype, ushort qclass, bool dnssecOk, bool isCnameAlias, IReadOnlyList<DnsResourceRecord> records, IReadOnlyList<DnsResourceRecord> authorities, CredibilityRank credibility, DnssecStatus dnssecStatus = DnssecStatus.Indeterminate)`: Rejects `Bogus` entries, computes uniform minimum TTL (rejecting MSB-negative/0 TTLs), guards higher-credibility and `Secure`-over-`Indeterminate` existing records, triggers eviction when at capacity, and stores normalized RRs with `EffectiveTtlMs`.
+    - `public void StoreNegative(string qname, ushort qtype, ushort qclass, bool dnssecOk, bool isNxDomain, IReadOnlyList<DnsResourceRecord> authorities, DnssecStatus dnssecStatus = DnssecStatus.Indeterminate)`: Rejects `Bogus` entries, enforces RFC 2308 §5 SOA presence, clamps negative TTL to `min(SOA.TTL, SOA.Minimum, MaxNegativeTtlSeconds)`, and caches in NXDOMAIN or NODATA partitions.
+    - `public bool TryGetDelegation(string zoneCut, out List<NsTarget>? servers)` & `public void StoreDelegation(string zoneCut, IReadOnlyList<NsTarget> servers)`: Manages zone cut NS delegation caching with atomic compare-and-remove expiry.
+    - `public void RecordDomainRequest(string domainName, ushort qtype, ushort qclass, bool dnssecOk)`: Atomically increments lifetime request counter for `domainName`, tracks observed non-meta `(QType, QClass, DO)` signatures (`MaxObservedQueryTypesPerDomain = 24`), logs debug ticker count, and promotes once (`_priorityDomains.TryAdd`) when count strictly exceeds `PriorityDomainRequestThreshold` (default `10`).
+    - `public List<DnsResourceRecord> GetNamespaceRecords(string rootDomain, ushort qclass, bool includeDnssec)`: Collects all live positive RRs where `IsSubdomainOrEqual(entry.QName, rootNorm)`, deduplicating across `DO=0`/`DO=1` by highest credibility/`DO=1`, stripping DNSSEC meta types if `includeDnssec=false`, and ordering exact root records before subdomains.
+    - `public int ScrubExpiredEntries()`: Sweeps `_records`, `_nxDomains`, and `_delegations` using value-matched `TryRemove(KeyValuePair<...>)` and prunes stale `_priorityRefreshHistory` cooldown entries.
+    - `public IReadOnlyList<PriorityDomainRefreshTarget> GetPriorityRefreshTargets(int leadTimeSeconds)`: Returns priority-domain query tuples (observed + live cached exact RRs, defaulting to `A`) whose `ExpiresAtTicks - now <= leadTimeMs`, guarding against re-refreshing the same `ExpiresAtTicks` generation or re-triggering inside `ComputeCooldownMs` (`15s..30s`).
+    - `public void MarkPriorityRefreshAttempt(PriorityDomainRefreshTarget target, long nowTicks)`: Records `(target.ExpiresAtTicks, nowTicks)` into `_priorityRefreshHistory`.
+    - `public IReadOnlyList<string> GetPriorityDomainsSnapshot()`: Returns sorted list of priority domain FQDNs.
+    - `public DnsRecordCacheStats GetStats()`: Computes live non-expired `ActiveCachedDomains` and `ActiveCacheEntries` plus dictionary counts, `PriorityDomainCount`, and `TotalTrackedDomainRequests`.
+    - `private void EvictExpiredOrOldest<TKey>(...)` & `private void EvictExpiredOrOldestDelegations(long now)`: Two-pass atomic value-matched pruning (expired entries first, else oldest 10%).
+    - `private static long ComputeCooldownMs(long effectiveTtlMs)`: Clamps short-TTL refresh cooldown to `15_000..30_000ms`.
+    - `private static bool IsDnssecMetaType(ushort rrType)`: Matches `43`, `46`, `47`, `48`, `50`, `51`.
+    - Private records: `CacheKey`, `DomainKey`, `ObservedQueryKey`, `RefreshCooldownState`, `CachedRecordEntry`, `CachedDelegationEntry`.
 
 ---
 
-## 8. `InfinityOfficialNetwork.Utilities.DnsServer.Transport`
+## 8. `InfinityOfficialNetwork.Utilities.DnsServer.Dnssec`
+
+### `internal enum DnssecStatus` (`Dnssec/DnssecStatus.cs`)
+- **Purpose**: RFC 4033 §5 DNSSEC validation status classifying resolved messages and cached entries.
+- **Members**: `Indeterminate` (`0`), `Insecure` (`1`), `Secure` (`2`), `Bogus` (`3`).
+
+### `internal static class DnssecTrustAnchors` (`Dnssec/DnssecTrustAnchors.cs`)
+- **Purpose**: Anchors top-down DNSSEC verification at the DNS root (`"."`) without OS certificate installation.
+- **Properties**: `public static IReadOnlyList<DsRecordData> RootDsAnchors` containing IANA KSK-2017 (`KeyTag=20326`, Alg `8`, SHA-256) and KSK-2024 (`KeyTag=38696`, Alg `8`, SHA-256).
+
+### `internal static class DnssecCanonicalizer` (`Dnssec/DnssecCanonicalizer.cs`)
+- **Purpose**: Produces canonical uncompressed lowercase DNS wire octets, wildcard owner synthesis, sorted RRSet TBS data, NSEC/NSEC3 order/hash calculations, and RFC 1982 validity checks.
+- **Methods & Nested Types**:
+  - `public static byte[] EncodeCanonicalDomainName(string domainName)`: Uncompressed lowercase RFC 4034 §6.2 wire encoding ending in `0x00`.
+  - `public static bool TryBuildSignedOwnerWire(string ownerName, byte sigLabels, out byte[] canonicalOwnerWire)`: Handles exact matches and RFC 4034 §3.1.3 `*` wildcard synthesis when `sigLabels < labels.Length`.
+  - `public static byte[] BuildCanonicalRData(DnsResourceRecord rr)`: Re-encodes RFC 4034 §6.2 compressible/name-bearing structured RDATA in canonical lowercase uncompressed wire format.
+  - `public static bool TryBuildSignedData(IReadOnlyList<DnsResourceRecord> rrset, RrsigRecordData rrsig, out byte[] signedData)`: Sorts and deduplicates canonical RDATA lexicographically and prepends `RRSIG` fixed header + canonical `Signer` + RRSet entries with `OriginalTtl`.
+  - `public static bool IsWithinValidityWindow(RrsigRecordData rrsig, long utcNowSeconds, int clockSkewSeconds)`: RFC 1982 serial comparison across `[Inception - skew, Expiration + skew]`.
+  - `public static int CompareCanonicalDnsNames(string domainA, string domainB)`: RFC 4034 §6.1 rightmost-label-first lowercase canonical name comparator.
+  - `public static bool NsecCoversName(string owner, string nextDomain, string targetName)`: Circular linear/wrap-around `NSEC` interval coverage check.
+  - `public static bool TypeBitmapContains(ReadOnlySpan<byte> typeBitMaps, ushort rrType)`: RFC 4034/5155 bitmap window lookup.
+  - `public static byte[] ComputeNsec3Sha1Hash(string domainName, ReadOnlySpan<byte> salt, ushort iterations)`: Iterated SHA-1 `NSEC3` hash calculation (RFC 5155 §5).
+  - `public static bool TryDecodeBase32Hex(string base32Hex, out byte[] bytes)` & `public static string ToBase32Hex(ReadOnlySpan<byte> data)`: RFC 4648 Base32Hex codecs.
+  - `public static bool Nsec3CoversHash(ReadOnlySpan<byte> ownerHash, ReadOnlySpan<byte> nextHash, ReadOnlySpan<byte> targetHash)`: Circular 20-byte hash span check.
+  - `private sealed class CanonicalByteComparer : IComparer<byte[]>` (`Instance`, `Compare`).
+
+### `internal static class Ed25519Verifier` (`Dnssec/Ed25519Verifier.cs`)
+- **Purpose**: Pure first-party BCL RFC 8032 §5.1.7 Ed25519 verifier using `SHA512` and `BigInteger` twisted Edwards Curve25519 arithmetic to support DNSSEC Algorithm `15` (`ED25519`, RFC 8080) on .NET 10 without external packages or certificate stores.
+- **Methods & Nested Types**:
+  - `public static bool Verify(ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> message, ReadOnlySpan<byte> signature)`: Validates point decompression (`A`, `R`), canonical `0 <= S < L`, computes `k = SHA512(R || A || M) mod L`, and checks cofactor-cleared `[8]([S]B - R - [k]A) == Identity`.
+  - `private static ExtPoint BuildBasePoint()`, `TryDecompressPoint(...)`, `NegatePoint(...)`, `AddPoints(...)`, `DoublePoint(...)`, `ScalarMultiply(...)`, `Mod(...)`, `ModInverse(...)`.
+  - `private readonly record struct ExtPoint(BigInteger X, BigInteger Y, BigInteger Z, BigInteger T)`.
+
+### `internal static class DnssecCryptoVerifier` (`Dnssec/DnssecCryptoVerifier.cs`)
+- **Purpose**: Performs RFC 4034 cryptographic verification using first-party `System.Security.Cryptography` (`RSA`, `ECDsa`, `SHA1`, `SHA256`, `SHA384`) + `Ed25519Verifier`.
+- **Methods**:
+  - `public static bool IsSupportedSigningAlgorithm(byte algorithm)`: Supports algorithms `5`, `7`, `8`, `10` (`RSA`), `13`, `14` (`ECDSA P-256/P-384`), and `15` (`Ed25519`). Note: rare Algorithm `16` (`Ed448`) is handled via RFC 6840 §5.11 graceful unsupported-algorithm `Insecure` fallback.
+  - `public static bool IsSupportedDigestType(byte digestType)`: Supports `1` (SHA-1), `2` (SHA-256), `4` (SHA-384).
+  - `public static ushort ComputeKeyTag(ReadOnlySpan<byte> dnskeyRdata)`: RFC 4034 Appendix B key tag calculation.
+  - `public static bool VerifyDsMatchesDnskey(string zoneName, DnskeyRecordData dnskey, ReadOnlySpan<byte> rawDnskeyRdata, DsRecordData ds)`: Constant-time digest comparison (`CryptographicOperations.FixedTimeEquals`) over `canonicalOwner || DNSKEY_RDATA`.
+  - `public static bool VerifyRrsigSignature(DnskeyRecordData dnskey, byte algorithm, ReadOnlySpan<byte> signedData, ReadOnlySpan<byte> signature)`: Verifies Zone Key (`0x0100`), non-Revoked (`0x0080`), `Protocol == 3`, and delegates to `VerifyRsa`, `VerifyEcdsa`, or `Ed25519Verifier.Verify`.
+  - `private static bool VerifyRsa(...)`: Decodes RFC 3110 1-byte/3-byte exponent length + modulus into `RSAParameters` (`RSASignaturePadding.Pkcs1`).
+  - `private static bool VerifyEcdsa(...)`: Decodes raw RFC 6605 `X || Y` into `ECParameters` (`DSASignatureFormat.IeeeP1363FixedFieldConcatenation`).
+
+### `internal delegate Task<DnsMessage> DnssecRecordFetchAsync(...)` & `internal interface IDnssecValidator` (`Dnssec/IDnssecValidator.cs`)
+- **Purpose**: Abstraction decoupling cryptographic validation (`ValidateMessageAsync`, `ScrubExpiredZoneTrustStates`) from TCP-only chain record fetching (`DS`/`DNSKEY`).
+
+### `internal sealed class DnssecValidator : IDnssecValidator` (`Dnssec/DnssecValidator.cs`)
+- **Purpose**: Full top-down validator anchoring at IANA root KSKs, SingleFlight-caching per-zone key trust states, validating `RRSIG`s, inline CNAME+NXDOMAIN chains, `NSEC` denial intervals, and `NSEC3` hashed chains (including Opt-Out & RFC 9276 iteration cap `<= 150`).
+- **Methods & Nested Types**:
+  - `public DnssecValidator(IOptions<DnsServerOptions> options, ILogger<DnssecValidator> logger)`
+  - `public int ScrubExpiredZoneTrustStates()`: Atomically compare-and-removes expired `_zoneTrustCache` entries.
+  - `public async Task<DnssecStatus> ValidateMessageAsync(...)`: Routes positive RRSets (plus inline `RCODE=3` CNAME+NXDOMAIN proofs via `ResolveTerminalAliasTarget`) and pure negative responses (`ValidateNegativeResponseAsync`), strictly requiring every RRSet in `Answers` to be `Secure` before promoting response status to `Secure`.
+  - `private static string ResolveTerminalAliasTarget(string startQName, IReadOnlyList<DnsResourceRecord> answers)`
+  - `private async Task<DnssecStatus> ValidateNegativeResponseAsync(...)`: Verifies Authority `SOA` + `NSEC`/`NSEC3` signatures and coverage proofs.
+  - `private async Task<(DnssecStatus Status, bool ValidatedWithSupportedAlg)> VerifyRrSetWithSigsAsync(...)`: Checks ancestor signer rule (RFC 4035 §5.3.1), resolves signer zone keys, handles RFC 6840 §5.11 unsupported algorithm fallback, and validates covering signatures.
+  - `private async Task<ZoneTrustEntry> EstablishChainTrustForNameAsync(...)` & `EstablishChainTrustForZoneCutAsync(...)`: Walks `"." -> TLD -> zone -> child` top-down.
+  - `private Task<ZoneTrustEntry> GetOrValidateRootTrustAsync(...)` & `ComputeAndCacheRootTrustAsync(...)`: Bootstraps root `DNSKEY` against `DnssecTrustAnchors.RootDsAnchors` under SingleFlight.
+  - `private Task<ZoneTrustEntry> ValidateChildStepAsync(...)` & `ComputeAndCacheChildStepAsync(...)`: Verifies `DS -> DNSKEY` positive transitions or signed `DS` non-existence (`Insecure` unsigned delegation cut vs intra-zone node).
+  - `private bool VerifyRrSetWithTrustedKeys(...)` & `VerifySingleRrsig(...)`
+  - `private static bool VerifyNsecDenialProof(...)` & `TryVerifyNsec3DenialProof(...)` (with `MaxNsec3Iterations = 150`)
+  - `private static bool IsUnsignedDelegationProof(...)`, `FindClosestNsecEncloser(...)`, `TryFindNsec3ClosestEncloser(...)`, `BuildTopDownHierarchy(...)`, `ExtractSoaOrDefaultTtl(...)`
+  - Private records: `DnskeyWithRaw`, `ZoneTrustEntry`.
+
+---
+
+## 9. `InfinityOfficialNetwork.Utilities.DnsServer.Transport`
 
 ### `internal sealed class ConnectionBrokenException : IOException` (`Transport/ConnectionBrokenException.cs`)
 - **Purpose**: Distinguishes dead/broken pooled TCP transport failures from semantic DNS errors so `DnsTcpConnectionPool` retries cleanly once on a fresh socket.
@@ -203,18 +282,18 @@ Immutable data-transfer records representing parsed wire queries, headers, EDNS 
 
 ### `internal interface IDnsTcpConnectionPool : IAsyncDisposable` (`Transport/IDnsTcpConnectionPool.cs`)
 - **Purpose**: Abstraction enforcing strictly TCP-only cached connections to all upstream endpoints.
-- **Methods**: `QueryEndPointAsync(...)`, `GetSnapshots()`.
+- **Methods**: `QueryEndPointAsync(..., bool checkingDisabled = false)`, `GetSnapshots()`.
 
 ### `internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool` (`Transport/DnsTcpConnectionPool.cs`)
 - **Purpose**: Manages strictly one cached TCP socket and one `TcpServerWorker` per upstream `IPEndPoint`, with EDNS0 fallback, single shared-budget reconnect retry, and endpoint-level DSO-unsupported caching (`DsoUnsupportedCacheTtlMs = 30m`).
 - **Methods**:
   - `public DnsTcpConnectionPool(...)`: Validates options/logger/factory dependencies.
-  - `public async Task<DnsQueryResult> QueryEndPointAsync(...)`: Executes query with RFC 6891 §6.2.2 plain-DNS fallback on `BADVERS`/`FORMERR`/`NOTIMP`.
+  - `public async Task<DnsQueryResult> QueryEndPointAsync(..., bool checkingDisabled = false)`: Executes query forwarding `checkingDisabled` to `DnsWireProtocol.BuildTcpDnsQuery` with RFC 6891 §6.2.2 plain-DNS fallback on `BADVERS`/`FORMERR`/`NOTIMP`.
   - `private async Task<DnsQueryResult> SendViaWorkerWithRetryAsync(...)`: Computes single `exchangeDeadlineTicks` across up to 2 attempts, propagates `DnsRequestContextAccessor.CurrentScopeObject`, captures RFC 7828 idle/close notifications, and distinguishes `MarkCallerCancelled()` vs `MarkTimedOut()`.
   - `private TcpServerWorker EnqueueToActiveOrReplacementWorker(...)`: Fast lock-free enqueue onto live worker or serialized replacement worker chained behind draining predecessor completion.
   - `private bool IsDsoKnownUnsupported(IPEndPoint endPoint)` & `private void MarkDsoUnsupported(IPEndPoint endPoint)`: Tracks DSO-unsupported upstreams across worker rebuilds.
   - `public IReadOnlyList<ConnectionSnapshot> GetSnapshots()`: Returns all active worker snapshots.
-  - `public async ValueTask DisposeAsync()`: Tears down all active/draining workers inside `"ScopeType=Internal"`, `"InternalScope=DnsTcpConnectionPool.Shutdown"`.
+  - `public async ValueTask DisposeAsync()`: Tears down all active/draining workers inside `"ScopeType=Internal"`, `"InternalScope=DnsTcpConnectionPool.Dispose"`.
 
 ### `internal sealed class TcpServerWorker` (`Transport/TcpServerWorker.cs`)
 - **Purpose**: Dedicated single-reader `Channel<TcpQueryWorkItem>` worker owning a persistent upstream TCP socket, OS TCP keep-alive socket tuning, RFC 8490 DSO / configurable lightweight dummy DNS keep-alive queries, idle timeout clamping, 2-strike timeout reset, and response frame demultiplexing.
@@ -237,7 +316,7 @@ Immutable data-transfer records representing parsed wire queries, headers, EDNS 
 
 ---
 
-## 9. `InfinityOfficialNetwork.Utilities.DnsServer.Resolution`
+## 10. `InfinityOfficialNetwork.Utilities.DnsServer.Resolution`
 
 ### `internal static class DnsNameUtil` (`Resolution/DnsNameUtil.cs`)
 - **Purpose**: Domain name canonicalization, zone bailiwick comparison, RFC 1035 wire label parsing/escaping, and RFC 6672 DNAME prefix rewriting.
@@ -257,46 +336,47 @@ Immutable data-transfer records representing parsed wire queries, headers, EDNS 
   - `private static NsTarget Create(string host, string ipv4, string ipv6)`: Helper constructing `NsTarget`.
 
 ### `internal interface IDnsRecursiveResolver` (`Resolution/IDnsRecursiveResolver.cs`)
-- **Purpose**: Resolver abstraction for `RD=0` local cache/referral replies and `RD=1` asynchronous resolution over TCP-only upstream connections.
-- **Methods**: `ResolveNonRecursiveFromCacheOrReferral(...)`, `ResolveAsync(...)`, `GetActiveBackoffCount()`.
+- **Purpose**: Resolver abstraction for `RD=0` local cache/referral replies, `RD=1` asynchronous resolution over TCP-only upstream connections with DNSSEC validation and namespace harvesting, and non-ticker background priority refreshes.
+- **Methods**: `ResolveNonRecursiveFromCacheOrReferral(...)`, `ResolveAsync(..., bool checkingDisabled = false)`, `RefreshCachedRecordAsync(...)`, `GetActiveBackoffCount()`.
 
 ### `internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver` (`Resolution/DnsRecursiveResolver.cs`)
-- **Purpose**: Full standards-compliant recursive/forwarding resolver implementing SingleFlight deduplication, staggered speculative hedging, EWMA RTT server scoring, unreachable backoff, RFC 9156 ancestor prewarm, CNAME/DNAME chasing, bailiwick Answer/Authority filtering, RFC 4035 `DS` (Type 43) parent-zone targeting, and glueless NS lookup.
+- **Purpose**: Full standards-compliant recursive/forwarding resolver implementing SingleFlight deduplication, staggered speculative hedging, EWMA RTT server scoring, unreachable backoff, RFC 9156 ancestor prewarm, CNAME/DNAME chasing, bailiwick Answer/Authority filtering, RFC 4035 `DS` (Type 43) parent-zone targeting, top-down IANA-anchored DNSSEC validation (`IDnssecValidator`), namespace harvesting/enrichment, and glueless NS lookup.
 - **Methods & Nested Types**:
-  - `public DnsRecursiveResolver(...)`: Validates options/cache/pool/logger and initializes predefined upstream list via `DnsServerOptionsValidator`.
+  - `public DnsRecursiveResolver(IDnsTcpConnectionPool pool, IDnsRecordCache cache, IDnssecValidator dnssecValidator, IOptions<DnsServerOptions> options, ILogger<DnsRecursiveResolver> logger)`: Validates dependencies and parses IP-only predefined upstreams.
   - `public int GetActiveBackoffCount()`: Prunes expired backoffs and returns count of penalized upstream IPs.
-  - `public DnsMessage ResolveNonRecursiveFromCacheOrReferral(DnsQuerySpec spec, bool dnssecOk = false)`: Serves special-use RFC 6761/7686 domains, live cache hits, or cached zone referrals (`RCODE=0`) with glue without network queries.
-  - `public async Task<RecursiveResolutionResult> ResolveAsync(...)`: Establishes `ResolutionId` scope, resolves special-use local domains, enforces `totalBudget`, invokes `ResolveWithChasingAsync`, and builds `RecursiveResolutionResult`.
-  - `private bool TryResolveSpecialUseDomain(DnsQuerySpec spec, string normalizedQName, out DnsMessage? message)`: Handles `localhost` (loopback `127.0.0.1`/`::1`/SOA), `invalid` (`NXDOMAIN`+SOA), and `onion` (`NXDOMAIN`+SOA).
-  - `private async Task<DnsMessage> ResolveWithChasingAsync(...)`: Executes iterative CNAME/DNAME chain resolution up to `MaxCnameDepth = 16`, handles inline chain completion (`TryResolveChainLocally`), checks inline/hop-0 `NXDOMAIN`+`CNAME` via `TryCheckInlineTerminalNxDomain`, filters direct answers by bailiwick (`FilterMessageToBailiwick`), and synthesizes DNAME chains.
-  - `private static DnsMessage FilterMessageToBailiwick(DnsMessage msg, string answeringCut)`: Strips out-of-bailiwick Answer RRs when `answeringCut != "."`.
-  - `private async Task<SingleFlightResult> ResolveSingleStepCoalescedAsync(...)`: Serves cache (with DNAME ancestor match) or coalesces concurrent top-level lookups via SingleFlight (`SingleFlightEntry`) with `RequestId` attribution.
-  - `private bool TryLookupCacheWithDname(...)`: Checks exact cache hit or live ancestor DNAME synthesis.
-  - `private async Task<SingleFlightResult> RunCoalescedLookupAndCleanupAsync(...)`: Executes SingleFlight lookup under an isolated budget CTS (`Math.Clamp(totalBudget, 15s, 45s)`) and cleans `_singleFlight` map on completion.
-  - `private Task<SingleFlightResult> ExecuteModeLookupAsync(...)`: Routes between `ExecutePredefinedUpstreamLookupAsync` and `ExecuteIterativeLookupAsync`.
-  - `private async Task<SingleFlightResult> ExecutePredefinedUpstreamLookupAsync(...)`: Forwards (`RD=1`) over TCP-only with hedging/RTT ranking and caches positive/chain/negative outcomes.
-  - `private void CacheReachableChainCnamesAndDnames(...)`: Caches contiguous CNAME/DNAME chains returned by forwarding upstreams.
-  - `private async Task<SingleFlightResult> ExecuteIterativeLookupAsync(...)`: Triggers RFC 9156 prewarm (skipped for `DS` leaf boundary), walks delegations from closest cut (parent zone when `qtype == 43` `DS`), queries zone NS candidates (`RD=0`), resolves uncached glueless NS hostnames on fallback, validates and caches positive/negative responses, and follows strict child referrals up to `MaxDelegationHops = 20`.
-  - `private Task<(DnsMessage? Accepted, ...)> QueryZoneCandidatesAsync(...)`: Validates iterative acceptability (authoritative answer, referral, valid NXDOMAIN/NODATA SOA, or non-AA SOA fallback on last candidate).
-  - `private async Task<(DnsMessage? Accepted, ...)> QueryCandidatesWithHedgingAsync(...)`: Launches primary candidate and optional staggered hedge candidate after `UpstreamHedgingDelay`, checking cancellation promptly and disposing runner-up CTS safely via `ObserveAndDisposeCts`.
-  - `private async Task<EndpointAttemptResult> QueryOneEndpointAsync(...)`: Checks cancellation prior to `onSent()`, dispatches via `IDnsTcpConnectionPool.QueryEndPointAsync`, records EWMA RTT, or marks endpoint unreachable on transport error.
-  - `private static void ObserveAndDisposeCts(Task task, CancellationTokenSource cts)`: Fault-observes background canceled hedge tasks and disposes their CTS only after completion.
-  - `private void RecordEndpointSuccessRtt(IPEndPoint ep, double rttMs)` & `GetEstimatedRttScore(IPEndPoint ep)`: EWMA RTT scoring (`0.7 * prev + 0.3 * sample`) with jitter.
-  - `private void CacheInBailiwickCnameAndDname(...)` & `CacheValidNegativeSoa(...)`: Enforces zone bailiwick before caching aliases or negative SOA proofs.
-  - `private async Task<int> PrewarmSharedAncestorDelegationsAsync(...)` & `RunPrewarmDelegationStepAsync(...)`: Prewarms top 3 ancestor zone delegations inside `InternalScope=Rfc9156AncestorPrewarm`.
-  - `private static bool IsMatchingRrsig(DnsResourceRecord rr, ushort coveredType)`: Matches `RRSIG` Type Covered field.
-  - `private static bool TryCheckInlineTerminalNxDomain(...)` & `TryResolveChainLocally(...)`: Walks inline answer CNAMEs within bailiwick.
-  - `private (string ZoneCut, List<NsTarget> Servers) FindClosestDelegation(string qname, ushort qtype = 0)`: Searches ancestor delegation cuts upward (starting at parent when `qtype == 43`), falling back to `RootHints.GetRootServers()`.
-  - `private async Task<(List<IPEndPoint> EndPoints, bool HasUncachedNsNames)> ResolveZoneEndPointsAsync(...)`: Gathers IPv4/IPv6 glue and cached A/AAAA NS addresses, or recursively resolves glueless NS names (`nsDepth < 4`) protected by cycle guard, sorted by backoff and EWMA RTT.
-  - `private bool IsUsableNameserverIp(IPAddress rawIp, int port)`: Blocks `0.0.0.0`, `::`, broadcast, multicast, link-local, RFC 1918/CGNAT/ULA (unless `AllowPrivateNameserverIps`), loopback (unless `AllowLoopbackNameserverIps`), and self-loop port matches.
-  - `private void MarkEndpointUnreachable(IPEndPoint ep, Exception ex)` & `IsBackedOff(IPEndPoint ep, long nowTicks)`: Manages endpoint backoff penalty window.
-  - `private bool TryExtractReferral(...)`: Extracts strictly deeper in-bailiwick NS referrals (refusing `chosenCut == currentQName` descent on `DS` Type 43) and caches glue A/AAAA records.
-  - `private static DnsResourceRecord BuildSyntheticSoa(...)` & `BuildSyntheticMessage(...)`: Constructs RFC-valid synthetic messages and SOAs.
-  - Private nested types: `EndpointAttemptResult`, `SingleFlightKey`, `SingleFlightEntry` (`SingleFlightEntry(...)`, `TryClaimLeaderMetrics()`), `SingleFlightResult`, `ResolutionMetrics`.
+  - `public DnsMessage ResolveNonRecursiveFromCacheOrReferral(DnsQuerySpec spec, bool dnssecOk = false)`: Records top-level domain request ticker, serves special-use RFC 6761/7686 domains, live cache hits (enriched with cached namespace records when enabled), or cached zone referrals (`RCODE=0`) with glue without network queries.
+  - `public async Task<RecursiveResolutionResult> ResolveAsync(..., bool checkingDisabled = false)`: Establishes `ResolutionId` scope, records top-level domain request ticker (`_cache.RecordDomainRequest`), resolves special-use local domains, enforces `totalBudget`, invokes `ResolveWithChasingAsync`, rejects `Bogus` with `SERVFAIL` unless `checkingDisabled=true`, runs `MaximizeNamespaceCacheAndResponseAsync` on clean `NOERROR` results, and builds `RecursiveResolutionResult`.
+  - `public async Task RefreshCachedRecordAsync(string domainName, ushort qtype, ushort qclass, bool dnssecOk, CancellationToken cancellationToken)`: Background pre-expiry refresh for priority-listed domains that validates DNSSEC and refreshes cache without incrementing domain request tickers.
+  - `private bool TryResolveSpecialUseDomain(DnsQuerySpec spec, string normalizedQName, out DnsMessage? message)`: Handles `localhost`, `invalid`, and `onion` locally (`DnssecStatus.Insecure`).
+  - `private async Task<DnsMessage> ResolveWithChasingAsync(...)`: Iterates CNAME/DNAME hops up to `MaxCnameDepth = 16`, aggregates per-hop `DnssecStatus` (`CombineDnssecStatuses`), short-circuits on `Bogus` (`CD=0`), handles inline chain completion and hop-0 `NXDOMAIN`+`CNAME`, filters out-of-bailiwick Answers, and strips unrequested DNSSEC RRs (`FilterMessageToClientDo`) for `DO=0` clients.
+  - `private static DnssecStatus CombineDnssecStatuses(DnssecStatus accumulated, DnssecStatus hopStatus)`: Computes `Bogus > Indeterminate > Insecure > Secure` across multi-hop alias chains.
+  - `private async Task<DnsMessage> MaximizeNamespaceCacheAndResponseAsync(...)`: Harvests uncached `NamespaceHarvestTypes` plus in-namespace subdomain `A`/`AAAA` addresses (`HarvestDiscoveredSubdomainAddressesAsync`) bounded by `NamespaceHarvestTimeout` and enriches `Additionals`/`Authorities` via `EnrichMessageWithNamespaceRecords`.
+  - `private async Task HarvestDiscoveredSubdomainAddressesAsync(...)`: Resolves up to 4 newly discovered strict-subdomain hosts (`DomainTargetRecordData`, `PrefDomainRecordData`, `SrvRecordData`) into `A`/`AAAA` cache entries.
+  - `private DnsMessage EnrichMessageWithNamespaceRecords(...)`: Populates deduplicated live namespace RRs from `_cache.GetNamespaceRecords` into `Additionals` (and `Authorities` `NS` when `!MinimalResponses`) without altering `Answers`.
+  - `private static DnsMessage FilterMessageToClientDo(...)` & `FilterMessageToBailiwick(...)`
+  - `private async Task<SingleFlightResult> ResolveSingleStepCoalescedAsync(...)`: Fast-path cache + DNAME check followed by SingleFlight coalescing keyed on `(QName, QType, QClass, DnssecOk, CheckingDisabled)`.
+  - `private bool TryLookupCacheWithDname(...)`: Checks exact cache hit or live ancestor DNAME synthesis preserving `DnssecStatus`.
+  - `private async Task<SingleFlightResult> RunCoalescedLookupAndCleanupAsync(...)`: Executes SingleFlight lookup under an isolated budget CTS (`PerClientQueryBudget`) and cleans `_inFlightLookups`.
+  - `private async Task<DnsMessage> FetchDnssecChainRecordAsync(...)`: Internal non-validating (`skipDnssecValidation: true`, `skipCacheStore: true`, `allowPrewarm: false`) TCP-only fetcher used by `IDnssecValidator` to load `DS` and `DNSKEY` records.
+  - `private Task<SingleFlightResult> ExecuteModeLookupAsync(...)`
+  - `private async Task<SingleFlightResult> ExecutePredefinedUpstreamLookupAsync(...)`: Forwards (`RD=1`, `CD=checkingDisabled`) over TCP-only, validates DNSSEC when enabled, stores positive/chain/negative outcomes, and calls `HarvestResponseRecordsToCache`.
+  - `private void CacheReachableChainCnamesAndDnames(...)`
+  - `private async Task<SingleFlightResult> ExecuteIterativeLookupAsync(...)`: Triggers RFC 9156 prewarm (skipped for `DS`), walks delegations from closest cut (parent zone when `qtype == 43` `DS`), queries zone NS candidates (`RD=0`, `CD=1` upstream so validator performs strict checking), resolves glueless NS hostnames, runs `_dnssecValidator.ValidateMessageAsync`, caches validated positive/negative responses, harvests supplementary response RRs (`HarvestResponseRecordsToCache`), and follows child referrals up to `MaxDelegationHops = 24`.
+  - `private void HarvestResponseRecordsToCache(...)`: Stores supplementary in-bailiwick Answer RRSets (`Authoritative`) and Additional `A`/`AAAA` glue (`AdditionalGlue`) when `verifiedAnswerStatus != Bogus`.
+  - `private Task<(DnsMessage? Accepted, ...)> QueryZoneCandidatesAsync(...)`
+  - `private Task<(DnsMessage? Accepted, ...)> QueryCandidatesWithHedgingAsync(...)`, `QueryOneEndpointAsync(...)`, `ObserveAndDisposeCts(...)`, `RecordEndpointSuccessRtt(...)`, `GetEstimatedRttScore(...)`
+  - `private void CacheInBailiwickCnameAndDname(...)` & `CacheValidNegativeSoa(...)`
+  - `private async Task<int> PrewarmSharedAncestorDelegationsAsync(...)` & `RunPrewarmDelegationStepAsync(...)`
+  - `private static bool IsMatchingRrsig(...)`, `TryCheckInlineTerminalNxDomain(...)`, `TryResolveChainLocally(...)`
+  - `private (string ZoneCut, List<NsTarget> Servers) FindClosestDelegation(...)`
+  - `private async Task<(List<IPEndPoint> EndPoints, bool HasUncachedNsNames)> ResolveZoneEndPointsAsync(...)`
+  - `private bool IsUsableNameserverIp(...)`, `MarkEndpointUnreachable(...)`, `IsBackedOff(...)`, `TryExtractReferral(...)`
+  - `private static DnsResourceRecord BuildSyntheticSoa(...)` & `BuildSyntheticMessage(...)`
+  - Private nested types: `RecordDeduplicationKey`, `EndpointAttemptResult`, `SingleFlightKey`, `SingleFlightEntry`, `SingleFlightResult`, `ResolutionMetrics` (including `HarvestNetworkQueries` & `FlushHarvestQueries()`).
 
 ---
 
-## 10. `InfinityOfficialNetwork.Utilities.DnsServer.Hosting`
+## 11. `InfinityOfficialNetwork.Utilities.DnsServer.Hosting`
 
 ### `internal sealed class DnsServerTelemetryService : BackgroundService` (`Hosting/DnsServerTelemetryService.cs`)
 - **Purpose**: Emits periodic server metrics (active upstream workers, cache partition occupancy, endpoint backoffs) and Release/DEBUG per-worker snapshots inside an `Internal` log scope.
@@ -304,21 +384,19 @@ Immutable data-transfer records representing parsed wire queries, headers, EDNS 
   - `public DnsServerTelemetryService(...)`: Guards pool, cache, resolver, options, and logger dependencies.
   - `protected override async Task ExecuteAsync(CancellationToken stoppingToken)`: Opens `ScopeType=Internal`, `InternalScope=DnsServerTelemetryService`, ticks at `TelemetryIntervalSeconds`, logs aggregate counts when `Verbose` or `LogLevel.Debug` is enabled, and logs detailed per-worker snapshots at `LogLevel.Debug`.
 
+### `internal sealed class DnsCacheScrubberService : BackgroundService` (`Hosting/DnsCacheScrubberService.cs`)
+- **Purpose**: Background worker running every `CacheScrubberIntervalSeconds` (default 10s) to atomically scrub expired cache entries and DNSSEC zone trust states, proactively refresh expiring priority-listed domains ahead of expiration (`PriorityRefreshLeadTimeSeconds` = 60s), and emit unconditional 1-minute `LogInformation` cache stats (`CacheStatsIntervalSeconds` = 60s).
+- **Methods**:
+  - `public DnsCacheScrubberService(IDnsRecordCache cache, IDnssecValidator dnssecValidator, IDnsRecursiveResolver resolver, IOptions<DnsServerOptions> options, ILogger<DnsCacheScrubberService> logger)`
+  - `protected override async Task ExecuteAsync(CancellationToken stoppingToken)`: Opens `ScopeType=Internal`, `InternalScope=DnsCacheScrubberService`, loops over `PeriodicTimer`, runs expired sweep (`_cache.ScrubExpiredEntries` + `_dnssecValidator.ScrubExpiredZoneTrustStates`), invokes `RefreshExpiringPriorityDomainsAsync`, and invokes `EmitCacheStats` at `CacheStatsIntervalSeconds` cadence.
+  - `private async Task RefreshExpiringPriorityDomainsAsync(CancellationToken stoppingToken)`: Collects eligible targets from `_cache.GetPriorityRefreshTargets`, bounds concurrent refreshes to `MaxConcurrentPriorityRefreshes = 4`, and dispatches tasks under `ExecutionContext.SuppressFlow()`.
+  - `private async Task RefreshSingleTargetAsync(PriorityDomainRefreshTarget target, SemaphoreSlim gate, CancellationToken stoppingToken)`: Opens nested `InternalScope=DnsCacheScrubber.PriorityRefresh` (`PriorityDomain`, `PriorityQType`), records cooldown (`MarkPriorityRefreshAttempt`), and executes `_resolver.RefreshCachedRecordAsync`.
+  - `private void EmitCacheStats()`: Samples `_cache.GetStats()`, unconditionally logs `LogInformation` summary (`CachedDomains`, `CacheEntries`, `Records`, `NxDomains`, `Delegations`, `PriorityDomains`, `TrackedDomainRequests`), and optionally logs the full Priority Domain List at `LogLevel.Debug`.
+
 ### `internal sealed class DnsServerHost : IHostedService, IAsyncDisposable` (`Hosting/DnsServerHost.cs`)
 - **Purpose**: Dual-stack UDP & TCP client DNS server host dispatching concurrent queries cleanly to `IDnsRecursiveResolver`.
-- **Contract**: Uses `ExecutionContext.SuppressFlow()` across accept-loop/handler spawns so `Internal` loop scopes never leak into client `Request` scopes; uses atomic reference-counted participant cleanup (`activeParticipants`) on client TCP connections so `writeLock`, `perConnPipelineLimit`, `stream`, and `client` never suffer `ObjectDisposedException` races during shutdown or timeout.
+- **Contract**: Uses `ExecutionContext.SuppressFlow()` across accept-loop/handler spawns so `Internal` loop scopes never leak into client `Request` scopes; uses atomic reference-counted participant cleanup (`activeParticipants`) on client TCP connections so synchronization and socket objects never suffer `ObjectDisposedException` races during shutdown or timeout.
 - **Methods**:
-  - `public DnsServerHost(...)`: Parses `BindHost` IP and initializes global client and TCP connection semaphores.
-  - `public Task StartAsync(CancellationToken cancellationToken)`: Binds UDP (with IPv6 `DualMode` and Windows `SIO_UDP_CONNRESET` suppression) and TCP (`DualMode`, `NoDelay`, backlog 512) inside `InternalScope=DnsServerHost.Start`, then launches accept loops with suppressed flow.
-  - `public async Task StopAsync(CancellationToken cancellationToken)`: Cancels accept loops, closes sockets, awaits accept loops, and drains `_activeTasks` up to 5 seconds inside `InternalScope=DnsServerHost.Stop`.
-  - `private async Task RunUdpAcceptLoopAsync(CancellationToken cancellationToken)`: Receives UDP datagrams inside `InternalScope=RunUdpAcceptLoopAsync`, drops invalid source IPs, and spawns isolated `HandleUdpQuerySafeAsync` tasks.
-  - `private async Task RunTcpAcceptLoopAsync(CancellationToken cancellationToken)`: Accepts TCP clients inside `InternalScope=RunTcpAcceptLoopAsync`, enforces source IP and `MaxConcurrentTcpConnections` limits, and spawns isolated `HandleTcpClientSafeAsync` tasks.
-  - `private async Task HandleUdpQuerySafeAsync(...)`: Enforces `_clientConcurrencyLimit` (returning `SERVFAIL` if saturated), pushes `Request` scope, runs `ProcessQueryPacketAsync`, and sends UDP response.
-  - `private async Task HandleTcpClientSafeAsync(TcpClient client, long connId, CancellationToken serverToken)`: Reads 2-byte length-prefixed client frames with idle timeout (`ServerTcpIdleTimeoutSeconds`), 10s slowloris payload timeout, and per-connection pipeline limit, coordinating resource disposal strictly via `activeParticipants` ref-counting and `ReleaseParticipantAndMaybeDispose()`.
-  - `private async Task HandleTcpFrameSafeAsync(...)`: Pushes `RequestId` logger delta scope (preserving full `CurrentScopeObject` metadata), enforces global concurrency gate, executes `ProcessQueryPacketAsync`, writes framed reply via `WriteTcpFramedResponseAsync`, removes `reqId` from `inFlightClientTasks`, releases semaphores, and triggers participant cleanup.
-  - `private async Task WriteTcpFramedResponseAsync(...)`: Validates `<= 65535` bytes and writes 2-byte big-endian length-prefixed payload under `writeLock`.
-  - `private async Task<byte[]> ProcessQueryPacketAsync(...)`: Parses client request, appends `DnsTxId`/`QName`/`QType`/`QClass`/`RD`/`DO` scope metadata, enforces RFC 1035/6891/7828 gates (`NOTIMP`, `BADVERS`, `FORMERR`, `REFUSED`), calls `ResolveNonRecursiveFromCacheOrReferral` (`RD=0`) or `ResolveAsync` (`RD=1`), serializes via `DnsWireProtocol.BuildWireResponse`, and logs audit summary or `SERVFAIL`.
-  - `private byte[] BuildAndLogErrorResponse(...)`: Builds EDNS-aware wire error responses and emits error summary log.
-  - `private static bool IsValidClientSourceEndPoint(IPEndPoint ep)`: Rejects port 0, unspecified, broadcast, multicast, and `0.0.0.0/8` client sources.
-  - `private void TrackBackgroundTask(Task task)`: Tracks tasks in `_activeTasks` and handles synchronous task completion cleanly to avoid stale entries.
-  - `public async ValueTask DisposeAsync()`: Invokes `StopAsync` and disposes semaphores and server CTS.
+  - `public DnsServerHost(...)`, `public Task StartAsync(...)`, `public async Task StopAsync(...)`, `private async Task RunUdpAcceptLoopAsync(...)`, `private async Task RunTcpAcceptLoopAsync(...)`, `private async Task HandleUdpQuerySafeAsync(...)`, `private async Task HandleTcpClientSafeAsync(...)`, `private async Task HandleTcpFrameSafeAsync(...)`, `private async Task WriteTcpFramedResponseAsync(...)`
+  - `private async Task<byte[]> ProcessQueryPacketAsync(...)`: Parses client request, appends `DnsTxId`/`QName`/`QType`/`QClass`/`RD`/`AD`/`CD`/`DO` scope metadata, enforces RFC 1035/6891/7828 gates, calls `ResolveNonRecursiveFromCacheOrReferral` (`RD=0`) or `ResolveAsync` (`RD=1`, forwarding `checkingDisabled: request.CheckingDisabled`), serializes via `DnsWireProtocol.BuildWireResponse`, and logs audit summary (`AD`, `Dnssec`, `FromCache`, `Coalesced`, etc.) or `SERVFAIL`.
+  - `private byte[] BuildAndLogErrorResponse(...)`, `private static bool IsValidClientSourceEndPoint(...)`, `private void TrackBackgroundTask(...)`, `public async ValueTask DisposeAsync()`.

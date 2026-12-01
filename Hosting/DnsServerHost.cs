@@ -870,6 +870,8 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
             ("QType", request.Question is { } qq ? DnsTypes.FormatRecordType(qq.QType) : "<none>"),
             ("QClass", request.Question is { } qc ? DnsTypes.FormatClass(qc.QClass) : "<none>"),
             ("RD", request.RecursionDesired),
+            ("AD", request.AuthenticData),
+            ("CD", request.CheckingDisabled),
             ("DO", request.Edns?.DnssecOk ?? false));
 
         int maxResponseBytes = isTcp
@@ -879,7 +881,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
                 : 512);
 
         _logger.LogInformation(
-            "DNS Request: {Transport} {ClientEndPoint} TxId=0x{TxId:X4} Opcode={Opcode} Name={QName} Type={QType} Class={QClass} RD={RD} CD={CD} EDNS={HasEdns} DO={DnssecOk} (ClientUdpMax={UdpMax}, EffectiveMax={EffectiveMax})",
+            "DNS Request: {Transport} {ClientEndPoint} TxId=0x{TxId:X4} Opcode={Opcode} Name={QName} Type={QType} Class={QClass} RD={RD} AD={AD} CD={CD} EDNS={HasEdns} DO={DnssecOk} (ClientUdpMax={UdpMax}, EffectiveMax={EffectiveMax})",
             transport,
             clientEndPoint,
             request.Id,
@@ -888,6 +890,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
             request.Question is not null ? DnsTypes.FormatRecordType(request.Question.QType) : "<none>",
             request.Question is not null ? DnsTypes.FormatClass(request.Question.QClass) : "<none>",
             request.RecursionDesired,
+            request.AuthenticData,
             request.CheckingDisabled,
             request.Edns is not null,
             request.Edns?.DnssecOk ?? false,
@@ -958,10 +961,11 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
                 resolvedMessage = _resolver.ResolveNonRecursiveFromCacheOrReferral(spec, clientDnssecOk);
                 fromCache = resolvedMessage.Answers.Count > 0 || resolvedMessage.EffectiveResponseCode == 3;
                 _logger.LogInformation(
-                    "Non-recursive (RD=0) response prepared for {QName} {QType}: RCode={RCode}, Answers={An}, Authorities={Ns}, Additionals={Ar}",
+                    "Non-recursive (RD=0) response prepared for {QName} {QType}: RCode={RCode}, Dnssec={Dnssec}, Answers={An}, Authorities={Ns}, Additionals={Ar}",
                     spec.DomainName,
                     DnsTypes.FormatRecordType(spec.QType),
                     DnsTypes.FormatRCode(resolvedMessage.EffectiveResponseCode),
+                    resolvedMessage.DnssecStatus,
                     resolvedMessage.Answers.Count,
                     resolvedMessage.Authorities.Count,
                     resolvedMessage.Additionals.Count);
@@ -974,7 +978,8 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
                     dnssecOk: clientDnssecOk,
                     perExchangeTimeout: _options.UpstreamQueryTimeout,
                     totalBudget: _options.PerClientQueryBudget,
-                    cancellationToken);
+                    cancellationToken,
+                    checkingDisabled: request.CheckingDisabled);
 
                 resolvedMessage = rec.Message;
                 fromCache = rec.FromCache;
@@ -994,16 +999,21 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
                 _logger);
 
             long elapsedMs = Math.Max(0, Environment.TickCount64 - startTicks);
+            bool responseAd = resolvedMessage.EffectiveResponseCode != 16 &&
+                              resolvedMessage.IsAuthenticData &&
+                              (clientDnssecOk || request.AuthenticData);
 
             _logger.LogInformation(
                 "DNS Response: {Transport} {ClientEndPoint} TxId=0x{TxId:X4} {QName} {QType} => {RCode} " +
-                "(TC={Truncated}, AN={An}, NS={Ns}, AR={Ar}, WireBytes={WireBytes}, FromCache={FromCache}, Coalesced={Coalesced}, UpstreamTcpQueries={NetQueries}, FinalServer={FinalServer}, ElapsedMs={ElapsedMs})",
+                "(AD={AD}, Dnssec={Dnssec}, TC={Truncated}, AN={An}, NS={Ns}, AR={Ar}, WireBytes={WireBytes}, FromCache={FromCache}, Coalesced={Coalesced}, UpstreamTcpQueries={NetQueries}, FinalServer={FinalServer}, ElapsedMs={ElapsedMs})",
                 transport,
                 clientEndPoint,
                 request.Id,
                 spec.DomainName,
                 DnsTypes.FormatRecordType(spec.QType),
                 DnsTypes.FormatRCode(resolvedMessage.EffectiveResponseCode),
+                responseAd,
+                resolvedMessage.DnssecStatus,
                 wirePacket.Truncated,
                 wirePacket.AnswerCount,
                 wirePacket.AuthorityCount,

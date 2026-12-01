@@ -1,5 +1,7 @@
 #nullable enable
 
+using InfinityOfficialNetwork.Utilities.DnsServer.Dnssec;
+
 namespace InfinityOfficialNetwork.Utilities.DnsServer.Models;
 
 /// <summary>
@@ -12,6 +14,7 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Models;
 /// <param name="Answers">List of records in the Answer section.</param>
 /// <param name="Authorities">List of records in the Authority section.</param>
 /// <param name="Additionals">List of records in the Additional section (including OPT when received from upstream).</param>
+/// <param name="DnssecStatus">Cryptographic DNSSEC validation outcome evaluated by this server (never blindly copied from upstream).</param>
 /// <remarks>
 /// <para><b>Contract:</b> Safe to share across concurrent callers; contains read-only section collections.</para>
 /// </remarks>
@@ -22,15 +25,20 @@ internal sealed record DnsMessage(
     IReadOnlyList<DnsQuestion> Questions,
     IReadOnlyList<DnsResourceRecord> Answers,
     IReadOnlyList<DnsResourceRecord> Authorities,
-    IReadOnlyList<DnsResourceRecord> Additionals)
+    IReadOnlyList<DnsResourceRecord> Additionals,
+    DnssecStatus DnssecStatus = DnssecStatus.Indeterminate)
 {
+    /// <summary>Gets whether local cryptographic DNSSEC validation verified this message as <see cref="DnssecStatus.Secure"/>.</summary>
+    public bool IsAuthenticData => DnssecStatus == DnssecStatus.Secure;
+
     /// <summary>
     /// Constructs a synthetic empty error response <see cref="DnsMessage"/> preserving the optional single client question.
     /// </summary>
     /// <param name="question">The original client question to echo back, or <see langword="null"/> if unavailable.</param>
     /// <param name="rcode">Full effective response code (supports 4-bit base and extended 12-bit codes like <c>16</c> = BADVERS).</param>
+    /// <param name="dnssecStatus">Optional DNSSEC status attached to the error message (e.g., <see cref="DnssecStatus.Bogus"/> on validation SERVFAIL).</param>
     /// <returns>An initialized <see cref="DnsMessage"/> ready for wire encoding by <c>DnsWireProtocol.BuildWireResponse</c>.</returns>
-    public static DnsMessage CreateError(DnsQuestion? question, uint rcode)
+    public static DnsMessage CreateError(DnsQuestion? question, uint rcode, DnssecStatus dnssecStatus = DnssecStatus.Indeterminate)
     {
         // Populate Question section only if the incoming query supplied a valid question.
         DnsQuestion[] qList = question is not null ? new[] { question } : Array.Empty<DnsQuestion>();
@@ -60,6 +68,7 @@ internal sealed record DnsMessage(
             qList,
             Array.Empty<DnsResourceRecord>(),
             Array.Empty<DnsResourceRecord>(),
-            Array.Empty<DnsResourceRecord>());
+            Array.Empty<DnsResourceRecord>(),
+            dnssecStatus);
     }
 }

@@ -8,6 +8,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using InfinityOfficialNetwork.Utilities.DnsServer.Caching;
 using InfinityOfficialNetwork.Utilities.DnsServer.Configuration;
+using InfinityOfficialNetwork.Utilities.DnsServer.Dnssec;
 using InfinityOfficialNetwork.Utilities.DnsServer.Logging;
 using InfinityOfficialNetwork.Utilities.DnsServer.Models;
 using InfinityOfficialNetwork.Utilities.DnsServer.Models.RData;
@@ -22,8 +23,9 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
 /// Thread-safe DNS resolver supporting both <see cref="DnsResolutionMode.RecursiveFromRoots"/> (iterative
 /// from IANA Root Hints) and <see cref="DnsResolutionMode.PredefinedUpstream"/> (TCP-only forwarding to configured IP endpoints),
 /// with single-flight coalescing, staggered upstream hedging, EWMA SRTT server ranking, RFC 9156 ancestor delegation
-/// discovery, RFC 2181/9471 bailiwick validation, RFC 4035 <c>DS</c> parent-zone lookup, RFC 6672 <c>DNAME</c> synthesis,
-/// RFC 6761/7686 special-use local domains, and RFC 2308 negative caching. Never invokes system DNS resolution.
+/// discovery, RFC 2181/9471 bailiwick validation, full IANA-root-anchored DNSSEC validation, namespace cache harvesting,
+/// RFC 6672 <c>DNAME</c> synthesis, RFC 6761/7686 special-use local domains, and RFC 2308 negative caching.
+/// Never invokes system DNS resolution or UDP upstream sockets.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -32,8 +34,9 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
 /// </para>
 /// <para>
 /// <b>Contract:</b> Bounds every client lookup by <c>totalBudget</c>, enforces loop guards across CNAME/DNAME
-/// chasing and glueless NS dependencies, strips out-of-bailiwick injected answers/SOAs, and shares live work
-/// via <see cref="SingleFlightEntry"/> coalescing without corrupting per-request log scopes.
+/// chasing and glueless NS dependencies, strips out-of-bailiwick injected answers/SOAs, cryptographically verifies
+/// signed DNSSEC responses via <see cref="IDnssecValidator"/>, maximizes cached and returned namespace records,
+/// and shares live work via <see cref="SingleFlightEntry"/> coalescing without corrupting per-request log scopes.
 /// </para>
 /// </remarks>
 internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
@@ -44,6 +47,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
     private readonly IDnsTcpConnectionPool _pool;
     private readonly IDnsRecordCache _cache;
+    private readonly IDnssecValidator _dnssecValidator;
     private readonly DnsServerOptions _options;
     private readonly IPAddress _selfBindIp;
     private readonly IReadOnlyList<IPEndPoint> _predefinedUpstreamEndPoints;
@@ -55,20 +59,23 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     private long _nextResolutionSeq;
 
     /// <summary>
-    /// Initializes a new <see cref="DnsRecursiveResolver"/> bound to the TCP-only upstream connection pool and cache.
+    /// Initializes a new <see cref="DnsRecursiveResolver"/> bound to the TCP-only connection pool, record cache, and DNSSEC validator.
     /// </summary>
     /// <param name="pool">Upstream TCP connection pool.</param>
-    /// <param name="cache">DNS RRSet, negative, and delegation cache.</param>
+    /// <param name="cache">DNS RRSet, negative, delegation, and priority-tracking cache.</param>
+    /// <param name="dnssecValidator">Cryptographic DNSSEC validator anchored at IANA Root KSKs.</param>
     /// <param name="options">Configured server options.</param>
-    /// <param name="logger">Structured logger for resolution and hedging diagnostics.</param>
+    /// <param name="logger">Structured logger for resolution, DNSSEC, namespace harvest, and hedging diagnostics.</param>
     public DnsRecursiveResolver(
         IDnsTcpConnectionPool pool,
         IDnsRecordCache cache,
+        IDnssecValidator dnssecValidator,
         IOptions<DnsServerOptions> options,
         ILogger<DnsRecursiveResolver> logger)
     {
         _pool = pool ?? throw new ArgumentNullException(nameof(pool));
         _cache = cache ?? throw new ArgumentNullException(nameof(cache));
+        _dnssecValidator = dnssecValidator ?? throw new ArgumentNullException(nameof(dnssecValidator));
         _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _selfBindIp = IPAddress.TryParse(_options.BindHost, out IPAddress? parsed)
@@ -91,7 +98,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     }
 
     /// <summary>
-    /// Counts active unreachable-endpoint backoff entries while pruning any expired backoffs.
+    /// Counts active unreachable-endpoint backoff entries while pruning any expired backoffs atomically.
     /// </summary>
     /// <returns>Number of currently backed-off nameserver endpoints.</returns>
     public int GetActiveBackoffCount()
@@ -101,21 +108,25 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         foreach (KeyValuePair<IPEndPoint, long> kvp in _unreachableBackoffUntil)
         {
             if (now < kvp.Value) count++;
-            else _unreachableBackoffUntil.TryRemove(kvp.Key, out _);
+            else _unreachableBackoffUntil.TryRemove(kvp);
         }
         return count;
     }
 
     /// <summary>
-    /// Handles a non-recursive (<c>RD=0</c>) request purely from local special-use zones, live cache entries,
-    /// or the closest cached delegation referral (with glue), never opening upstream connections.
+    /// Handles a non-recursive (<c>RD=0</c>) request purely from local special-use zones, live cache entries
+    /// (including cached namespace enrichment), or the closest cached delegation referral, never opening upstream connections.
     /// </summary>
     /// <param name="spec">Normalized DNS question specification.</param>
-    /// <param name="dnssecOk">Whether cached DNSSEC records should be queried.</param>
+    /// <param name="dnssecOk">Whether cached DNSSEC records should be exposed in the response (<c>DO=1</c>).</param>
     /// <returns>Constructed <see cref="DnsMessage"/> response.</returns>
     public DnsMessage ResolveNonRecursiveFromCacheOrReferral(DnsQuerySpec spec, bool dnssecOk = false)
     {
         string normalized = DnsNameUtil.NormalizeFqdn(spec.DomainName);
+        bool effectiveDnssecOk = _options.EnableDnssecValidation || dnssecOk;
+
+        // Track top-level domain request in lifetime ticker for priority promotion.
+        _cache.RecordDomainRequest(normalized, spec.QType, spec.QClass, effectiveDnssecOk);
 
         // Serve RFC 6761/7686 special-use local domains first when enabled.
         if (_options.EnableSpecialUseLocalDomains &&
@@ -126,24 +137,40 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         }
 
         // Check exact positive or negative cache entries for non-ANY queries.
-        if (spec.QType != 255 && _cache.TryGetEntry(normalized, spec.QType, spec.QClass, dnssecOk, out CachedRecordResult? cached))
+        if (spec.QType != 255 && _cache.TryGetEntry(normalized, spec.QType, spec.QClass, effectiveDnssecOk, out CachedRecordResult? cached))
         {
             if (cached!.Kind == CachedResultKind.Positive && !cached.IsCnameAlias)
             {
-                _logger.LogDebug("RD=0 positive cache hit for {QName} {QType}.", normalized, DnsTypes.FormatRecordType(spec.QType));
-                return BuildSyntheticMessage(spec, cached.Records, cached.AuthorityRecords, 0);
+                _logger.LogDebug("RD=0 positive cache hit for {QName} {QType} (Dnssec={Dnssec}).",
+                    normalized, DnsTypes.FormatRecordType(spec.QType), cached.DnssecStatus);
+
+                DnsMessage baseMsg = FilterMessageToClientDo(
+                    BuildSyntheticMessage(spec, cached.Records, cached.AuthorityRecords, 0, dnssecStatus: cached.DnssecStatus),
+                    spec.QType,
+                    dnssecOk);
+
+                return _options.MaximizeNamespaceResponses
+                    ? EnrichMessageWithNamespaceRecords(normalized, spec, baseMsg, dnssecOk)
+                    : baseMsg;
             }
 
             if (cached.Kind == CachedResultKind.NxDomain)
             {
-                _logger.LogDebug("RD=0 NXDOMAIN cache hit for {QName}.", normalized);
-                return BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), cached.AuthorityRecords, 3);
+                _logger.LogDebug("RD=0 NXDOMAIN cache hit for {QName} (Dnssec={Dnssec}).", normalized, cached.DnssecStatus);
+                return FilterMessageToClientDo(
+                    BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), cached.AuthorityRecords, 3, dnssecStatus: cached.DnssecStatus),
+                    spec.QType,
+                    dnssecOk);
             }
 
             if (cached.Kind == CachedResultKind.NoData)
             {
-                _logger.LogDebug("RD=0 NODATA cache hit for {QName} {QType}.", normalized, DnsTypes.FormatRecordType(spec.QType));
-                return BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), cached.AuthorityRecords, 0);
+                _logger.LogDebug("RD=0 NODATA cache hit for {QName} {QType} (Dnssec={Dnssec}).",
+                    normalized, DnsTypes.FormatRecordType(spec.QType), cached.DnssecStatus);
+                return FilterMessageToClientDo(
+                    BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), cached.AuthorityRecords, 0, dnssecStatus: cached.DnssecStatus),
+                    spec.QType,
+                    dnssecOk);
             }
         }
 
@@ -194,15 +221,17 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     }
 
     /// <summary>
-    /// Resolves a client DNS query asynchronously within <paramref name="totalBudget"/>, pushing resolution scope context,
-    /// handling local special-use domains, and chasing CNAME/DNAME chains iteratively or via predefined upstream servers.
+    /// Resolves a client DNS query asynchronously within <paramref name="totalBudget"/>, recording domain request tickers,
+    /// enforcing DNSSEC chain validation (<c>SERVFAIL</c> on <c>Bogus</c> unless <c>CD=1</c>), chasing CNAME/DNAME chains,
+    /// and harvesting/stuffing namespace records into the cache and response.
     /// </summary>
     /// <param name="spec">Query question specification.</param>
     /// <param name="useEdns">Whether to advertise EDNS0 upstream.</param>
-    /// <param name="dnssecOk">Whether to set <c>DO=1</c> upstream.</param>
+    /// <param name="dnssecOk">Whether the client requested <c>DO=1</c>.</param>
     /// <param name="perExchangeTimeout">Per-exchange TCP query timeout.</param>
     /// <param name="totalBudget">Overall resolution wall-clock budget.</param>
     /// <param name="cancellationToken">Server/client cancellation token.</param>
+    /// <param name="checkingDisabled">Whether client set <c>CD=1</c> disabling <c>Bogus</c> rejection.</param>
     /// <returns>Complete <see cref="RecursiveResolutionResult"/> with attribution metrics.</returns>
     public async Task<RecursiveResolutionResult> ResolveAsync(
         DnsQuerySpec spec,
@@ -210,7 +239,8 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         bool dnssecOk,
         TimeSpan perExchangeTimeout,
         TimeSpan totalBudget,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool checkingDisabled = false)
     {
         // Pre-validate QNAME wire encoding cleanly before allocating upstream flights.
         _ = DnsWireProtocol.EncodeDomainName(spec.DomainName);
@@ -228,11 +258,14 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
         var metrics = new ResolutionMetrics();
         long startTicks = Environment.TickCount64;
+        string normalized = DnsNameUtil.NormalizeFqdn(spec.DomainName);
+        bool effectiveDnssecOk = _options.EnableDnssecValidation || dnssecOk;
+
+        // Track every client-requested domain in the lifetime request ticker for priority list promotion.
+        _cache.RecordDomainRequest(normalized, spec.QType, spec.QClass, effectiveDnssecOk);
 
         try
         {
-            string normalized = DnsNameUtil.NormalizeFqdn(spec.DomainName);
-
             // Answer RFC 6761/7686 special-use local domains directly without touching the network.
             if (_options.EnableSpecialUseLocalDomains &&
                 TryResolveSpecialUseDomain(spec, normalized, out DnsMessage? specialMsg))
@@ -254,11 +287,61 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 spec,
                 nsDepth: 0,
                 useEdns,
-                dnssecOk,
+                effectiveDnssecOk,
+                clientDnssecOk: dnssecOk,
+                checkingDisabled,
                 perExchangeTimeout,
                 new HashSet<string>(StringComparer.OrdinalIgnoreCase),
                 metrics,
                 budgetCts.Token);
+
+            // Reject Bogus DNSSEC responses with SERVFAIL unless client explicitly sent CD=1 (RFC 4035 §3.2.2).
+            if (_options.EnableDnssecValidation && message.DnssecStatus == DnssecStatus.Bogus)
+            {
+                if (!checkingDisabled)
+                {
+                    _logger.LogWarning(
+                        "Returning SERVFAIL for '{QName}' {QType}: DNSSEC validation failed (Bogus) and CD=0.",
+                        normalized, DnsTypes.FormatRecordType(spec.QType));
+
+                    var question = new DnsQuestion(normalized, spec.QType, spec.QClass);
+                    DnsMessage bogusError = DnsMessage.CreateError(question, rcode: 2, DnssecStatus.Bogus);
+
+                    return new RecursiveResolutionResult(
+                        bogusError,
+                        FromCache: false,
+                        Coalesced: metrics.AnyCoalesced && metrics.NetworkQueries == 0,
+                        metrics.LastResponder,
+                        metrics.NetworkQueries,
+                        TimeSpan.FromMilliseconds(Math.Max(0, Environment.TickCount64 - startTicks)),
+                        metrics.TraceSteps);
+                }
+
+                _logger.LogWarning(
+                    "Allowing Bogus DNSSEC data for '{QName}' {QType} with AD=0 because client set CD=1.",
+                    normalized, DnsTypes.FormatRecordType(spec.QType));
+            }
+
+            // Maximize cache coverage and returned response records across the queried domain namespace.
+            if (_options.MaximizeNamespaceResponses &&
+                message.EffectiveResponseCode == 0 &&
+                message.DnssecStatus != DnssecStatus.Bogus &&
+                spec.QType != 255)
+            {
+                message = await MaximizeNamespaceCacheAndResponseAsync(
+                    normalized,
+                    spec,
+                    message,
+                    useEdns,
+                    effectiveDnssecOk,
+                    clientDnssecOk: dnssecOk,
+                    checkingDisabled,
+                    perExchangeTimeout,
+                    startTicks,
+                    totalBudget,
+                    metrics,
+                    budgetCts.Token);
+            }
 
             return new RecursiveResolutionResult(
                 message,
@@ -280,6 +363,69 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     }
 
     /// <summary>
+    /// Refreshes an expiring or expired RRSet on a priority-listed domain in the background without incrementing
+    /// lifetime domain request tickers, performing full DNSSEC validation before updating the cache.
+    /// </summary>
+    /// <param name="domainName">Priority domain name to refresh.</param>
+    /// <param name="qtype">16-bit RR type code to refresh.</param>
+    /// <param name="qclass">16-bit DNS class code.</param>
+    /// <param name="dnssecOk">Effective DNSSEC partition flag.</param>
+    /// <param name="cancellationToken">Scrubber shutdown cancellation token.</param>
+    /// <returns>A task representing completion of the proactive refresh.</returns>
+    public async Task RefreshCachedRecordAsync(
+        string domainName,
+        ushort qtype,
+        ushort qclass,
+        bool dnssecOk,
+        CancellationToken cancellationToken)
+    {
+        string normalized = DnsNameUtil.NormalizeFqdn(domainName);
+        if (_options.EnableSpecialUseLocalDomains &&
+            TryResolveSpecialUseDomain(new DnsQuerySpec(normalized, qtype, qclass), normalized, out _))
+        {
+            return;
+        }
+
+        long resId = Interlocked.Increment(ref _nextResolutionSeq);
+        using IDisposable scope = DnsRequestContextAccessor.Push(
+            _logger,
+            ("ResolutionId", resId),
+            ("ResolutionMode", _options.ResolutionMode),
+            ("ResolveTarget", normalized),
+            ("ResolveType", DnsTypes.FormatRecordType(qtype)));
+
+        using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budgetCts.CancelAfter(_options.PerClientQueryBudget);
+
+        bool effectiveDnssecOk = _options.EnableDnssecValidation || dnssecOk;
+        var activeNs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        SingleFlightResult refreshed = await ExecuteModeLookupAsync(
+            normalized,
+            qtype,
+            qclass,
+            nsDepth: 0,
+            useEdns: true,
+            dnssecOk: effectiveDnssecOk,
+            _options.UpstreamQueryTimeout,
+            activeNs,
+            budgetCts.Token,
+            checkingDisabled: false,
+            skipDnssecValidation: false,
+            skipCacheStore: false,
+            allowPrewarm: true);
+
+        _logger.LogDebug(
+            "Priority background refresh completed for ({QName}, {QType}): RCode={RCode}, Dnssec={Dnssec}, Queries={Queries}, Server={Server}.",
+            normalized,
+            DnsTypes.FormatRecordType(qtype),
+            DnsTypes.FormatRCode(refreshed.Message.EffectiveResponseCode),
+            refreshed.Message.DnssecStatus,
+            refreshed.NetworkQueries,
+            refreshed.LastResponder?.ToString() ?? "none");
+    }
+
+    /// <summary>
     /// Answers RFC 6761/7686 special-use names (<c>invalid</c>, <c>onion</c>, <c>localhost</c>) locally.
     /// </summary>
     /// <param name="spec">Original query question.</param>
@@ -294,7 +440,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         {
             string zone = DnsNameUtil.IsSubdomainOrEqual(normalizedQName, "invalid") ? "invalid" : "onion";
             DnsResourceRecord soa = BuildSyntheticSoa(zone, "localhost", "hostmaster.localhost", 3600);
-            message = BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), new[] { soa }, rcode: 3);
+            message = BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), new[] { soa }, rcode: 3, dnssecStatus: DnssecStatus.Insecure);
             return true;
         }
 
@@ -319,7 +465,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 ? new[] { BuildSyntheticSoa("localhost", "localhost", "hostmaster.localhost", 3600) }
                 : Array.Empty<DnsResourceRecord>();
 
-            message = BuildSyntheticMessage(spec, answers, auth, rcode: 0);
+            message = BuildSyntheticMessage(spec, answers, auth, rcode: 0, dnssecStatus: DnssecStatus.Insecure);
             return true;
         }
 
@@ -329,22 +475,27 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
     /// <summary>
     /// Iteratively follows <c>CNAME</c> and RFC 6672 <c>DNAME</c> alias chains up to <see cref="MaxCnameDepth"/>,
-    /// handling inline hop-0 NXDOMAIN+CNAME referrals and filtering out-of-bailiwick answers.
+    /// propagating per-hop DNSSEC trust states, handling inline hop-0 NXDOMAIN+CNAME referrals, and filtering
+    /// out-of-bailiwick answers and unrequested DNSSEC records when <c>DO=0</c>.
     /// </summary>
     /// <param name="initialSpec">Initial question asked by the client.</param>
     /// <param name="nsDepth">Current recursion depth for glueless nameserver resolution.</param>
     /// <param name="useEdns">Whether to advertise EDNS0 upstream.</param>
-    /// <param name="dnssecOk">Whether to set <c>DO=1</c> upstream.</param>
+    /// <param name="effectiveDnssecOk">Internal DNSSEC query/cache flag (<see langword="true"/> whenever DNSSEC validation or client DO=1 is active).</param>
+    /// <param name="clientDnssecOk">Whether the client requested DNSSEC records (<c>DO=1</c>) in output sections.</param>
+    /// <param name="checkingDisabled">Whether <c>CD=1</c> is active.</param>
     /// <param name="perExchangeTimeout">Per-exchange TCP timeout.</param>
     /// <param name="activeNsResolutions">Cycle-guard set tracking active glueless NS hostname lookups.</param>
     /// <param name="metrics">Accumulator updated with cache hits, coalescing, and query counts.</param>
     /// <param name="cancellationToken">Budget/shutdown cancellation token.</param>
-    /// <returns>Complete final <see cref="DnsMessage"/> combining accumulated alias chain and terminal data.</returns>
+    /// <returns>Complete final <see cref="DnsMessage"/> combining accumulated alias chain, terminal data, and aggregate <see cref="DnssecStatus"/>.</returns>
     private async Task<DnsMessage> ResolveWithChasingAsync(
         DnsQuerySpec initialSpec,
         int nsDepth,
         bool useEdns,
-        bool dnssecOk,
+        bool effectiveDnssecOk,
+        bool clientDnssecOk,
+        bool checkingDisabled,
         TimeSpan perExchangeTimeout,
         HashSet<string> activeNsResolutions,
         ResolutionMetrics metrics,
@@ -356,6 +507,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
         var accumulatedCnames = new List<DnsResourceRecord>();
         var visitedTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        DnssecStatus aggregateDnssecStatus = _options.EnableDnssecValidation ? DnssecStatus.Secure : DnssecStatus.Indeterminate;
 
         for (int cnameHop = 0; cnameHop <= MaxCnameDepth; cnameHop++)
         {
@@ -372,7 +524,8 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 qClass,
                 nsDepth,
                 useEdns,
-                dnssecOk,
+                effectiveDnssecOk,
+                checkingDisabled,
                 perExchangeTimeout,
                 activeNsResolutions,
                 metrics,
@@ -382,10 +535,16 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             uint rcode = msg.EffectiveResponseCode;
             string answeringCut = step.AnsweringZoneCut ?? ".";
 
+            aggregateDnssecStatus = CombineDnssecStatuses(aggregateDnssecStatus, msg.DnssecStatus);
+            if (_options.EnableDnssecValidation && aggregateDnssecStatus == DnssecStatus.Bogus && !checkingDisabled)
+            {
+                return msg with { DnssecStatus = DnssecStatus.Bogus };
+            }
+
             // Check inline CNAME even on hop-0 NXDOMAIN before treating RCODE=3 as final, because out-of-bailiwick CNAME targets need chasing.
             if (rcode == 3)
             {
-                DnsResourceRecord? inlineCname = qType is not (5 or 43 or 46 or 47 or 48)
+                DnsResourceRecord? inlineCname = qType is not (5 or 43 or 46 or 47 or 48 or 50)
                     ? msg.Answers.FirstOrDefault(r =>
                         r.Type == 5 &&
                         DnsNameUtil.NormalizeFqdn(r.Name) == currentQName &&
@@ -397,16 +556,19 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 {
                     string inlineNext = DnsNameUtil.NormalizeFqdn(((DomainTargetRecordData)inlineCname.ParsedData!).TargetDomain);
                     accumulatedCnames.Add(inlineCname);
-                    if (dnssecOk)
+                    if (clientDnssecOk)
                     {
                         accumulatedCnames.AddRange(msg.Answers.Where(r =>
                             DnsNameUtil.NormalizeFqdn(r.Name) == currentQName && IsMatchingRrsig(r, 5)));
                     }
 
-                    if (TryCheckInlineTerminalNxDomain(msg, inlineNext, answeringCut, accumulatedCnames, visitedTargets, out string? nextHopTarget))
+                    if (TryCheckInlineTerminalNxDomain(msg, inlineNext, answeringCut, clientDnssecOk, accumulatedCnames, visitedTargets, out string? nextHopTarget))
                     {
                         _logger.LogDebug("Confirmed in-bailiwick terminal NXDOMAIN at '{TerminalTarget}' after CNAME chain.", nextHopTarget);
-                        return BuildSyntheticMessage(initialSpec, accumulatedCnames, msg.Authorities, rcode: 3);
+                        return FilterMessageToClientDo(
+                            BuildSyntheticMessage(initialSpec, accumulatedCnames, msg.Authorities, rcode: 3, dnssecStatus: aggregateDnssecStatus),
+                            qType,
+                            clientDnssecOk);
                     }
 
                     currentQName = nextHopTarget!;
@@ -416,32 +578,44 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
                 if (accumulatedCnames.Count == 0)
                 {
-                    return FilterMessageToBailiwick(msg, answeringCut);
+                    DnsMessage filtered = FilterMessageToBailiwick(msg, answeringCut);
+                    return FilterMessageToClientDo(filtered with { DnssecStatus = aggregateDnssecStatus }, qType, clientDnssecOk);
                 }
 
-                return BuildSyntheticMessage(initialSpec, accumulatedCnames, msg.Authorities, rcode: 3);
+                return FilterMessageToClientDo(
+                    BuildSyntheticMessage(initialSpec, accumulatedCnames, msg.Authorities, rcode: 3, dnssecStatus: aggregateDnssecStatus),
+                    qType,
+                    clientDnssecOk);
             }
 
             // Check whether in-bailiwick direct target records satisfy the query directly.
             List<DnsResourceRecord> directMatches = msg.Answers
                 .Where(r => DnsNameUtil.NormalizeFqdn(r.Name) == currentQName &&
                             DnsNameUtil.IsSubdomainOrEqual(r.Name, answeringCut) &&
-                            (qType == 255 || r.Type == qType || (dnssecOk && IsMatchingRrsig(r, qType))))
+                            (qType == 255 || r.Type == qType || (clientDnssecOk && IsMatchingRrsig(r, qType))))
                 .ToList();
 
             if (directMatches.Any(r => qType == 255 || r.Type == qType))
             {
                 if (accumulatedCnames.Count == 0)
                 {
-                    return FilterMessageToBailiwick(msg, answeringCut);
+                    // Return only client-matching Answer records plus matching RRSIGs when DO=1.
+                    DnsMessage filtered = FilterMessageToBailiwick(msg, answeringCut);
+                    DnsMessage cleaned = qType == 255
+                        ? filtered
+                        : filtered with { Answers = directMatches };
+                    return FilterMessageToClientDo(cleaned with { DnssecStatus = aggregateDnssecStatus }, qType, clientDnssecOk);
                 }
 
                 accumulatedCnames.AddRange(directMatches);
-                return BuildSyntheticMessage(initialSpec, accumulatedCnames, msg.Authorities, rcode: 0);
+                return FilterMessageToClientDo(
+                    BuildSyntheticMessage(initialSpec, accumulatedCnames, msg.Authorities, rcode: 0, dnssecStatus: aggregateDnssecStatus),
+                    qType,
+                    clientDnssecOk);
             }
 
             // Follow CNAME indirection when the requested type itself is not CNAME/DNSSEC-zone metadata.
-            DnsResourceRecord? cnameRec = qType is not (5 or 43 or 46 or 47 or 48)
+            DnsResourceRecord? cnameRec = qType is not (5 or 43 or 46 or 47 or 48 or 50)
                 ? msg.Answers.FirstOrDefault(r =>
                     r.Type == 5 &&
                     DnsNameUtil.NormalizeFqdn(r.Name) == currentQName &&
@@ -455,7 +629,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 _logger.LogDebug("Following CNAME hop #{Hop}: '{Source}' -> '{Target}'.", cnameHop + 1, currentQName, nextTarget);
                 accumulatedCnames.Add(cnameRec);
 
-                if (dnssecOk)
+                if (clientDnssecOk)
                 {
                     accumulatedCnames.AddRange(msg.Answers.Where(r =>
                         DnsNameUtil.NormalizeFqdn(r.Name) == currentQName && IsMatchingRrsig(r, 5)));
@@ -466,18 +640,33 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                     answeringCut,
                     nextTarget,
                     qType,
-                    dnssecOk,
+                    effectiveDnssecOk,
+                    clientDnssecOk,
                     accumulatedCnames,
                     visitedTargets,
-                    out List<DnsResourceRecord>? finalMatches,
+                    out List<DnsResourceRecord>? cacheFinalMatches,
                     out string? remainingTarget))
                 {
-                    if (qType != 255 && finalMatches is not null &&
+                    if (qType != 255 && cacheFinalMatches is not null &&
+                        aggregateDnssecStatus != DnssecStatus.Bogus &&
                         DnsNameUtil.IsSubdomainOrEqual(remainingTarget!, answeringCut))
                     {
-                        _cache.StorePositive(remainingTarget!, qType, qClass, dnssecOk, isCnameAlias: false, finalMatches, msg.Authorities, CredibilityRank.Authoritative);
+                        _cache.StorePositive(
+                            remainingTarget!,
+                            qType,
+                            qClass,
+                            effectiveDnssecOk,
+                            isCnameAlias: false,
+                            cacheFinalMatches,
+                            msg.Authorities,
+                            CredibilityRank.Authoritative,
+                            aggregateDnssecStatus);
                     }
-                    return BuildSyntheticMessage(initialSpec, accumulatedCnames, msg.Authorities, rcode: 0);
+
+                    return FilterMessageToClientDo(
+                        BuildSyntheticMessage(initialSpec, accumulatedCnames, msg.Authorities, rcode: 0, dnssecStatus: aggregateDnssecStatus),
+                        qType,
+                        clientDnssecOk);
                 }
 
                 currentQName = remainingTarget ?? nextTarget;
@@ -501,7 +690,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                     owner, target, currentQName, synthesizedTarget);
 
                 accumulatedCnames.Add(dnameRec);
-                if (dnssecOk)
+                if (clientDnssecOk)
                 {
                     accumulatedCnames.AddRange(msg.Answers.Where(r =>
                         DnsNameUtil.NormalizeFqdn(r.Name) == owner && IsMatchingRrsig(r, 39)));
@@ -524,14 +713,344 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
             if (accumulatedCnames.Count == 0)
             {
-                return FilterMessageToBailiwick(msg, answeringCut);
+                DnsMessage filtered = FilterMessageToBailiwick(msg, answeringCut);
+                return FilterMessageToClientDo(filtered with { DnssecStatus = aggregateDnssecStatus }, qType, clientDnssecOk);
             }
 
-            return BuildSyntheticMessage(initialSpec, accumulatedCnames, msg.Authorities, rcode: 0);
+            return FilterMessageToClientDo(
+                BuildSyntheticMessage(initialSpec, accumulatedCnames, msg.Authorities, rcode: 0, dnssecStatus: aggregateDnssecStatus),
+                qType,
+                clientDnssecOk);
         }
 
         _logger.LogWarning("Exceeded maximum CNAME/DNAME hop depth ({MaxDepth}) resolving '{QName}'.", MaxCnameDepth, initialSpec.DomainName);
         throw new InvalidDataException($"Exceeded maximum CNAME/DNAME depth ({MaxCnameDepth}) resolving '{initialSpec.DomainName}'.");
+    }
+
+    /// <summary>
+    /// Combines sequential DNSSEC validation statuses across CNAME/DNAME hops, treating <c>Bogus</c> as dominant,
+    /// followed by <c>Insecure</c>, <c>Indeterminate</c>, and <c>Secure</c> (only when all hops verify cleanly).
+    /// </summary>
+    /// <param name="accumulated">Prior aggregate status across previous hops.</param>
+    /// <param name="hopStatus">Status produced by the latest hop.</param>
+    /// <returns>Combined <see cref="DnssecStatus"/>.</returns>
+    private static DnssecStatus CombineDnssecStatuses(DnssecStatus accumulated, DnssecStatus hopStatus)
+    {
+        if (accumulated == DnssecStatus.Bogus || hopStatus == DnssecStatus.Bogus) return DnssecStatus.Bogus;
+        if (accumulated == DnssecStatus.Indeterminate || hopStatus == DnssecStatus.Indeterminate) return DnssecStatus.Indeterminate;
+        if (accumulated == DnssecStatus.Insecure || hopStatus == DnssecStatus.Insecure) return DnssecStatus.Insecure;
+        return DnssecStatus.Secure;
+    }
+
+    /// <summary>
+    /// Maximizes cached knowledge and response payloads for a top-level query namespace by harvesting uncached
+    /// configured RR types (<c>A</c>, <c>AAAA</c>, <c>NS</c>, <c>MX</c>, <c>TXT</c>, <c>SOA</c>, <c>CAA</c>, <c>HTTPS</c>)
+    /// plus in-namespace subdomain targets within <see cref="DnsServerOptions.NamespaceHarvestTimeout"/> and stuffing
+    /// all live cached namespace records into <see cref="DnsMessage.Additionals"/>.
+    /// </summary>
+    /// <param name="rootDomain">Normalized top-level queried domain name.</param>
+    /// <param name="initialSpec">Client query specification.</param>
+    /// <param name="baseMessage">Primary validated <see cref="DnsMessage"/> returned by CNAME/direct lookup.</param>
+    /// <param name="useEdns">Whether EDNS0 is enabled.</param>
+    /// <param name="effectiveDnssecOk">Internal DNSSEC query/cache flag.</param>
+    /// <param name="clientDnssecOk">Whether the client requested DNSSEC records (<c>DO=1</c>).</param>
+    /// <param name="checkingDisabled">Whether <c>CD=1</c> is set.</param>
+    /// <param name="perExchangeTimeout">Per-exchange TCP timeout.</param>
+    /// <param name="requestStartTicks">Request start monotonic timestamp for budget clamping.</param>
+    /// <param name="totalBudget">Total client resolution budget.</param>
+    /// <param name="metrics">Resolution metrics accumulator.</param>
+    /// <param name="cancellationToken">Budget/shutdown cancellation token.</param>
+    /// <returns>Enriched <see cref="DnsMessage"/> carrying full cached namespace context.</returns>
+    private async Task<DnsMessage> MaximizeNamespaceCacheAndResponseAsync(
+        string rootDomain,
+        DnsQuerySpec initialSpec,
+        DnsMessage baseMessage,
+        bool useEdns,
+        bool effectiveDnssecOk,
+        bool clientDnssecOk,
+        bool checkingDisabled,
+        TimeSpan perExchangeTimeout,
+        long requestStartTicks,
+        TimeSpan totalBudget,
+        ResolutionMetrics metrics,
+        CancellationToken cancellationToken)
+    {
+        // Determine how much time remains before the overall client budget expires and cap harvest by NamespaceHarvestTimeout.
+        long elapsedMs = Math.Max(0, Environment.TickCount64 - requestStartTicks);
+        long remainingBudgetMs = Math.Max(0, (long)totalBudget.TotalMilliseconds - elapsedMs);
+        long harvestCapMs = Math.Min((long)_options.NamespaceHarvestTimeout.TotalMilliseconds, remainingBudgetMs / 2);
+
+        if (harvestCapMs >= 100 && rootDomain != ".")
+        {
+            var typesToHarvest = new List<ushort>();
+            foreach (string typeText in _options.NamespaceHarvestTypes)
+            {
+                if (!DnsTypes.TryParseRecordType(typeText, out ushort harvestType)) continue;
+                if (harvestType == initialSpec.QType || harvestType is 0 or 41 or 255) continue;
+
+                if (!_cache.TryGetEntry(rootDomain, harvestType, initialSpec.QClass, effectiveDnssecOk, out _))
+                {
+                    typesToHarvest.Add(harvestType);
+                }
+            }
+
+            if (typesToHarvest.Count > 0)
+            {
+                using var harvestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                harvestCts.CancelAfter(TimeSpan.FromMilliseconds(harvestCapMs));
+                using var gate = new SemaphoreSlim(4, 4);
+
+                _logger.LogDebug("Harvesting {Count} uncached RR types for namespace '{Domain}' within {BudgetMs}ms.",
+                    typesToHarvest.Count, rootDomain, harvestCapMs);
+
+                Task[] tasks = typesToHarvest.Select(async hType =>
+                {
+                    await gate.WaitAsync(harvestCts.Token);
+                    try
+                    {
+                        var localMetrics = new ResolutionMetrics();
+                        await ResolveSingleStepCoalescedAsync(
+                            rootDomain,
+                            hType,
+                            initialSpec.QClass,
+                            nsDepth: 0,
+                            useEdns,
+                            effectiveDnssecOk,
+                            checkingDisabled,
+                            perExchangeTimeout,
+                            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                            localMetrics,
+                            harvestCts.Token);
+
+                        Interlocked.Add(ref metrics.HarvestNetworkQueries, localMetrics.NetworkQueries);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Harvest timeout/cancellation never fails the client's primary query.
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(ex, "Non-fatal namespace harvest error for ({Domain}, {QType}).",
+                            rootDomain, DnsTypes.FormatRecordType(hType));
+                    }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                }).ToArray();
+
+                try
+                {
+                    await Task.WhenAll(tasks);
+                }
+                catch
+                {
+                    // Handled per task cleanly.
+                }
+
+                // Opportunistically harvest A/AAAA for any newly discovered in-namespace subdomains (e.g., ns1/mail under rootDomain).
+                if (!harvestCts.IsCancellationRequested)
+                {
+                    await HarvestDiscoveredSubdomainAddressesAsync(
+                        rootDomain,
+                        initialSpec.QClass,
+                        useEdns,
+                        effectiveDnssecOk,
+                        checkingDisabled,
+                        perExchangeTimeout,
+                        metrics,
+                        harvestCts.Token);
+                }
+            }
+        }
+
+        metrics.FlushHarvestQueries();
+        return EnrichMessageWithNamespaceRecords(rootDomain, initialSpec, baseMessage, clientDnssecOk);
+    }
+
+    /// <summary>
+    /// Discovers in-namespace subdomain hosts (such as <c>NS</c>/<c>MX</c> targets inside <paramref name="rootDomain"/>)
+    /// already cached for <paramref name="rootDomain"/> and harvests missing <c>A</c>/<c>AAAA</c> records for them.
+    /// </summary>
+    /// <param name="rootDomain">Normalized parent domain namespace.</param>
+    /// <param name="qclass">DNS class code.</param>
+    /// <param name="useEdns">Whether EDNS0 is enabled.</param>
+    /// <param name="effectiveDnssecOk">Internal DNSSEC query/cache flag.</param>
+    /// <param name="checkingDisabled">Whether <c>CD=1</c> is set.</param>
+    /// <param name="perExchangeTimeout">Per-exchange TCP timeout.</param>
+    /// <param name="metrics">Metrics accumulator.</param>
+    /// <param name="harvestToken">Sub-budget cancellation token.</param>
+    private async Task HarvestDiscoveredSubdomainAddressesAsync(
+        string rootDomain,
+        ushort qclass,
+        bool useEdns,
+        bool effectiveDnssecOk,
+        bool checkingDisabled,
+        TimeSpan perExchangeTimeout,
+        ResolutionMetrics metrics,
+        CancellationToken harvestToken)
+    {
+        List<DnsResourceRecord> cachedNamespace = _cache.GetNamespaceRecords(rootDomain, qclass, effectiveDnssecOk);
+        var subTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (DnsResourceRecord rr in cachedNamespace)
+        {
+            string? candidate = rr.ParsedData switch
+            {
+                DomainTargetRecordData dt => DnsNameUtil.NormalizeFqdn(dt.TargetDomain),
+                PrefDomainRecordData mx => DnsNameUtil.NormalizeFqdn(mx.TargetDomain),
+                SrvRecordData srv => DnsNameUtil.NormalizeFqdn(srv.Target),
+                _ => null
+            };
+
+            if (candidate is not null &&
+                DnsNameUtil.IsStrictSubdomain(candidate, rootDomain))
+            {
+                subTargets.Add(candidate);
+            }
+        }
+
+        if (subTargets.Count == 0) return;
+
+        var missingSubQueries = new List<(string Host, ushort Type)>();
+        foreach (string sub in subTargets.Take(4))
+        {
+            if (!_cache.TryGetEntry(sub, 1, qclass, effectiveDnssecOk, out _))
+            {
+                missingSubQueries.Add((sub, 1));
+            }
+            if (!_cache.TryGetEntry(sub, 28, qclass, effectiveDnssecOk, out _))
+            {
+                missingSubQueries.Add((sub, 28));
+            }
+        }
+
+        if (missingSubQueries.Count == 0) return;
+
+        using var gate = new SemaphoreSlim(4, 4);
+        Task[] tasks = missingSubQueries.Select(async item =>
+        {
+            await gate.WaitAsync(harvestToken);
+            try
+            {
+                var localMetrics = new ResolutionMetrics();
+                await ResolveSingleStepCoalescedAsync(
+                    item.Host,
+                    item.Type,
+                    qclass,
+                    nsDepth: 0,
+                    useEdns,
+                    effectiveDnssecOk,
+                    checkingDisabled,
+                    perExchangeTimeout,
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                    localMetrics,
+                    harvestToken);
+                Interlocked.Add(ref metrics.HarvestNetworkQueries, localMetrics.NetworkQueries);
+            }
+            catch
+            {
+                // Best-effort subdomain harvest.
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }).ToArray();
+
+        try { await Task.WhenAll(tasks); } catch { /* ignore */ }
+    }
+
+    /// <summary>
+    /// Populates <see cref="DnsMessage.Authorities"/> (zone <c>NS</c> when appropriate) and <see cref="DnsMessage.Additionals"/>
+    /// with every unique live record cached inside the <paramref name="rootDomain"/> namespace.
+    /// </summary>
+    /// <param name="rootDomain">Normalized queried namespace root domain.</param>
+    /// <param name="initialSpec">Original client question specification.</param>
+    /// <param name="msg">Validated primary response message.</param>
+    /// <param name="clientDnssecOk">Whether DNSSEC records (<c>RRSIG</c>, etc.) should be included in the client response.</param>
+    /// <returns>Copy of <paramref name="msg"/> enriched with deduplicated namespace records.</returns>
+    private DnsMessage EnrichMessageWithNamespaceRecords(
+        string rootDomain,
+        DnsQuerySpec initialSpec,
+        DnsMessage msg,
+        bool clientDnssecOk)
+    {
+        List<DnsResourceRecord> namespaceRecords = _cache.GetNamespaceRecords(rootDomain, initialSpec.QClass, includeDnssec: clientDnssecOk);
+        if (namespaceRecords.Count == 0)
+        {
+            return msg;
+        }
+
+        var existingKeys = new HashSet<RecordDeduplicationKey>();
+        foreach (DnsResourceRecord r in msg.Answers) existingKeys.Add(RecordDeduplicationKey.From(r));
+        foreach (DnsResourceRecord r in msg.Authorities) existingKeys.Add(RecordDeduplicationKey.From(r));
+
+        List<DnsResourceRecord> updatedAuthorities = msg.Authorities.ToList();
+        if (!_options.MinimalResponses && updatedAuthorities.Count == 0 && msg.EffectiveResponseCode == 0)
+        {
+            foreach (DnsResourceRecord nsOrSig in namespaceRecords.Where(r =>
+                DnsNameUtil.NormalizeFqdn(r.Name) == rootDomain &&
+                (r.Type == 2 || (clientDnssecOk && IsMatchingRrsig(r, 2)))))
+            {
+                var dk = RecordDeduplicationKey.From(nsOrSig);
+                if (existingKeys.Add(dk))
+                {
+                    updatedAuthorities.Add(nsOrSig);
+                }
+            }
+        }
+
+        var updatedAdditionals = new List<DnsResourceRecord>();
+        foreach (DnsResourceRecord nsRec in namespaceRecords)
+        {
+            var dk = RecordDeduplicationKey.From(nsRec);
+            if (existingKeys.Add(dk))
+            {
+                updatedAdditionals.Add(nsRec);
+            }
+        }
+
+        foreach (DnsResourceRecord existingAdd in msg.Additionals)
+        {
+            if (existingAdd.Type == 41) continue;
+            var dk = RecordDeduplicationKey.From(existingAdd);
+            if (existingKeys.Add(dk))
+            {
+                updatedAdditionals.Add(existingAdd);
+            }
+        }
+
+        return msg with
+        {
+            Authorities = updatedAuthorities,
+            Additionals = updatedAdditionals
+        };
+    }
+
+    /// <summary>
+    /// Strips unrequested DNSSEC metadata RRs (<c>RRSIG</c>, <c>NSEC</c>, <c>NSEC3</c>, <c>DS</c>, <c>DNSKEY</c>)
+    /// from response sections when the client did not set <c>DO=1</c> and did not explicitly query that type.
+    /// </summary>
+    /// <param name="msg">Message produced using internal <c>DO=1</c> validation.</param>
+    /// <param name="requestedQType">Client's requested RR type.</param>
+    /// <param name="clientDnssecOk">Client <c>DO</c> flag.</param>
+    /// <returns>Filtered <see cref="DnsMessage"/> respecting client <c>DO=0</c>.</returns>
+    private static DnsMessage FilterMessageToClientDo(DnsMessage msg, ushort requestedQType, bool clientDnssecOk)
+    {
+        if (clientDnssecOk || requestedQType is 43 or 46 or 47 or 48 or 50 or 51 or 255)
+        {
+            return msg;
+        }
+
+        static bool KeepForDo0(DnsResourceRecord r, ushort qtype) =>
+            r.Type == qtype || r.Type is not (43 or 46 or 47 or 48 or 50 or 51);
+
+        List<DnsResourceRecord> answers = msg.Answers.Where(r => KeepForDo0(r, requestedQType)).ToList();
+        List<DnsResourceRecord> auth = msg.Authorities.Where(r => KeepForDo0(r, requestedQType)).ToList();
+        List<DnsResourceRecord> add = msg.Additionals.Where(r => KeepForDo0(r, requestedQType)).ToList();
+
+        return msg with { Answers = answers, Authorities = auth, Additionals = add };
     }
 
     /// <summary>
@@ -560,7 +1079,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     }
 
     /// <summary>
-    /// Resolves a single (QName, QType, QClass, DO) step via cache first, bypassing SingleFlight for <c>ANY</c> or
+    /// Resolves a single (QName, QType, QClass, DO, CD) step via cache first, bypassing SingleFlight for <c>ANY</c> or
     /// nested glueless NS resolution (<c>nsDepth &gt; 0</c>), and coalescing duplicate concurrent flights on SingleFlight.
     /// </summary>
     /// <param name="qname">Normalized target domain name.</param>
@@ -569,11 +1088,12 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <param name="nsDepth">Recursion depth of glueless NS lookup.</param>
     /// <param name="useEdns">Whether EDNS0 is enabled.</param>
     /// <param name="dnssecOk">DNSSEC-OK bit.</param>
+    /// <param name="checkingDisabled">Whether Checking Disabled (<c>CD=1</c>) is set.</param>
     /// <param name="perExchangeTimeout">Per-exchange TCP timeout.</param>
     /// <param name="activeNsResolutions">Cyclic NS lookup guard set.</param>
     /// <param name="metrics">Resolution metrics accumulator.</param>
     /// <param name="callerToken">Caller budget/cancellation token.</param>
-    /// <returns>Step <see cref="SingleFlightResult"/> containing resolved message and answering zone cut.</returns>
+    /// <returns>Step <see cref="SingleFlightResult"/> containing resolved message, DNSSEC status, and answering zone cut.</returns>
     private async Task<SingleFlightResult> ResolveSingleStepCoalescedAsync(
         string qname,
         ushort qtype,
@@ -581,6 +1101,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         int nsDepth,
         bool useEdns,
         bool dnssecOk,
+        bool checkingDisabled,
         TimeSpan perExchangeTimeout,
         HashSet<string> activeNsResolutions,
         ResolutionMetrics metrics,
@@ -590,9 +1111,10 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         if (qtype != 255 && TryLookupCacheWithDname(qname, qtype, qclass, dnssecOk, out SingleFlightResult? cachedStep))
         {
             metrics.CacheHits++;
-            _logger.LogDebug("Cache HIT for ({QName}, {QType}, {QClass}, DO={DO}) -> {Kind}.",
+            _logger.LogDebug("Cache HIT for ({QName}, {QType}, {QClass}, DO={DO}, Dnssec={Dnssec}) -> {Kind}.",
                 qname, DnsTypes.FormatRecordType(qtype), DnsTypes.FormatClass(qclass), dnssecOk,
-                cachedStep!.Message.EffectiveResponseCode == 3 ? "NXDOMAIN" :
+                cachedStep!.Message.DnssecStatus,
+                cachedStep.Message.EffectiveResponseCode == 3 ? "NXDOMAIN" :
                 cachedStep.Message.Answers.Count > 0 ? "POSITIVE" : "NODATA");
             return cachedStep;
         }
@@ -609,7 +1131,8 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 qname, DnsTypes.FormatRecordType(qtype), nsDepth);
 
             SingleFlightResult directResult = await ExecuteModeLookupAsync(
-                qname, qtype, qclass, nsDepth, useEdns, dnssecOk, perExchangeTimeout, activeNsResolutions, callerToken);
+                qname, qtype, qclass, nsDepth, useEdns, dnssecOk, perExchangeTimeout, activeNsResolutions, callerToken,
+                checkingDisabled: checkingDisabled, skipDnssecValidation: nsDepth > 0, skipCacheStore: false, allowPrewarm: nsDepth == 0);
 
             metrics.NetworkQueries += directResult.NetworkQueries;
             if (directResult.LastResponder is not null) metrics.LastResponder = directResult.LastResponder;
@@ -617,7 +1140,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         }
 
         // SingleFlight leader/follower deduplication across concurrent identical cache misses.
-        var sfKey = new SingleFlightKey(qname, qtype, qclass, dnssecOk);
+        var sfKey = new SingleFlightKey(qname, qtype, qclass, dnssecOk, checkingDisabled);
         object? currentReqId = DnsRequestContextAccessor.GetValue("RequestId");
         bool createdNew = false;
 
@@ -655,7 +1178,8 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     }
 
     /// <summary>
-    /// Queries <see cref="_cache"/> for direct hits, negative hits, or cached ancestor RFC 6672 <c>DNAME</c> records.
+    /// Queries <see cref="_cache"/> for direct hits, negative hits, or cached ancestor RFC 6672 <c>DNAME</c> records,
+    /// preserving cached <see cref="DnssecStatus"/> metadata.
     /// </summary>
     /// <param name="qname">Target normalized domain name.</param>
     /// <param name="qtype">16-bit RR type.</param>
@@ -669,9 +1193,9 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         {
             DnsMessage cachedMsg = cached!.Kind switch
             {
-                CachedResultKind.Positive => BuildSyntheticMessage(new DnsQuerySpec(qname, qtype, qclass), cached.Records, cached.AuthorityRecords, 0),
-                CachedResultKind.NxDomain => BuildSyntheticMessage(new DnsQuerySpec(qname, qtype, qclass), Array.Empty<DnsResourceRecord>(), cached.AuthorityRecords, 3),
-                _ => BuildSyntheticMessage(new DnsQuerySpec(qname, qtype, qclass), Array.Empty<DnsResourceRecord>(), cached.AuthorityRecords, 0)
+                CachedResultKind.Positive => BuildSyntheticMessage(new DnsQuerySpec(qname, qtype, qclass), cached.Records, cached.AuthorityRecords, 0, dnssecStatus: cached.DnssecStatus),
+                CachedResultKind.NxDomain => BuildSyntheticMessage(new DnsQuerySpec(qname, qtype, qclass), Array.Empty<DnsResourceRecord>(), cached.AuthorityRecords, 3, dnssecStatus: cached.DnssecStatus),
+                _ => BuildSyntheticMessage(new DnsQuerySpec(qname, qtype, qclass), Array.Empty<DnsResourceRecord>(), cached.AuthorityRecords, 0, dnssecStatus: cached.DnssecStatus)
             };
 
             string answeringCut = cached.Records.Count > 0 ? DnsNameUtil.NormalizeFqdn(cached.Records[0].Name) : qname;
@@ -693,7 +1217,8 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                         new DnsQuerySpec(qname, qtype, qclass),
                         dnameCached.Records,
                         dnameCached.AuthorityRecords,
-                        0);
+                        0,
+                        dnssecStatus: dnameCached.DnssecStatus);
                     result = new SingleFlightResult(dnameMsg, NetworkQueries: 0, LastResponder: null, AnsweringZoneCut: ancestor);
                     return true;
                 }
@@ -737,12 +1262,50 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 sfKey.DnssecOk,
                 perExchangeTimeout,
                 isolatedActiveNs,
-                sharedBudgetCts.Token);
+                sharedBudgetCts.Token,
+                checkingDisabled: sfKey.CheckingDisabled,
+                skipDnssecValidation: false,
+                skipCacheStore: false,
+                allowPrewarm: true);
         }
         finally
         {
             _inFlightLookups.TryRemove(sfKey, out _);
         }
+    }
+
+    /// <summary>
+    /// Fetches raw, unvalidated <c>DS</c> or <c>DNSKEY</c> records with <c>DO=1</c> on behalf of <see cref="IDnssecValidator"/>
+    /// without recursing into validation or incrementing domain tickers.
+    /// </summary>
+    /// <param name="qname">Target zone cut domain name.</param>
+    /// <param name="qtype">Record type (<c>43</c> = <c>DS</c> or <c>48</c> = <c>DNSKEY</c>).</param>
+    /// <param name="qclass">DNS class (typically <c>1</c> = IN).</param>
+    /// <param name="cancellationToken">Chain validation cancellation token.</param>
+    /// <returns>Raw <see cref="DnsMessage"/> carrying keys/signatures/denial proofs.</returns>
+    private async Task<DnsMessage> FetchDnssecChainRecordAsync(
+        string qname,
+        ushort qtype,
+        ushort qclass,
+        CancellationToken cancellationToken)
+    {
+        var activeNs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        SingleFlightResult res = await ExecuteModeLookupAsync(
+            qname,
+            qtype,
+            qclass,
+            nsDepth: 0,
+            useEdns: true,
+            dnssecOk: true,
+            _options.UpstreamQueryTimeout,
+            activeNs,
+            cancellationToken,
+            checkingDisabled: true,
+            skipDnssecValidation: true,
+            skipCacheStore: true,
+            allowPrewarm: false);
+
+        return res.Message;
     }
 
     /// <summary>
@@ -758,6 +1321,10 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <param name="perExchangeTimeout">Per-exchange TCP timeout.</param>
     /// <param name="activeNsResolutions">Cyclic NS lookup guard set.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="checkingDisabled">Whether Checking Disabled (<c>CD=1</c>) bit should be propagated.</param>
+    /// <param name="skipDnssecValidation">Skips invoking <see cref="IDnssecValidator"/> (used internally for DS/DNSKEY fetches and nested NS resolution).</param>
+    /// <param name="skipCacheStore">Skips storing positive/negative RRSets in <see cref="_cache"/> (still caches zone delegations).</param>
+    /// <param name="allowPrewarm">Permits RFC 9156 ancestor delegation prewarm in iterative mode.</param>
     /// <returns>Step resolution result.</returns>
     private Task<SingleFlightResult> ExecuteModeLookupAsync(
         string qname,
@@ -768,15 +1335,19 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         bool dnssecOk,
         TimeSpan perExchangeTimeout,
         HashSet<string> activeNsResolutions,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool checkingDisabled,
+        bool skipDnssecValidation,
+        bool skipCacheStore,
+        bool allowPrewarm)
     {
         return _options.ResolutionMode switch
         {
             DnsResolutionMode.PredefinedUpstream => ExecutePredefinedUpstreamLookupAsync(
-                qname, qtype, qclass, useEdns, dnssecOk, perExchangeTimeout, cancellationToken),
+                qname, qtype, qclass, useEdns, dnssecOk, checkingDisabled, skipDnssecValidation, skipCacheStore, perExchangeTimeout, cancellationToken),
 
             DnsResolutionMode.RecursiveFromRoots => ExecuteIterativeLookupAsync(
-                qname, qtype, qclass, nsDepth, useEdns, dnssecOk, perExchangeTimeout, activeNsResolutions, cancellationToken),
+                qname, qtype, qclass, nsDepth, useEdns, dnssecOk, checkingDisabled, skipDnssecValidation, skipCacheStore, allowPrewarm, perExchangeTimeout, activeNsResolutions, cancellationToken),
 
             _ => throw new InvalidOperationException($"Unsupported resolution mode '{_options.ResolutionMode}'.")
         };
@@ -784,13 +1355,16 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
     /// <summary>
     /// Resolves a lookup step by forwarding over TCP-only (<c>RD=1</c>) to configured <see cref="DnsServerOptions.PredefinedUpstreamServers"/>
-    /// ranked by backoff status and EWMA RTT, caching positive/negative outcomes.
+    /// ranked by backoff status and EWMA RTT, validating DNSSEC and opportunistically harvesting in-bailiwick records.
     /// </summary>
     /// <param name="qname">Normalized target FQDN.</param>
     /// <param name="qtype">16-bit RR type.</param>
     /// <param name="qclass">16-bit DNS class.</param>
     /// <param name="useEdns">Whether to include EDNS0.</param>
     /// <param name="dnssecOk">Whether to set <c>DO=1</c>.</param>
+    /// <param name="checkingDisabled">Whether to set <c>CD=1</c>.</param>
+    /// <param name="skipDnssecValidation">Whether to bypass validator execution.</param>
+    /// <param name="skipCacheStore">Whether to bypass cache storage.</param>
     /// <param name="perExchangeTimeout">Per-exchange TCP timeout.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Step result from the winning predefined upstream.</returns>
@@ -800,6 +1374,9 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         ushort qclass,
         bool useEdns,
         bool dnssecOk,
+        bool checkingDisabled,
+        bool skipDnssecValidation,
+        bool skipCacheStore,
         TimeSpan perExchangeTimeout,
         CancellationToken cancellationToken)
     {
@@ -825,6 +1402,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 recursionDesired: true,
                 useEdns,
                 dnssecOk,
+                checkingDisabled,
                 perExchangeTimeout,
                 validateResponse: (qr, ep, isLast) =>
                 {
@@ -863,16 +1441,41 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             respondingServer, qname, DnsTypes.FormatRecordType(qtype), DnsTypes.FormatRCode(finalRcode),
             acceptedResponse.Answers.Count, acceptedResponse.Authorities.Count, acceptedResponse.Additionals.Count);
 
-        // Store negative NXDOMAIN, direct answers, reachable alias chains, or NODATA cleanly.
+        // Validate DNSSEC chain anchored at IANA Root KSKs when enabled and not bypassed.
+        DnssecStatus dnssecStatus = DnssecStatus.Indeterminate;
+        if (!skipDnssecValidation && _options.EnableDnssecValidation)
+        {
+            dnssecStatus = await _dnssecValidator.ValidateMessageAsync(
+                wireSpec,
+                acceptedResponse,
+                FetchDnssecChainRecordAsync,
+                cancellationToken);
+
+            acceptedResponse = acceptedResponse with { DnssecStatus = dnssecStatus };
+
+            if (dnssecStatus == DnssecStatus.Bogus)
+            {
+                _logger.LogWarning("DNSSEC validation returned Bogus for predefined upstream answer ({QName}, {QType}); skipping cache store.",
+                    qname, DnsTypes.FormatRecordType(qtype));
+                return new SingleFlightResult(acceptedResponse, networkQueries, respondingServer, ".");
+            }
+        }
+
+        if (skipCacheStore)
+        {
+            return new SingleFlightResult(acceptedResponse, networkQueries, respondingServer, ".");
+        }
+
+        // Store negative NXDOMAIN, direct answers, reachable alias chains, or NODATA cleanly with validated DNSSEC status.
         if (finalRcode == 3)
         {
             if (acceptedResponse.Answers.Count == 0)
             {
-                CacheValidNegativeSoa(qname, qtype, qclass, dnssecOk, isNxDomain: true, ".", acceptedResponse.Authorities);
+                CacheValidNegativeSoa(qname, qtype, qclass, dnssecOk, isNxDomain: true, ".", acceptedResponse.Authorities, dnssecStatus);
             }
             else
             {
-                CacheReachableChainCnamesAndDnames(acceptedResponse, qname, qclass, dnssecOk);
+                CacheReachableChainCnamesAndDnames(acceptedResponse, qname, qclass, dnssecOk, dnssecStatus);
             }
             return new SingleFlightResult(acceptedResponse, networkQueries, respondingServer, ".");
         }
@@ -888,31 +1491,41 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
                 if (direct.Any(r => r.Type == qtype))
                 {
-                    _cache.StorePositive(qname, qtype, qclass, dnssecOk, isCnameAlias: false, direct, acceptedResponse.Authorities, CredibilityRank.Authoritative);
+                    _cache.StorePositive(qname, qtype, qclass, dnssecOk, isCnameAlias: false, direct, acceptedResponse.Authorities, CredibilityRank.Authoritative, dnssecStatus);
                 }
                 else
                 {
-                    CacheReachableChainCnamesAndDnames(acceptedResponse, qname, qclass, dnssecOk);
+                    CacheReachableChainCnamesAndDnames(acceptedResponse, qname, qclass, dnssecOk, dnssecStatus);
                 }
             }
 
+            HarvestResponseRecordsToCache(acceptedResponse, ".", qname, qtype, qclass, dnssecOk, dnssecStatus);
             return new SingleFlightResult(acceptedResponse, networkQueries, respondingServer, ".");
         }
 
-        CacheValidNegativeSoa(qname, qtype, qclass, dnssecOk, isNxDomain: false, ".", acceptedResponse.Authorities);
+        CacheValidNegativeSoa(qname, qtype, qclass, dnssecOk, isNxDomain: false, ".", acceptedResponse.Authorities, dnssecStatus);
+        HarvestResponseRecordsToCache(acceptedResponse, ".", qname, qtype, qclass, dnssecOk, dnssecStatus);
         return new SingleFlightResult(acceptedResponse, networkQueries, respondingServer, ".");
     }
 
     /// <summary>
     /// Walks only the contiguous CNAME/DNAME chain starting at <paramref name="startQName"/> inside a forwarding response
-    /// and caches those reachable aliases safely.
+    /// and caches those reachable aliases safely with validated <see cref="DnssecStatus"/>.
     /// </summary>
     /// <param name="msg">Upstream response message.</param>
     /// <param name="startQName">Normalized starting QNAME for the lookup step.</param>
     /// <param name="qclass">DNS class.</param>
     /// <param name="dnssecOk">Whether RRSIGs are bundled.</param>
-    private void CacheReachableChainCnamesAndDnames(DnsMessage msg, string startQName, ushort qclass, bool dnssecOk)
+    /// <param name="dnssecStatus">Validated DNSSEC status for the answer records.</param>
+    private void CacheReachableChainCnamesAndDnames(
+        DnsMessage msg,
+        string startQName,
+        ushort qclass,
+        bool dnssecOk,
+        DnssecStatus dnssecStatus)
     {
+        if (dnssecStatus == DnssecStatus.Bogus) return;
+
         string cursor = startQName;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -931,7 +1544,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                     toStore.AddRange(msg.Answers.Where(r =>
                         DnsNameUtil.NormalizeFqdn(r.Name) == cursor && IsMatchingRrsig(r, 5)));
                 }
-                _cache.StorePositive(cursor, 5, qclass, dnssecOk, isCnameAlias: true, toStore, Array.Empty<DnsResourceRecord>(), CredibilityRank.Authoritative);
+                _cache.StorePositive(cursor, 5, qclass, dnssecOk, isCnameAlias: true, toStore, Array.Empty<DnsResourceRecord>(), CredibilityRank.Authoritative, dnssecStatus);
                 cursor = DnsNameUtil.NormalizeFqdn(((DomainTargetRecordData)cname.ParsedData!).TargetDomain);
                 continue;
             }
@@ -950,7 +1563,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                     toStore.AddRange(msg.Answers.Where(r =>
                         DnsNameUtil.NormalizeFqdn(r.Name) == owner && IsMatchingRrsig(r, 39)));
                 }
-                _cache.StorePositive(owner, 39, qclass, dnssecOk, isCnameAlias: false, toStore, Array.Empty<DnsResourceRecord>(), CredibilityRank.Authoritative);
+                _cache.StorePositive(owner, 39, qclass, dnssecOk, isCnameAlias: false, toStore, Array.Empty<DnsResourceRecord>(), CredibilityRank.Authoritative, dnssecStatus);
                 cursor = DnsNameUtil.SubstituteDname(cursor, owner, DnsNameUtil.NormalizeFqdn(((DomainTargetRecordData)dname.ParsedData!).TargetDomain));
                 continue;
             }
@@ -961,7 +1574,8 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
     /// <summary>
     /// Performs full iterative resolution (<c>RD=0</c>) over TCP-only from the closest cached delegation
-    /// (parent cut for <c>DS</c> Type 43) or IANA Root Hints, following NS referrals and resolving glueless NS targets on demand.
+    /// (parent cut for <c>DS</c> Type 43) or IANA Root Hints, following NS referrals, resolving glueless NS targets,
+    /// validating terminal answers/denials via DNSSEC, and harvesting in-bailiwick records into cache.
     /// </summary>
     /// <param name="qname">Normalized target FQDN.</param>
     /// <param name="qtype">16-bit RR type code.</param>
@@ -969,6 +1583,10 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <param name="nsDepth">Current recursion nesting depth for glueless NS resolution.</param>
     /// <param name="useEdns">Whether to advertise EDNS0.</param>
     /// <param name="dnssecOk">Whether to set <c>DO=1</c>.</param>
+    /// <param name="checkingDisabled">Whether Checking Disabled (<c>CD=1</c>) bit should be propagated.</param>
+    /// <param name="skipDnssecValidation">Whether to bypass <see cref="IDnssecValidator"/> execution.</param>
+    /// <param name="skipCacheStore">Whether to skip positive/negative cache writes.</param>
+    /// <param name="allowPrewarm">Whether to execute RFC 9156 ancestor prewarm.</param>
     /// <param name="perExchangeTimeout">Per-exchange TCP timeout.</param>
     /// <param name="activeNsResolutions">Cyclic NS lookup guard set.</param>
     /// <param name="cancellationToken">Budget/shutdown cancellation token.</param>
@@ -980,6 +1598,10 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         int nsDepth,
         bool useEdns,
         bool dnssecOk,
+        bool checkingDisabled,
+        bool skipDnssecValidation,
+        bool skipCacheStore,
+        bool allowPrewarm,
         TimeSpan perExchangeTimeout,
         HashSet<string> activeNsResolutions,
         CancellationToken cancellationToken)
@@ -987,7 +1609,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         int totalNetworkQueries = 0;
 
         // Prewarm shared ancestor NS delegations conservatively (up to 3 top ancestors) per RFC 9156.
-        if (qname != "." && nsDepth == 0)
+        if (allowPrewarm && qname != "." && nsDepth == 0)
         {
             totalNetworkQueries += await PrewarmSharedAncestorDelegationsAsync(
                 qname,
@@ -1032,6 +1654,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                     wireSpec,
                     useEdns,
                     dnssecOk,
+                    checkingDisabled,
                     perExchangeTimeout,
                     cancellationToken);
 
@@ -1063,6 +1686,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                             wireSpec,
                             useEdns,
                             dnssecOk,
+                            checkingDisabled,
                             perExchangeTimeout,
                             cancellationToken);
 
@@ -1088,15 +1712,58 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 acceptedResponse.Authorities.Count,
                 acceptedResponse.Additionals.Count);
 
+            // Determine whether this hop is an intermediate NS referral that should descend rather than terminate.
+            bool hasAuthoritativeSoa = acceptedResponse.Header.AuthoritativeAnswer &&
+                                       acceptedResponse.Authorities.Any(a => a.Type == 6);
+
+            if (finalRcode != 3 &&
+                acceptedResponse.Answers.Count == 0 &&
+                !hasAuthoritativeSoa &&
+                TryExtractReferral(acceptedResponse, zoneCut, qname, qtype, out string? nextZoneCut, out List<NsTarget>? nextServers))
+            {
+                _logger.LogDebug("Referral followed: '{OldCut}' -> '{NewCut}' ({NsCount} servers).",
+                    zoneCut, nextZoneCut, nextServers!.Count);
+
+                _cache.StoreDelegation(nextZoneCut!, nextServers);
+                zoneCut = nextZoneCut!;
+                zoneServers = nextServers;
+                continue;
+            }
+
+            // Terminal answer, NXDOMAIN, or authoritative NODATA reached: validate DNSSEC if enabled.
+            DnssecStatus dnssecStatus = DnssecStatus.Indeterminate;
+            if (!skipDnssecValidation && _options.EnableDnssecValidation)
+            {
+                dnssecStatus = await _dnssecValidator.ValidateMessageAsync(
+                    wireSpec,
+                    acceptedResponse,
+                    FetchDnssecChainRecordAsync,
+                    cancellationToken);
+
+                acceptedResponse = acceptedResponse with { DnssecStatus = dnssecStatus };
+
+                if (dnssecStatus == DnssecStatus.Bogus)
+                {
+                    _logger.LogWarning("DNSSEC validation returned Bogus for authoritative response ({QName}, {QType}, Zone='{ZoneCut}'); skipping cache store.",
+                        qname, DnsTypes.FormatRecordType(qtype), zoneCut);
+                    return new SingleFlightResult(acceptedResponse, totalNetworkQueries, respondingServer, zoneCut);
+                }
+            }
+
+            if (skipCacheStore)
+            {
+                return new SingleFlightResult(acceptedResponse, totalNetworkQueries, respondingServer, zoneCut);
+            }
+
             if (finalRcode == 3)
             {
                 if (acceptedResponse.Answers.Count == 0)
                 {
-                    CacheValidNegativeSoa(qname, qtype, qclass, dnssecOk, isNxDomain: true, zoneCut, acceptedResponse.Authorities);
+                    CacheValidNegativeSoa(qname, qtype, qclass, dnssecOk, isNxDomain: true, zoneCut, acceptedResponse.Authorities, dnssecStatus);
                 }
                 else
                 {
-                    CacheInBailiwickCnameAndDname(acceptedResponse, zoneCut, qclass, dnssecOk);
+                    CacheInBailiwickCnameAndDname(acceptedResponse, zoneCut, qclass, dnssecOk, dnssecStatus);
                 }
                 return new SingleFlightResult(acceptedResponse, totalNetworkQueries, respondingServer, zoneCut);
             }
@@ -1113,39 +1780,94 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
                     if (direct.Any(r => r.Type == qtype))
                     {
-                        _cache.StorePositive(qname, qtype, qclass, dnssecOk, isCnameAlias: false, direct, acceptedResponse.Authorities, CredibilityRank.Authoritative);
+                        _cache.StorePositive(qname, qtype, qclass, dnssecOk, isCnameAlias: false, direct, acceptedResponse.Authorities, CredibilityRank.Authoritative, dnssecStatus);
                     }
                     else
                     {
-                        CacheInBailiwickCnameAndDname(acceptedResponse, zoneCut, qclass, dnssecOk);
+                        CacheInBailiwickCnameAndDname(acceptedResponse, zoneCut, qclass, dnssecOk, dnssecStatus);
                     }
                 }
 
+                HarvestResponseRecordsToCache(acceptedResponse, zoneCut, qname, qtype, qclass, dnssecOk, dnssecStatus);
                 return new SingleFlightResult(acceptedResponse, totalNetworkQueries, respondingServer, zoneCut);
             }
 
-            bool hasAuthoritativeSoa = acceptedResponse.Header.AuthoritativeAnswer &&
-                                       acceptedResponse.Authorities.Any(a => a.Type == 6);
-
-            // Follow deeper zone delegation referrals unless the server returned an authoritative SOA or DS parent rule applies.
-            if (!hasAuthoritativeSoa &&
-                TryExtractReferral(acceptedResponse, zoneCut, qname, qtype, out string? nextZoneCut, out List<NsTarget>? nextServers))
-            {
-                _logger.LogDebug("Referral followed: '{OldCut}' -> '{NewCut}' ({NsCount} servers).",
-                    zoneCut, nextZoneCut, nextServers!.Count);
-
-                _cache.StoreDelegation(nextZoneCut!, nextServers);
-                zoneCut = nextZoneCut!;
-                zoneServers = nextServers;
-                continue;
-            }
-
-            CacheValidNegativeSoa(qname, qtype, qclass, dnssecOk, isNxDomain: false, zoneCut, acceptedResponse.Authorities);
+            CacheValidNegativeSoa(qname, qtype, qclass, dnssecOk, isNxDomain: false, zoneCut, acceptedResponse.Authorities, dnssecStatus);
+            HarvestResponseRecordsToCache(acceptedResponse, zoneCut, qname, qtype, qclass, dnssecOk, dnssecStatus);
             return new SingleFlightResult(acceptedResponse, totalNetworkQueries, respondingServer, zoneCut);
         }
 
         _logger.LogError("Exceeded maximum delegation hops ({MaxHops}) resolving '{QName}'.", MaxDelegationHops, qname);
         throw new InvalidDataException($"Exceeded maximum delegation hops ({MaxDelegationHops}) resolving '{qname}'.");
+    }
+
+    /// <summary>
+    /// Opportunistically extracts and caches additional in-bailiwick RRSets returned in validated upstream
+    /// Answer/Authority sections plus glue A/AAAA records in Additionals.
+    /// </summary>
+    /// <param name="msg">Validated non-Bogus upstream DNS message.</param>
+    /// <param name="zoneCut">Authoritative zone cut bounding bailiwick.</param>
+    /// <param name="primaryQName">Normalized primary QNAME already cached by the caller.</param>
+    /// <param name="primaryQType">Primary QTYPE already cached by the caller.</param>
+    /// <param name="qclass">DNS class code.</param>
+    /// <param name="dnssecOk">Whether DNSSEC signatures are retained.</param>
+    /// <param name="verifiedAnswerStatus">Validated DNSSEC status covering <see cref="DnsMessage.Answers"/>.</param>
+    private void HarvestResponseRecordsToCache(
+        DnsMessage msg,
+        string zoneCut,
+        string primaryQName,
+        ushort primaryQType,
+        ushort qclass,
+        bool dnssecOk,
+        DnssecStatus verifiedAnswerStatus)
+    {
+        if (verifiedAnswerStatus == DnssecStatus.Bogus) return;
+
+        // Group supplementary in-bailiwick Answer RRSets (for ANY queries or bundled multi-type responses).
+        foreach (var group in msg.Answers
+            .Where(r => r.Type != 46 && r.Type != 41 && DnsNameUtil.IsSubdomainOrEqual(r.Name, zoneCut))
+            .GroupBy(r => (Owner: DnsNameUtil.NormalizeFqdn(r.Name), r.Type, r.RawClass)))
+        {
+            if (group.Key.Owner == primaryQName && group.Key.Type == primaryQType) continue;
+
+            var list = group.ToList();
+            if (dnssecOk)
+            {
+                list.AddRange(msg.Answers.Where(r =>
+                    DnsNameUtil.NormalizeFqdn(r.Name) == group.Key.Owner && IsMatchingRrsig(r, group.Key.Type)));
+            }
+
+            _cache.StorePositive(
+                group.Key.Owner,
+                group.Key.Type,
+                group.Key.RawClass,
+                dnssecOk,
+                isCnameAlias: group.Key.Type == 5,
+                list,
+                Array.Empty<DnsResourceRecord>(),
+                CredibilityRank.Authoritative,
+                verifiedAnswerStatus);
+        }
+
+        // Opportunistically harvest in-bailiwick Additional A/AAAA address glue as lower-credibility AdditionalGlue.
+        foreach (var glueGroup in msg.Additionals
+            .Where(r => (r.Type == 1 || r.Type == 28) &&
+                        r.RawClass == qclass &&
+                        r.ParsedData is AddressRecordData &&
+                        DnsNameUtil.IsSubdomainOrEqual(r.Name, zoneCut))
+            .GroupBy(r => (Owner: DnsNameUtil.NormalizeFqdn(r.Name), r.Type)))
+        {
+            _cache.StorePositive(
+                glueGroup.Key.Owner,
+                glueGroup.Key.Type,
+                qclass,
+                dnssecOk: false,
+                isCnameAlias: false,
+                glueGroup.ToList(),
+                Array.Empty<DnsResourceRecord>(),
+                CredibilityRank.AdditionalGlue,
+                DnssecStatus.Indeterminate);
+        }
     }
 
     /// <summary>
@@ -1156,6 +1878,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <param name="wireSpec">Query question specification.</param>
     /// <param name="useEdns">Whether to enable EDNS0.</param>
     /// <param name="dnssecOk">Whether to set <c>DO=1</c>.</param>
+    /// <param name="checkingDisabled">Whether Checking Disabled (<c>CD=1</c>) bit should be propagated.</param>
     /// <param name="perExchangeTimeout">Per-exchange TCP timeout.</param>
     /// <param name="cancellationToken">Budget/shutdown cancellation token.</param>
     /// <returns>Accepted message, responding server endpoint, total queries transmitted, and last error if failed.</returns>
@@ -1165,6 +1888,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         DnsQuerySpec wireSpec,
         bool useEdns,
         bool dnssecOk,
+        bool checkingDisabled,
         TimeSpan perExchangeTimeout,
         CancellationToken cancellationToken)
     {
@@ -1175,6 +1899,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             recursionDesired: false,
             useEdns,
             dnssecOk,
+            checkingDisabled,
             perExchangeTimeout,
             validateResponse: (qr, ep, isLast) =>
             {
@@ -1226,6 +1951,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <param name="recursionDesired"><c>RD</c> header flag.</param>
     /// <param name="useEdns">Whether to advertise EDNS0.</param>
     /// <param name="dnssecOk">Whether to set <c>DO=1</c>.</param>
+    /// <param name="checkingDisabled">Whether Checking Disabled (<c>CD=1</c>) bit should be set.</param>
     /// <param name="perExchangeTimeout">Per-exchange timeout.</param>
     /// <param name="validateResponse">Domain-specific response acceptability predicate.</param>
     /// <param name="cancellationToken">Budget/shutdown cancellation token.</param>
@@ -1237,6 +1963,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         bool recursionDesired,
         bool useEdns,
         bool dnssecOk,
+        bool checkingDisabled,
         TimeSpan perExchangeTimeout,
         Func<DnsQueryResult, IPEndPoint, bool, (bool Valid, Exception? Error)> validateResponse,
         CancellationToken cancellationToken)
@@ -1255,7 +1982,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             if (!_options.EnableUpstreamHedging || primaryIsLast)
             {
                 EndpointAttemptResult single = await QueryOneEndpointAsync(
-                    primaryEp, zoneCutLabel, wireSpec, recursionDesired, useEdns, dnssecOk,
+                    primaryEp, zoneCutLabel, wireSpec, recursionDesired, useEdns, dnssecOk, checkingDisabled,
                     perExchangeTimeout, primaryIsLast, validateResponse, () => Interlocked.Increment(ref queriesSent), cancellationToken);
 
                 if (single.Accepted is not null)
@@ -1276,7 +2003,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             var hedgeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
             Task<EndpointAttemptResult> primaryTask = QueryOneEndpointAsync(
-                primaryEp, zoneCutLabel, wireSpec, recursionDesired, useEdns, dnssecOk,
+                primaryEp, zoneCutLabel, wireSpec, recursionDesired, useEdns, dnssecOk, checkingDisabled,
                 perExchangeTimeout, primaryIsLast, validateResponse, () => Interlocked.Increment(ref queriesSent), primaryCts.Token);
 
             Task delayTask = Task.Delay(_options.UpstreamHedgingDelay, cancellationToken);
@@ -1318,7 +2045,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 primaryEp, (int)_options.UpstreamHedgingDelay.TotalMilliseconds, wireSpec.DomainName, zoneCutLabel, hedgeEp);
 
             Task<EndpointAttemptResult> hedgeTask = QueryOneEndpointAsync(
-                hedgeEp, zoneCutLabel, wireSpec, recursionDesired, useEdns, dnssecOk,
+                hedgeEp, zoneCutLabel, wireSpec, recursionDesired, useEdns, dnssecOk, checkingDisabled,
                 perExchangeTimeout, hedgeIsLast, validateResponse, () => Interlocked.Increment(ref queriesSent), hedgeCts.Token);
 
             Task<EndpointAttemptResult> winnerTask = await Task.WhenAny(primaryTask, hedgeTask);
@@ -1382,6 +2109,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <param name="recursionDesired"><c>RD</c> header flag.</param>
     /// <param name="useEdns">Whether EDNS0 is requested.</param>
     /// <param name="dnssecOk">Whether <c>DO=1</c> is requested.</param>
+    /// <param name="checkingDisabled">Whether Checking Disabled (<c>CD=1</c>) bit should be set.</param>
     /// <param name="perExchangeTimeout">Per-exchange TCP timeout.</param>
     /// <param name="isLastCandidate">Indicates whether this is the final fallback endpoint in the candidate list.</param>
     /// <param name="validateResponse">Validator callback evaluating semantic response acceptability.</param>
@@ -1395,6 +2123,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         bool recursionDesired,
         bool useEdns,
         bool dnssecOk,
+        bool checkingDisabled,
         TimeSpan perExchangeTimeout,
         bool isLastCandidate,
         Func<DnsQueryResult, IPEndPoint, bool, (bool Valid, Exception? Error)> validateResponse,
@@ -1410,8 +2139,8 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         long startTicks = Environment.TickCount64;
         try
         {
-            _logger.LogDebug("Querying {UpstreamEndPoint} (Zone='{ZoneCut}') for '{QName}' {QType} (RD={RD}, EDNS={Edns}, DO={DO}).",
-                ep, zoneCutLabel, wireSpec.DomainName, DnsTypes.FormatRecordType(wireSpec.QType), recursionDesired, useEdns, dnssecOk);
+            _logger.LogDebug("Querying {UpstreamEndPoint} (Zone='{ZoneCut}') for '{QName}' {QType} (RD={RD}, EDNS={Edns}, DO={DO}, CD={CD}).",
+                ep, zoneCutLabel, wireSpec.DomainName, DnsTypes.FormatRecordType(wireSpec.QType), recursionDesired, useEdns, dnssecOk, checkingDisabled);
 
             onSent();
 
@@ -1422,7 +2151,8 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 useEdns,
                 dnssecOk,
                 perExchangeTimeout,
-                cancellationToken);
+                cancellationToken,
+                checkingDisabled);
 
             (bool valid, Exception? validationErr) = validateResponse(queryResult, ep, isLastCandidate);
             if (!valid)
@@ -1498,8 +2228,16 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <param name="zoneCut">Authoritative zone cut bounding bailiwick.</param>
     /// <param name="qclass">DNS class.</param>
     /// <param name="dnssecOk">Whether accompanying RRSIG records are included.</param>
-    private void CacheInBailiwickCnameAndDname(DnsMessage msg, string zoneCut, ushort qclass, bool dnssecOk)
+    /// <param name="dnssecStatus">Validated DNSSEC status assigned to cached alias records.</param>
+    private void CacheInBailiwickCnameAndDname(
+        DnsMessage msg,
+        string zoneCut,
+        ushort qclass,
+        bool dnssecOk,
+        DnssecStatus dnssecStatus)
     {
+        if (dnssecStatus == DnssecStatus.Bogus) return;
+
         foreach (DnsResourceRecord cname in msg.Answers.Where(r =>
             r.Type == 5 &&
             DnsNameUtil.IsSubdomainOrEqual(r.Name, zoneCut)))
@@ -1511,7 +2249,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 toStore.AddRange(msg.Answers.Where(r =>
                     DnsNameUtil.NormalizeFqdn(r.Name) == owner && IsMatchingRrsig(r, 5)));
             }
-            _cache.StorePositive(owner, 5, qclass, dnssecOk, isCnameAlias: true, toStore, Array.Empty<DnsResourceRecord>(), CredibilityRank.Authoritative);
+            _cache.StorePositive(owner, 5, qclass, dnssecOk, isCnameAlias: true, toStore, Array.Empty<DnsResourceRecord>(), CredibilityRank.Authoritative, dnssecStatus);
         }
 
         foreach (DnsResourceRecord dname in msg.Answers.Where(r =>
@@ -1525,7 +2263,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 toStore.AddRange(msg.Answers.Where(r =>
                     DnsNameUtil.NormalizeFqdn(r.Name) == owner && IsMatchingRrsig(r, 39)));
             }
-            _cache.StorePositive(owner, 39, qclass, dnssecOk, isCnameAlias: false, toStore, Array.Empty<DnsResourceRecord>(), CredibilityRank.Authoritative);
+            _cache.StorePositive(owner, 39, qclass, dnssecOk, isCnameAlias: false, toStore, Array.Empty<DnsResourceRecord>(), CredibilityRank.Authoritative, dnssecStatus);
         }
     }
 
@@ -1539,6 +2277,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <param name="isNxDomain"><see langword="true"/> for NXDOMAIN; <see langword="false"/> for NODATA.</param>
     /// <param name="answeringZoneCut">Answering zone cut.</param>
     /// <param name="authorities">Authority section records.</param>
+    /// <param name="dnssecStatus">Validated DNSSEC status.</param>
     private void CacheValidNegativeSoa(
         string qname,
         ushort qtype,
@@ -1546,8 +2285,11 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         bool dnssecOk,
         bool isNxDomain,
         string answeringZoneCut,
-        IReadOnlyList<DnsResourceRecord> authorities)
+        IReadOnlyList<DnsResourceRecord> authorities,
+        DnssecStatus dnssecStatus)
     {
+        if (dnssecStatus == DnssecStatus.Bogus) return;
+
         DnsResourceRecord? validSoa = authorities.FirstOrDefault(a =>
             a.Type == 6 &&
             a.ParsedData is SoaRecordData &&
@@ -1565,7 +2307,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         }
 
         IReadOnlyList<DnsResourceRecord> toStoreAuth = dnssecOk ? authorities : new[] { validSoa };
-        _cache.StoreNegative(qname, qtype, qclass, dnssecOk, isNxDomain, toStoreAuth);
+        _cache.StoreNegative(qname, qtype, qclass, dnssecOk, isNxDomain, toStoreAuth, dnssecStatus);
     }
 
     /// <summary>
@@ -1622,7 +2364,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
             try
             {
-                var sfKey = new SingleFlightKey(ancestor, QType: 2, QClass: 1, DnssecOk: false);
+                var sfKey = new SingleFlightKey(ancestor, QType: 2, QClass: 1, DnssecOk: false, CheckingDisabled: false);
                 SingleFlightEntry entry = _inFlightLookups.GetOrAdd(
                     sfKey,
                     key => new SingleFlightEntry(
@@ -1710,6 +2452,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                     recursionDesired: false,
                     useEdns,
                     dnssecOk: false,
+                    checkingDisabled: false,
                     perExchangeTimeout,
                     validateResponse: (qr, ep, _) =>
                     {
@@ -1790,7 +2533,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                     continue;
                 }
 
-                CacheValidNegativeSoa(sfKey.QName, 2, 1, dnssecOk: false, isNxDomain: false, zoneCut, resp.Authorities);
+                CacheValidNegativeSoa(sfKey.QName, 2, 1, dnssecOk: false, isNxDomain: false, zoneCut, resp.Authorities, DnssecStatus.Indeterminate);
                 return new SingleFlightResult(resp, prewarmQueries, responder, zoneCut);
             }
 
@@ -1822,6 +2565,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <param name="msg">Upstream NXDOMAIN response message.</param>
     /// <param name="startTarget">Initial CNAME target domain.</param>
     /// <param name="answeringCut">Zone cut that answered this response.</param>
+    /// <param name="clientDnssecOk">Whether covering CNAME RRSIGs should be retained.</param>
     /// <param name="accumulated">Accumulated client response answers extended with traversed inline CNAMEs.</param>
     /// <param name="visitedTargets">Alias loop-detection set.</param>
     /// <param name="nextHopTarget">Receives the terminal alias target domain.</param>
@@ -1830,6 +2574,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         DnsMessage msg,
         string startTarget,
         string answeringCut,
+        bool clientDnssecOk,
         List<DnsResourceRecord> accumulated,
         HashSet<string> visitedTargets,
         out string? nextHopTarget)
@@ -1859,6 +2604,11 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             }
 
             accumulated.Add(nextCname);
+            if (clientDnssecOk)
+            {
+                accumulated.AddRange(msg.Answers.Where(r =>
+                    DnsNameUtil.NormalizeFqdn(r.Name) == cursor && IsMatchingRrsig(r, 5)));
+            }
             cursor = DnsNameUtil.NormalizeFqdn(((DomainTargetRecordData)nextCname.ParsedData!).TargetDomain);
         }
 
@@ -1874,10 +2624,11 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <param name="answeringCut">Zone cut bounding bailiwick.</param>
     /// <param name="startTarget">Next CNAME target domain.</param>
     /// <param name="qType">Requested terminal RR type.</param>
-    /// <param name="dnssecOk">Whether RRSIG records should be retained.</param>
+    /// <param name="effectiveDnssecOk">Internal DNSSEC flag used when returning cache-ready matches.</param>
+    /// <param name="clientDnssecOk">Whether RRSIG records should be retained for client output.</param>
     /// <param name="accumulated">Accumulated client response answers extended locally.</param>
     /// <param name="visitedTargets">Alias loop guard set.</param>
-    /// <param name="finalMatches">Receives terminal direct matches when resolved completely inline.</param>
+    /// <param name="cacheFinalMatches">Receives terminal direct matches (with RRSIGs if internally enabled) ready for cache store.</param>
     /// <param name="remainingTarget">Receives the furthest target name reached inline.</param>
     /// <returns><see langword="true"/> if target data was found inline; <see langword="false"/> if chasing must continue remotely.</returns>
     private static bool TryResolveChainLocally(
@@ -1885,25 +2636,30 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         string answeringCut,
         string startTarget,
         ushort qType,
-        bool dnssecOk,
+        bool effectiveDnssecOk,
+        bool clientDnssecOk,
         List<DnsResourceRecord> accumulated,
         HashSet<string> visitedTargets,
-        out List<DnsResourceRecord>? finalMatches,
+        out List<DnsResourceRecord>? cacheFinalMatches,
         out string? remainingTarget)
     {
         string cursor = startTarget;
         for (int i = 0; i < MaxCnameDepth; i++)
         {
-            List<DnsResourceRecord> direct = answers
+            List<DnsResourceRecord> clientDirect = answers
                 .Where(r => DnsNameUtil.NormalizeFqdn(r.Name) == cursor &&
                             DnsNameUtil.IsSubdomainOrEqual(r.Name, answeringCut) &&
-                            (qType == 255 || r.Type == qType || (dnssecOk && IsMatchingRrsig(r, qType))))
+                            (qType == 255 || r.Type == qType || (clientDnssecOk && IsMatchingRrsig(r, qType))))
                 .ToList();
 
-            if (direct.Any(r => qType == 255 || r.Type == qType))
+            if (clientDirect.Any(r => qType == 255 || r.Type == qType))
             {
-                accumulated.AddRange(direct);
-                finalMatches = direct;
+                accumulated.AddRange(clientDirect);
+                cacheFinalMatches = effectiveDnssecOk
+                    ? answers.Where(r => DnsNameUtil.NormalizeFqdn(r.Name) == cursor &&
+                                         DnsNameUtil.IsSubdomainOrEqual(r.Name, answeringCut) &&
+                                         (qType == 255 || r.Type == qType || IsMatchingRrsig(r, qType))).ToList()
+                    : clientDirect;
                 remainingTarget = cursor;
                 return true;
             }
@@ -1916,7 +2672,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
             if (nextCname is null)
             {
-                finalMatches = null;
+                cacheFinalMatches = null;
                 remainingTarget = cursor;
                 return false;
             }
@@ -1927,7 +2683,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             }
 
             accumulated.Add(nextCname);
-            if (dnssecOk)
+            if (clientDnssecOk)
             {
                 accumulated.AddRange(answers.Where(r =>
                     DnsNameUtil.NormalizeFqdn(r.Name) == cursor && IsMatchingRrsig(r, 5)));
@@ -1935,7 +2691,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             cursor = DnsNameUtil.NormalizeFqdn(((DomainTargetRecordData)nextCname.ParsedData!).TargetDomain);
         }
 
-        finalMatches = null;
+        cacheFinalMatches = null;
         remainingTarget = cursor;
         return false;
     }
@@ -2069,7 +2825,9 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                         new DnsQuerySpec(nsHost, QType: 1, QClass: 1),
                         nsDepth + 1,
                         useEdns,
-                        dnssecOk: false,
+                        effectiveDnssecOk: false,
+                        clientDnssecOk: false,
+                        checkingDisabled: false,
                         perExchangeTimeout,
                         activeNsResolutions,
                         new ResolutionMetrics(),
@@ -2090,7 +2848,9 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                         new DnsQuerySpec(nsHost, QType: 28, QClass: 1),
                         nsDepth + 1,
                         useEdns,
-                        dnssecOk: false,
+                        effectiveDnssecOk: false,
+                        clientDnssecOk: false,
+                        checkingDisabled: false,
                         perExchangeTimeout,
                         activeNsResolutions,
                         new ResolutionMetrics(),
@@ -2233,7 +2993,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         if (_unreachableBackoffUntil.TryGetValue(ep, out long until))
         {
             if (nowTicks < until) return true;
-            _unreachableBackoffUntil.TryRemove(ep, out _);
+            _unreachableBackoffUntil.TryRemove(new KeyValuePair<IPEndPoint, long>(ep, until));
         }
         return false;
     }
@@ -2355,14 +3115,16 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <param name="answers">Answer section resource records.</param>
     /// <param name="authorities">Authority section resource records.</param>
     /// <param name="rcode">4-bit response code (<c>0</c>=NOERROR, <c>3</c>=NXDOMAIN).</param>
-    /// <param name="additionals">Optional Additional glue records.</param>
+    /// <param name="additionals">Optional Additional glue/namespace records.</param>
+    /// <param name="dnssecStatus">DNSSEC trust classification carried into the built message.</param>
     /// <returns>Assembled <see cref="DnsMessage"/>.</returns>
     private static DnsMessage BuildSyntheticMessage(
         DnsQuerySpec initialSpec,
         IReadOnlyList<DnsResourceRecord> answers,
         IReadOnlyList<DnsResourceRecord> authorities,
         byte rcode,
-        IReadOnlyList<DnsResourceRecord>? additionals = null)
+        IReadOnlyList<DnsResourceRecord>? additionals = null,
+        DnssecStatus dnssecStatus = DnssecStatus.Indeterminate)
     {
         IReadOnlyList<DnsResourceRecord> addList = additionals ?? Array.Empty<DnsResourceRecord>();
         ushort rawFlags = (ushort)(0x8080 | (rcode & 0x0F));
@@ -2375,7 +3137,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             Truncated: false,
             RecursionDesired: false,
             RecursionAvailable: true,
-            AuthenticData: false,
+            AuthenticData: dnssecStatus == DnssecStatus.Secure,
             CheckingDisabled: false,
             HeaderResponseCode: rcode,
             QuestionCount: 1,
@@ -2395,14 +3157,52 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             questions,
             answers.ToList(),
             authorities.ToList(),
-            addList.ToList());
+            addList.ToList(),
+            dnssecStatus);
+    }
+
+    /// <summary>Structural equality key used to deduplicate records across Answer, Authority, and Additional sections.</summary>
+    private readonly struct RecordDeduplicationKey : IEquatable<RecordDeduplicationKey>
+    {
+        private readonly string _owner;
+        private readonly ushort _type;
+        private readonly ushort _rawClass;
+        private readonly string _rdataHex;
+
+        /// <summary>Initializes a new <see cref="RecordDeduplicationKey"/> from normalized record fields.</summary>
+        private RecordDeduplicationKey(string owner, ushort type, ushort rawClass, string rdataHex)
+        {
+            _owner = owner;
+            _type = type;
+            _rawClass = rawClass;
+            _rdataHex = rdataHex;
+        }
+
+        /// <summary>Constructs a canonical deduplication key from <paramref name="rr"/>.</summary>
+        /// <param name="rr">Target DNS resource record.</param>
+        /// <returns>Deduplication key instance.</returns>
+        public static RecordDeduplicationKey From(DnsResourceRecord rr) =>
+            new(DnsNameUtil.NormalizeFqdn(rr.Name), rr.Type, rr.RawClass, Convert.ToHexString(rr.RawRData));
+
+        /// <summary>Compares two keys for structural RR equality.</summary>
+        public bool Equals(RecordDeduplicationKey other) =>
+            _type == other._type &&
+            _rawClass == other._rawClass &&
+            string.Equals(_owner, other._owner, StringComparison.Ordinal) &&
+            string.Equals(_rdataHex, other._rdataHex, StringComparison.Ordinal);
+
+        /// <inheritdoc />
+        public override bool Equals(object? obj) => obj is RecordDeduplicationKey other && Equals(other);
+
+        /// <inheritdoc />
+        public override int GetHashCode() => HashCode.Combine(_owner, _type, _rawClass, _rdataHex);
     }
 
     /// <summary>Result returned by an individual upstream endpoint attempt during sequential or hedged resolution.</summary>
     private sealed record EndpointAttemptResult(DnsMessage? Accepted, IPEndPoint Responder, Exception? Error);
 
     /// <summary>Deduplication key identifying an active SingleFlight resolution step.</summary>
-    private sealed record SingleFlightKey(string QName, ushort QType, ushort QClass, bool DnssecOk);
+    private sealed record SingleFlightKey(string QName, ushort QType, ushort QClass, bool DnssecOk, bool CheckingDisabled);
 
     /// <summary>Thread-safe lazy SingleFlight flight coordinator attributing network counts strictly once to the first claimer.</summary>
     private sealed class SingleFlightEntry
@@ -2444,6 +3244,9 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         /// <summary>Cumulative upstream TCP queries triggered for this resolution.</summary>
         public int NetworkQueries;
 
+        /// <summary>Accumulated upstream TCP queries triggered during parallel namespace harvesting.</summary>
+        public int HarvestNetworkQueries;
+
         /// <summary>Count of cache hits consumed across chase hops.</summary>
         public int CacheHits;
 
@@ -2455,5 +3258,12 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
         /// <summary>Optional diagnostic step trace list.</summary>
         public List<string> TraceSteps { get; } = new();
+
+        /// <summary>Fold accumulated parallel namespace harvest query counts into <see cref="NetworkQueries"/>.</summary>
+        public void FlushHarvestQueries()
+        {
+            int harvested = Interlocked.Exchange(ref HarvestNetworkQueries, 0);
+            NetworkQueries += harvested;
+        }
     }
 }

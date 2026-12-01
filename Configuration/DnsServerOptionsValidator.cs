@@ -157,6 +157,36 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         if (options.TelemetryIntervalSeconds < 0)
             failures.Add("TelemetryIntervalSeconds cannot be negative.");
 
+        if (options.DnssecClockSkewSeconds is < 0 or > 86400)
+            failures.Add("DnssecClockSkewSeconds must be between 0 and 86400.");
+
+        if (options.NamespaceHarvestTimeout <= TimeSpan.Zero)
+            failures.Add("NamespaceHarvestTimeout must be positive.");
+
+        if (options.MaximizeNamespaceResponses && options.NamespaceHarvestTypes is not null)
+        {
+            foreach (string rrTypeName in options.NamespaceHarvestTypes)
+            {
+                if (!DnsTypes.TryParseRecordType(rrTypeName, out ushort ht) ||
+                    ht is 0 or 41 or 249 or 250 or 251 or 252 or 255)
+                {
+                    failures.Add($"NamespaceHarvestTypes entry '{rrTypeName}' is not a valid queryable RR type.");
+                }
+            }
+        }
+
+        if (options.PriorityDomainRequestThreshold < 0)
+            failures.Add("PriorityDomainRequestThreshold cannot be negative.");
+
+        if (options.PriorityRefreshLeadTimeSeconds < 1)
+            failures.Add("PriorityRefreshLeadTimeSeconds must be >= 1.");
+
+        if (options.CacheScrubberIntervalSeconds < 1)
+            failures.Add("CacheScrubberIntervalSeconds must be >= 1.");
+
+        if (options.CacheStatsIntervalSeconds < 1)
+            failures.Add("CacheStatsIntervalSeconds must be >= 1.");
+
         return failures.Count == 0
             ? ValidateOptionsResult.Success
             : ValidateOptionsResult.Fail(failures);

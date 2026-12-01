@@ -5,6 +5,7 @@ using System.IO;
 using System.Net.Sockets;
 using InfinityOfficialNetwork.Utilities.DnsServer.Caching;
 using InfinityOfficialNetwork.Utilities.DnsServer.Configuration;
+using InfinityOfficialNetwork.Utilities.DnsServer.Dnssec;
 using InfinityOfficialNetwork.Utilities.DnsServer.Hosting;
 using InfinityOfficialNetwork.Utilities.DnsServer.Logging;
 using InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
@@ -111,11 +112,13 @@ internal static class Program
 
         builder.Services.AddSingleton<IValidateOptions<DnsServerOptions>, DnsServerOptionsValidator>();
         builder.Services.AddSingleton<IDnsRecordCache, DnsRecordCache>();
+        builder.Services.AddSingleton<IDnssecValidator, DnssecValidator>();
         builder.Services.AddSingleton<IDnsTcpConnectionPool, DnsTcpConnectionPool>();
         builder.Services.AddSingleton<IDnsRecursiveResolver, DnsRecursiveResolver>();
 
         builder.Services.AddHostedService<DnsServerHost>();
         builder.Services.AddHostedService<DnsServerTelemetryService>();
+        builder.Services.AddHostedService<DnsCacheScrubberService>();
 
         IHost host = builder.Build();
         ILogger logger = host.Services.GetRequiredService<ILoggerFactory>()
@@ -137,6 +140,8 @@ internal static class Program
             logger.LogInformation(
                 "Starting DnsServer on UDP {UdpBindHost}:{UdpPort} and TCP {TcpBindHost}:{TcpPort} " +
                 "(ResolutionMode={ResolutionMode}, Upstream={Upstream}, UpstreamTransport=TCP-Only, Hedging={Hedging}/{HedgeDelayMs}ms, " +
+                "DnssecValidation={DnssecValidation}, MaximizeNamespace={MaximizeNamespace}, PriorityThreshold={PriorityThreshold}, " +
+                "ScrubberInterval={ScrubberInterval}s, CacheStatsInterval={CacheStatsInterval}s, " +
                 "KeepAliveDso={DsoKeepAlive}, DummyKeepAlive={DummyKeepAlive}/{DummyIntervalMs}ms [{DummyQName} {DummyQType}], " +
                 "Verbose={Verbose}, MinimalResponses={MinimalResponses}, SpecialUseLocalDomains={SpecialUse}, " +
                 "AllowPrivateNs={AllowPrivate}, AllowLoopbackNs={AllowLoopback}, BuildMode={BuildMode})",
@@ -148,6 +153,11 @@ internal static class Program
                 upstreamSummary,
                 opts.EnableUpstreamHedging,
                 (int)opts.UpstreamHedgingDelay.TotalMilliseconds,
+                opts.EnableDnssecValidation,
+                opts.MaximizeNamespaceResponses,
+                opts.PriorityDomainRequestThreshold,
+                opts.CacheScrubberIntervalSeconds,
+                opts.CacheStatsIntervalSeconds,
                 opts.EnableDsoKeepAliveProbe,
                 opts.EnableDummyKeepAliveQuery,
                 (int)opts.DummyKeepAliveQueryInterval.TotalMilliseconds,

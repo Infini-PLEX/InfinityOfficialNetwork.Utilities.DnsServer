@@ -115,3 +115,48 @@ internal sealed record SoaRecordData(
     uint Retry,
     uint Expire,
     uint Minimum) : DnsRDataDetails;
+
+/// <summary>
+/// Structured RDATA for RFC 4034 <c>DS</c> (43), <c>CDS</c> (59), and <c>DLV</c> (32769) delegation signer records.
+/// </summary>
+/// <param name="KeyTag">16-bit key tag identifying the referenced child <c>DNSKEY</c>.</param>
+/// <param name="Algorithm">DNSSEC signing algorithm number of the referenced <c>DNSKEY</c>.</param>
+/// <param name="DigestType">Hash digest algorithm (<c>1</c>=SHA-1, <c>2</c>=SHA-256, <c>4</c>=SHA-384).</param>
+/// <param name="Digest">Raw digest octets computed over canonical owner name and <c>DNSKEY</c> RDATA.</param>
+internal sealed record DsRecordData(
+    ushort KeyTag,
+    byte Algorithm,
+    byte DigestType,
+    byte[] Digest) : DnsRDataDetails;
+
+/// <summary>
+/// Structured RDATA for RFC 4034 <c>DNSKEY</c> (48) and <c>CDNSKEY</c> (60) zone signing key records.
+/// </summary>
+/// <param name="Flags">16-bit key flags (<c>0x0100</c>=Zone Key, <c>0x0001</c>=SEP/KSK, <c>0x0080</c>=Revoked).</param>
+/// <param name="Protocol">Protocol octet (must be <c>3</c> for DNSSEC).</param>
+/// <param name="Algorithm">IANA DNSSEC cryptographic algorithm identifier.</param>
+/// <param name="PublicKey">Raw algorithm-specific public key bytes (e.g., RFC 3110 RSA, RFC 6605 ECDSA, RFC 8080 Ed25519).</param>
+/// <param name="ComputedKeyTag">16-bit key tag precomputed per RFC 4034 Appendix B from full DNSKEY RDATA.</param>
+internal sealed record DnskeyRecordData(
+    ushort Flags,
+    byte Protocol,
+    byte Algorithm,
+    byte[] PublicKey,
+    ushort ComputedKeyTag) : DnsRDataDetails;
+
+/// <summary>
+/// Structured RDATA for RFC 5155 <c>NSEC3</c> (50) hashed authenticated denial-of-existence records.
+/// </summary>
+/// <param name="HashAlgorithm">NSEC3 hash algorithm (<c>1</c>=SHA-1).</param>
+/// <param name="Flags">8-bit NSEC3 flags (<c>0x01</c>=Opt-Out).</param>
+/// <param name="Iterations">Additional hash iterations performed beyond the base digest.</param>
+/// <param name="Salt">Raw salt octets appended to owner hashes.</param>
+/// <param name="NextHashedOwnerName">Raw next hashed owner name digest octets in canonical Base32Hex order.</param>
+/// <param name="TypeBitMaps">Encoded DNSSEC window block bitmaps indicating RR types present at the original owner name.</param>
+internal sealed record Nsec3RecordData(
+    byte HashAlgorithm,
+    byte Flags,
+    ushort Iterations,
+    byte[] Salt,
+    byte[] NextHashedOwnerName,
+    byte[] TypeBitMaps) : DnsRDataDetails;

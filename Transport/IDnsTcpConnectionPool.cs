@@ -29,6 +29,7 @@ internal interface IDnsTcpConnectionPool : IAsyncDisposable
     /// <param name="dnssecOk">Whether to set the EDNS0 <c>DO=1</c> flag.</param>
     /// <param name="queryTimeout">Total budget across retry attempts for this query exchange.</param>
     /// <param name="cancellationToken">Caller cancellation token (e.g., per-client budget, hedge cancellation, or shutdown).</param>
+    /// <param name="checkingDisabled">Whether to set the DNS header Checking Disabled (<c>CD=1</c>) bit upstream.</param>
     /// <returns>Parsed <see cref="DnsQueryResult"/> from the upstream server.</returns>
     Task<DnsQueryResult> QueryEndPointAsync(
         IPEndPoint endPoint,
@@ -37,7 +38,8 @@ internal interface IDnsTcpConnectionPool : IAsyncDisposable
         bool useEdns,
         bool dnssecOk,
         TimeSpan queryTimeout,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        bool checkingDisabled = false);
 
     /// <summary>
     /// Collects point-in-time diagnostic snapshots for all currently active cached upstream TCP workers.

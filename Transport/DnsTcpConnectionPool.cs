@@ -70,6 +70,7 @@ internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
     /// <param name="dnssecOk">Whether to set <c>DO=1</c> in the outgoing EDNS0 <c>OPT</c> header.</param>
     /// <param name="queryTimeout">Timeout budget shared across reconnect retries for an exchange.</param>
     /// <param name="cancellationToken">Caller cancellation token.</param>
+    /// <param name="checkingDisabled">Whether to set <c>CD=1</c> in the upstream query header.</param>
     /// <returns>Decoded <see cref="DnsQueryResult"/> returned by the upstream server.</returns>
     public async Task<DnsQueryResult> QueryEndPointAsync(
         IPEndPoint endPoint,
@@ -78,7 +79,8 @@ internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
         bool useEdns,
         bool dnssecOk,
         TimeSpan queryTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool checkingDisabled = false)
     {
         if (Volatile.Read(ref _disposeState) != 0)
         {
@@ -95,6 +97,7 @@ internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
                 recursionDesired,
                 attemptEdns,
                 dnssecOk,
+                checkingDisabled,
                 queryTimeout,
                 cancellationToken);
 
@@ -124,6 +127,7 @@ internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
     /// <param name="recursionDesired"><c>RD</c> header bit.</param>
     /// <param name="useEdns">Whether to include EDNS0 OPT.</param>
     /// <param name="dnssecOk">Whether to set <c>DO=1</c>.</param>
+    /// <param name="checkingDisabled">Whether to set <c>CD=1</c>.</param>
     /// <param name="queryTimeout">Total timeout budget bounding both attempt #0 and any reconnect retry.</param>
     /// <param name="cancellationToken">Caller cancellation token.</param>
     /// <returns>Decoded <see cref="DnsQueryResult"/>.</returns>
@@ -133,6 +137,7 @@ internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
         bool recursionDesired,
         bool useEdns,
         bool dnssecOk,
+        bool checkingDisabled,
         TimeSpan queryTimeout,
         CancellationToken cancellationToken)
     {
@@ -157,7 +162,7 @@ internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
             var tcs = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             var workItem = new TcpQueryWorkItem(
-                txId => DnsWireProtocol.BuildTcpDnsQuery(txId, spec, recursionDesired, useEdns, dnssecOk),
+                txId => DnsWireProtocol.BuildTcpDnsQuery(txId, spec, recursionDesired, useEdns, dnssecOk, checkingDisabled),
                 remainingTimeout,
                 exchangeDeadlineTicks,
                 capturedScope,

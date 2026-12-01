@@ -5,13 +5,14 @@ using InfinityOfficialNetwork.Utilities.DnsServer.Models;
 namespace InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
 
 /// <summary>
-/// Abstraction for resolving DNS queries either locally (<c>RD=0</c> cache/referral or RFC 6761/7686 special-use)
-/// or recursively (<c>RD=1</c>) via upstream TCP-only connections.
+/// Abstraction for resolving DNS queries either locally (<c>RD=0</c> cache/referral or RFC 6761/7686 special-use),
+/// recursively (<c>RD=1</c>) via upstream TCP-only connections with DNSSEC validation and namespace harvesting,
+/// or proactively refreshing expiring priority domain records in the background.
 /// </summary>
 /// <remarks>
 /// <para>
 /// <b>Contract:</b> Implementations MUST strictly use TCP-only upstream transport via <c>IDnsTcpConnectionPool</c>,
-/// never invoke system/OS DNS APIs, and enforce <paramref name="totalBudget"/> cancellation deadlines.
+/// never invoke system/OS DNS APIs, validate DNSSEC chains when enabled, and enforce <c>totalBudget</c> deadlines.
 /// </para>
 /// </remarks>
 internal interface IDnsRecursiveResolver
@@ -27,14 +28,15 @@ internal interface IDnsRecursiveResolver
 
     /// <summary>
     /// Resolves a client DNS query asynchronously within <paramref name="totalBudget"/>, using cache,
-    /// SingleFlight deduplication, staggered hedging, and CNAME/DNAME chasing as required.
+    /// SingleFlight deduplication, staggered hedging, DNSSEC chain validation, namespace harvesting, and CNAME/DNAME chasing.
     /// </summary>
     /// <param name="spec">Target DNS question specification.</param>
     /// <param name="useEdns">Whether to advertise EDNS0 in upstream queries.</param>
-    /// <param name="dnssecOk">Whether to set the EDNS0 <c>DO=1</c> flag upstream.</param>
+    /// <param name="dnssecOk">Whether the client requested DNSSEC (<c>DO=1</c>) records in responses.</param>
     /// <param name="perExchangeTimeout">Timeout ceiling per individual upstream TCP query exchange.</param>
     /// <param name="totalBudget">Overall end-to-end resolution budget before throwing <see cref="TimeoutException"/>.</param>
     /// <param name="cancellationToken">Server shutdown or client disconnect cancellation token.</param>
+    /// <param name="checkingDisabled">Whether the client requested Checking Disabled (<c>CD=1</c>) bypassing <c>Bogus</c> failure.</param>
     /// <returns>A <see cref="RecursiveResolutionResult"/> containing the resolved message and attribution metrics.</returns>
     Task<RecursiveResolutionResult> ResolveAsync(
         DnsQuerySpec spec,
@@ -42,6 +44,24 @@ internal interface IDnsRecursiveResolver
         bool dnssecOk,
         TimeSpan perExchangeTimeout,
         TimeSpan totalBudget,
+        CancellationToken cancellationToken,
+        bool checkingDisabled = false);
+
+    /// <summary>
+    /// Proactively refreshes a cached or expired priority domain RRSet upstream without incrementing client domain
+    /// request tickers, updating both validated DNSSEC state and cache TTLs.
+    /// </summary>
+    /// <param name="domainName">Priority domain name to refresh.</param>
+    /// <param name="qtype">16-bit RR type code to refresh.</param>
+    /// <param name="qclass">16-bit DNS class code.</param>
+    /// <param name="dnssecOk">Effective DNSSEC partition flag.</param>
+    /// <param name="cancellationToken">Background scrubber shutdown cancellation token.</param>
+    /// <returns>A task representing completion of the background refresh.</returns>
+    Task RefreshCachedRecordAsync(
+        string domainName,
+        ushort qtype,
+        ushort qclass,
+        bool dnssecOk,
         CancellationToken cancellationToken);
 
     /// <summary>

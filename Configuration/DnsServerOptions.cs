@@ -72,8 +72,35 @@ internal sealed class DnsServerOptions
     /// <summary>Duration an unreachable or erroring upstream endpoint is deprioritized in candidate selection.</summary>
     public TimeSpan EndpointBackoffDuration { get; set; } = TimeSpan.FromSeconds(45);
 
-    /// <summary>Omits optional Authority/Additional records on recursive positive answers per DNS minimalism guidance.</summary>
-    public bool MinimalResponses { get; set; } = true;
+    /// <summary>Omits optional Authority/Additional records on recursive positive answers per DNS minimalism guidance (defaults to false to support full namespace responses).</summary>
+    public bool MinimalResponses { get; set; } = false;
+
+    /// <summary>Enables full DNSSEC chain-of-trust validation anchored at IANA Root KSKs using built-in .NET cryptography.</summary>
+    public bool EnableDnssecValidation { get; set; } = true;
+
+    /// <summary>Clock-skew tolerance in seconds applied when evaluating <c>RRSIG</c> inception and expiration windows.</summary>
+    public int DnssecClockSkewSeconds { get; set; } = 300;
+
+    /// <summary>Maximizes returned DNS information by harvesting and stuffing all namespace records into the cache and response.</summary>
+    public bool MaximizeNamespaceResponses { get; set; } = true;
+
+    /// <summary>Bounded sub-budget applied to parallel namespace RR type harvesting per top-level query.</summary>
+    public TimeSpan NamespaceHarvestTimeout { get; set; } = TimeSpan.FromMilliseconds(1500);
+
+    /// <summary>Core DNS RR types proactively harvested across the queried domain namespace into the cache.</summary>
+    public List<string> NamespaceHarvestTypes { get; set; } = new() { "A", "AAAA", "NS", "MX", "TXT", "SOA", "CAA", "HTTPS" };
+
+    /// <summary>Lifetime request count threshold above which a requested domain enters the Priority Domain List (count &gt; threshold).</summary>
+    public int PriorityDomainRequestThreshold { get; set; } = 10;
+
+    /// <summary>TTL remaining window in seconds triggering proactive background refresh for priority-listed domains.</summary>
+    public int PriorityRefreshLeadTimeSeconds { get; set; } = 60;
+
+    /// <summary>Cadence in seconds at which the background cache scrubber evicts expired entries and refreshes expiring priority domains.</summary>
+    public int CacheScrubberIntervalSeconds { get; set; } = 10;
+
+    /// <summary>Cadence in seconds at which unconditional cache summary stats are logged (default 60s = 1 minute).</summary>
+    public int CacheStatsIntervalSeconds { get; set; } = 60;
 
     /// <summary>Maximum UDP response payload size clamped to <c>512..4096</c> (default 1232 per DNS Flag Day 2020).</summary>
     public int MaxResponseUdpSize { get; set; } = 1232;

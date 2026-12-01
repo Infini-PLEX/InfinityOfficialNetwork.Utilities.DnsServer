@@ -1,23 +1,26 @@
 #nullable enable
 
+using InfinityOfficialNetwork.Utilities.DnsServer.Dnssec;
 using InfinityOfficialNetwork.Utilities.DnsServer.Models;
 
 namespace InfinityOfficialNetwork.Utilities.DnsServer.Caching;
 
 /// <summary>
 /// Thread-safe, TTL-enforcing cache abstraction storing positive RRSets, RFC 2308 negative responses,
-/// and iterative zone delegation NS targets.
+/// iterative zone delegation NS targets, lifetime domain request tickers, priority domain tracking, and background scrubbing.
 /// </summary>
 /// <remarks>
 /// <para>
 /// <b>Contract:</b> Implementations MUST normalize domain names, decrement remaining TTL on reads,
-/// respect <see cref="CredibilityRank"/> precedence, and enforce configured capacity bounds.
+/// respect <see cref="CredibilityRank"/> precedence, enforce configured capacity bounds, use atomic compare-and-remove
+/// when evicting expired entries, and refuse to cache <see cref="DnssecStatus.Bogus"/> records.
 /// </para>
 /// </remarks>
 internal interface IDnsRecordCache
 {
     /// <summary>
     /// Attempts to look up a non-expired positive, CNAME-alias, NXDOMAIN, or NODATA entry matching the lookup key.
+    /// Never serves expired entries even if the background scrubber has not yet swept them.
     /// </summary>
     /// <param name="qname">Queried domain name.</param>
     /// <param name="qtype">16-bit DNS query type.</param>
@@ -29,7 +32,7 @@ internal interface IDnsRecordCache
 
     /// <summary>
     /// Stores a positive RRSet in the cache using the minimum RR TTL capped by configured <c>MaxPositiveTtlSeconds</c>,
-    /// refusing overwrites when a live higher-credibility entry already exists.
+    /// refusing overwrites when a live higher-credibility entry already exists or when <paramref name="dnssecStatus"/> is <see cref="DnssecStatus.Bogus"/>.
     /// </summary>
     /// <param name="qname">Owner domain name of the stored RRSet.</param>
     /// <param name="qtype">16-bit RR type of the cached set.</param>
@@ -39,6 +42,7 @@ internal interface IDnsRecordCache
     /// <param name="records">Non-empty list of resource records to cache.</param>
     /// <param name="authorities">Associated authority records (stored as fallback context).</param>
     /// <param name="credibility">RFC 2181 §5.4.1 trustworthiness rank.</param>
+    /// <param name="dnssecStatus">DNSSEC cryptographic trust status verified for this RRSet.</param>
     void StorePositive(
         string qname,
         ushort qtype,
@@ -47,10 +51,12 @@ internal interface IDnsRecordCache
         bool isCnameAlias,
         IReadOnlyList<DnsResourceRecord> records,
         IReadOnlyList<DnsResourceRecord> authorities,
-        CredibilityRank credibility);
+        CredibilityRank credibility,
+        DnssecStatus dnssecStatus = DnssecStatus.Indeterminate);
 
     /// <summary>
-    /// Stores an RFC 2308 negative response (NXDOMAIN or NODATA) bounded by <c>min(SOA.TTL, SOA.Minimum, MaxNegativeTtlSeconds)</c>.
+    /// Stores an RFC 2308 negative response (NXDOMAIN or NODATA) bounded by <c>min(SOA.TTL, SOA.Minimum, MaxNegativeTtlSeconds)</c>,
+    /// refusing storage when <paramref name="dnssecStatus"/> is <see cref="DnssecStatus.Bogus"/>.
     /// </summary>
     /// <param name="qname">Queried domain name.</param>
     /// <param name="qtype">Queried RR type (ignored key component for NXDOMAIN domain-wide caching).</param>
@@ -58,13 +64,15 @@ internal interface IDnsRecordCache
     /// <param name="dnssecOk">DNSSEC-OK partition flag.</param>
     /// <param name="isNxDomain"><see langword="true"/> for NXDOMAIN (<c>RCODE=3</c>); <see langword="false"/> for NODATA.</param>
     /// <param name="authorities">Authority section records containing at least one valid parsed <c>SOA</c> record.</param>
+    /// <param name="dnssecStatus">DNSSEC cryptographic trust status verified for this negative proof.</param>
     void StoreNegative(
         string qname,
         ushort qtype,
         ushort qclass,
         bool dnssecOk,
         bool isNxDomain,
-        IReadOnlyList<DnsResourceRecord> authorities);
+        IReadOnlyList<DnsResourceRecord> authorities,
+        DnssecStatus dnssecStatus = DnssecStatus.Indeterminate);
 
     /// <summary>
     /// Attempts to retrieve live delegated nameserver targets for an exact normalized zone cut.
@@ -77,12 +85,62 @@ internal interface IDnsRecordCache
     /// <summary>
     /// Caches delegated nameservers for <paramref name="zoneCut"/> using the minimum NS TTL capped by configuration.
     /// </summary>
-    /// <param name="zoneCut">Delegated zone cut domain name.</param>
+    /// <param name="zoneCut">Delegated zone cut name.</param>
     /// <param name="servers">Non-empty list of <see cref="NsTarget"/> entries.</param>
     void StoreDelegation(string zoneCut, IReadOnlyList<NsTarget> servers);
 
     /// <summary>
-    /// Returns current entry counts across record, NXDOMAIN, and delegation cache partitions.
+    /// Increments the lifetime request ticker for <paramref name="domainName"/> on an incoming client request,
+    /// records the observed query signature, and promotes the domain onto the Priority Domain List once the lifetime
+    /// count strictly exceeds <c>PriorityDomainRequestThreshold</c>.
+    /// </summary>
+    /// <param name="domainName">Requested domain name.</param>
+    /// <param name="qtype">16-bit RR type requested by the client.</param>
+    /// <param name="qclass">16-bit DNS class requested by the client.</param>
+    /// <param name="dnssecOk">Effective DNSSEC partition flag used when caching this domain.</param>
+    void RecordDomainRequest(string domainName, ushort qtype, ushort qclass, bool dnssecOk);
+
+    /// <summary>
+    /// Returns all live, non-expired positive resource records belonging to the entire namespace rooted at
+    /// <paramref name="rootDomain"/> (exact owner plus subdomains) with TTLs decremented by elapsed time.
+    /// </summary>
+    /// <param name="rootDomain">Root domain namespace (e.g., <c>"google.com"</c>).</param>
+    /// <param name="qclass">DNS class filter (typically <c>1</c> = IN).</param>
+    /// <param name="includeDnssec">Whether to include DNSSEC records (<c>RRSIG</c>, <c>NSEC</c>, <c>NSEC3</c>, <c>DS</c>, <c>DNSKEY</c>).</param>
+    /// <returns>Ordered list of live TTL-adjusted resource records in the namespace.</returns>
+    List<DnsResourceRecord> GetNamespaceRecords(string rootDomain, ushort qclass, bool includeDnssec);
+
+    /// <summary>
+    /// Atomically scrubs all expired entries from the positive/NODATA, NXDOMAIN, and delegation caches
+    /// without removing entries concurrently refreshed or overwritten by request threads.
+    /// </summary>
+    /// <returns>Total number of expired entries removed across all cache partitions.</returns>
+    int ScrubExpiredEntries();
+
+    /// <summary>
+    /// Inspects all domains on the Priority Domain List and returns targets whose cached TTL has expired
+    /// or will expire within <paramref name="leadTimeSeconds"/>, subject to deduplication and short-TTL cooldowns.
+    /// </summary>
+    /// <param name="leadTimeSeconds">Pre-expiration threshold window in seconds (default <c>60</c>).</param>
+    /// <returns>List of priority refresh targets eligible for background refresh.</returns>
+    IReadOnlyList<PriorityDomainRefreshTarget> GetPriorityRefreshTargets(int leadTimeSeconds);
+
+    /// <summary>
+    /// Records the attempt timestamp and refreshed expiration generation for a priority domain target so repeated
+    /// scrubber sweeps do not redundantly re-query short-TTL or already-refreshed entries.
+    /// </summary>
+    /// <param name="target">The priority target that was refreshed.</param>
+    /// <param name="nowTicks">Current <c>Environment.TickCount64</c> timestamp in milliseconds.</param>
+    void MarkPriorityRefreshAttempt(PriorityDomainRefreshTarget target, long nowTicks);
+
+    /// <summary>
+    /// Returns an immutable snapshot of all domain names currently promoted to the Priority Domain List.
+    /// </summary>
+    /// <returns>Sorted list of normalized priority domain names.</returns>
+    IReadOnlyList<string> GetPriorityDomainsSnapshot();
+
+    /// <summary>
+    /// Returns live and dictionary occupancy counts across record, NXDOMAIN, delegation, domain, and priority partitions.
     /// </summary>
     /// <returns>An immutable <see cref="DnsRecordCacheStats"/> snapshot.</returns>
     DnsRecordCacheStats GetStats();

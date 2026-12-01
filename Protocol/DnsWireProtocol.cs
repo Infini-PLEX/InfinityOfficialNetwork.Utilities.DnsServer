@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Text;
+using InfinityOfficialNetwork.Utilities.DnsServer.Dnssec;
 using InfinityOfficialNetwork.Utilities.DnsServer.Models;
 using InfinityOfficialNetwork.Utilities.DnsServer.Models.RData;
 using InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
@@ -63,6 +64,7 @@ internal static class DnsWireProtocol
 
         byte opcode = (byte)((rawFlags >> 11) & 0x0F);
         bool rd = (rawFlags & 0x0100) != 0;
+        bool ad = (rawFlags & 0x0020) != 0;
         bool cd = (rawFlags & 0x0010) != 0;
 
         ushort qdCount = BinaryPrimitives.ReadUInt16BigEndian(packet[4..6]);
@@ -154,7 +156,7 @@ internal static class DnsWireProtocol
         }
 #endif
 
-        return new IncomingDnsQuery(id, opcode, rd, cd, question, clientEdns);
+        return new IncomingDnsQuery(id, opcode, rd, cd, question, clientEdns, ad);
     }
 
     /// <summary>
@@ -402,7 +404,8 @@ internal static class DnsWireProtocol
             arCount++;
         }
 
-        // Stamp final 12-byte wire header flags and section counts.
+        // Stamp final 12-byte wire header flags including RFC 6840 §5.7-5.8 validated AD bit.
+        bool setAdBit = resolved.IsAuthenticData && !isBadVers && (clientDnssecOk || request.AuthenticData);
         byte lowRcode = (byte)(resolved.EffectiveResponseCode & 0x0F);
         ushort flags = (ushort)(
             0x8000 |                                // QR=1
@@ -410,6 +413,7 @@ internal static class DnsWireProtocol
             (truncated ? 0x0200 : 0) |              // TC
             (request.RecursionDesired ? 0x0100 : 0) | // RD
             0x0080 |                                // RA=1
+            (setAdBit ? 0x0020 : 0) |               // AD (validated locally from root trust anchors)
             (request.CheckingDisabled ? 0x0010 : 0) | // CD
             lowRcode);                              // RCODE
 
@@ -441,13 +445,15 @@ internal static class DnsWireProtocol
     /// <param name="recursionDesired"><c>RD</c> header bit (<see langword="false"/> for iterative/dummy queries; <see langword="true"/> for forwarding).</param>
     /// <param name="includeEdns"><see langword="true"/> to append EDNS0 OPT with RFC 7828 empty keepalive option.</param>
     /// <param name="dnssecOk"><see langword="true"/> to set EDNS0 <c>DO=1</c>.</param>
+    /// <param name="checkingDisabled"><see langword="true"/> to set the DNS header Checking Disabled (<c>CD=1</c>) flag.</param>
     /// <returns>Complete DNS wire query message ready for 2-byte length-prefixed framing.</returns>
     public static byte[] BuildTcpDnsQuery(
         ushort transactionId,
         DnsQuerySpec spec,
         bool recursionDesired,
         bool includeEdns,
-        bool dnssecOk)
+        bool dnssecOk,
+        bool checkingDisabled = false)
     {
         // Encode QNAME uncompressed and pre-allocate exact buffer size for header + question + optional EDNS OPT.
         byte[] qname = EncodeDomainName(spec.DomainName);
@@ -455,7 +461,7 @@ internal static class DnsWireProtocol
         byte[] packet = new byte[12 + qname.Length + 4 + optLength];
         Span<byte> span = packet.AsSpan();
 
-        ushort flags = recursionDesired ? (ushort)0x0100 : (ushort)0x0000;
+        ushort flags = (ushort)((recursionDesired ? 0x0100 : 0) | (checkingDisabled ? 0x0010 : 0));
         BinaryPrimitives.WriteUInt16BigEndian(span[0..2], transactionId);
         BinaryPrimitives.WriteUInt16BigEndian(span[2..4], flags);
         BinaryPrimitives.WriteUInt16BigEndian(span[4..6], 1);
@@ -1008,26 +1014,48 @@ internal static class DnsWireProtocol
             case 43:
             case 59:
             case 32769:
-                if (rdLength < 5) throw new InvalidDataException("Invalid DS/CDS/DLV RDATA.");
-                return ($"{BinaryPrimitives.ReadUInt16BigEndian(rdata[0..2])} {rdata[2]} {rdata[3]} {Convert.ToHexString(rdata[4..])}", null);
+                {
+                    if (rdLength < 5) throw new InvalidDataException("Invalid DS/CDS/DLV RDATA.");
+                    ushort keyTag = BinaryPrimitives.ReadUInt16BigEndian(rdata[0..2]);
+                    byte alg = rdata[2];
+                    byte digestType = rdata[3];
+                    byte[] digest = rdata[4..].ToArray();
+                    return ($"{keyTag} {alg} {digestType} {Convert.ToHexString(digest)}",
+                        new DsRecordData(keyTag, alg, digestType, digest));
+                }
 
             case 48:
             case 60:
-                if (rdLength < 5) throw new InvalidDataException("Invalid DNSKEY RDATA.");
-                return ($"{BinaryPrimitives.ReadUInt16BigEndian(rdata[0..2])} {rdata[2]} {rdata[3]} {Convert.ToBase64String(rdata[4..])}", null);
+                {
+                    if (rdLength < 5) throw new InvalidDataException("Invalid DNSKEY RDATA.");
+                    ushort keyFlags = BinaryPrimitives.ReadUInt16BigEndian(rdata[0..2]);
+                    byte protocol = rdata[2];
+                    byte alg = rdata[3];
+                    byte[] pubKey = rdata[4..].ToArray();
+                    ushort keyTag = DnssecCryptoVerifier.ComputeKeyTag(rdata);
+                    return ($"{keyFlags} {protocol} {alg} {Convert.ToBase64String(pubKey)}",
+                        new DnskeyRecordData(keyFlags, protocol, alg, pubKey, keyTag));
+                }
 
             case 50:
                 {
                     if (rdLength < 6) throw new InvalidDataException("Invalid NSEC3 RDATA.");
+                    byte hashAlg = rdata[0];
+                    byte nsec3Flags = rdata[1];
+                    ushort iterations = BinaryPrimitives.ReadUInt16BigEndian(rdata[2..4]);
                     byte saltLen = rdata[4];
                     int pos = 5 + saltLen;
                     if (pos + 1 > rdLength) throw new InvalidDataException("Invalid NSEC3 salt.");
+                    byte[] salt = rdata.Slice(5, saltLen).ToArray();
                     byte hashLen = rdata[pos++];
                     if (pos + hashLen > rdLength) throw new InvalidDataException("Invalid NSEC3 hash.");
-                    string nextHash = ToBase32Hex(rdata.Slice(pos, hashLen));
+                    byte[] nextHashBytes = rdata.Slice(pos, hashLen).ToArray();
+                    string nextHash = ToBase32Hex(nextHashBytes);
                     pos += hashLen;
-                    string types = DecodeTypeBitMaps(rdata[pos..]);
-                    return ($"{rdata[0]} {rdata[1]} {BinaryPrimitives.ReadUInt16BigEndian(rdata[2..4])} {nextHash} {types}", null);
+                    byte[] bitMaps = rdata[pos..].ToArray();
+                    string types = DecodeTypeBitMaps(bitMaps);
+                    return ($"{hashAlg} {nsec3Flags} {iterations} {nextHash} {types}",
+                        new Nsec3RecordData(hashAlg, nsec3Flags, iterations, salt, nextHashBytes, bitMaps));
                 }
 
             case 64:
