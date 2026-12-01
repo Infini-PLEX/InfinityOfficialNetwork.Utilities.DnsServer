@@ -10,6 +10,7 @@ using InfinityOfficialNetwork.Utilities.DnsServer.Logging;
 using InfinityOfficialNetwork.Utilities.DnsServer.Models;
 using InfinityOfficialNetwork.Utilities.DnsServer.Protocol;
 using InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
+using InfinityOfficialNetwork.Utilities.DnsServer.Transport;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
