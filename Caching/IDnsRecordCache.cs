@@ -31,7 +31,18 @@ internal interface IDnsRecordCache
     bool TryGetEntry(string qname, ushort qtype, ushort qclass, bool dnssecOk, out CachedRecordResult? result);
 
     /// <summary>
-    /// Stores a positive RRSet in the cache using the minimum RR TTL capped by configured <c>MaxPositiveTtlSeconds</c>,
+    /// Attempts to look up a non-expired domain-wide <c>NXDOMAIN</c> cache entry matching <paramref name="qname"/>,
+    /// <paramref name="qclass"/>, and <paramref name="dnssecOk"/>, updating LRU access ticks and TTLs cleanly.
+    /// </summary>
+    /// <param name="qname">Queried domain name.</param>
+    /// <param name="qclass">16-bit DNS query class.</param>
+    /// <param name="dnssecOk">Whether DNSSEC (<c>DO=1</c>) proofs are partitioned into the lookup.</param>
+    /// <param name="result">When <see langword="true"/>, receives the TTL-adjusted <see cref="CachedRecordResult"/>.</param>
+    /// <returns><see langword="true"/> on a live NXDOMAIN cache hit; <see langword="false"/> on miss or expiry.</returns>
+    bool TryGetNxDomain(string qname, ushort qclass, bool dnssecOk, out CachedRecordResult? result);
+
+    /// <summary>
+    /// Stores a positive RRSet in the cache using the minimum RR TTL capped by configured <c>Cache.MaxPositiveTtlSeconds</c>,
     /// refusing overwrites when a live higher-credibility entry already exists or when <paramref name="dnssecStatus"/> is <see cref="DnssecStatus.Bogus"/>.
     /// </summary>
     /// <param name="qname">Owner domain name of the stored RRSet.</param>
@@ -55,7 +66,8 @@ internal interface IDnsRecordCache
         DnssecStatus dnssecStatus = DnssecStatus.Indeterminate);
 
     /// <summary>
-    /// Stores an RFC 2308 negative response (NXDOMAIN or NODATA) bounded by <c>min(SOA.TTL, SOA.Minimum, MaxNegativeTtlSeconds)</c>,
+    /// Stores an RFC 2308 negative response (NXDOMAIN or NODATA) bounded by <c>min(SOA.TTL, SOA.Minimum, Cache.MaxNegativeTtlSeconds)</c>,
+    /// optionally falling back to <c>Cache.FallbackNegativeTtlSeconds</c> for SOA-less non-referral authoritative/forwarder negative replies,
     /// refusing storage when <paramref name="dnssecStatus"/> is <see cref="DnssecStatus.Bogus"/>.
     /// </summary>
     /// <param name="qname">Queried domain name.</param>
@@ -63,8 +75,9 @@ internal interface IDnsRecordCache
     /// <param name="qclass">Queried DNS class.</param>
     /// <param name="dnssecOk">DNSSEC-OK partition flag.</param>
     /// <param name="isNxDomain"><see langword="true"/> for NXDOMAIN (<c>RCODE=3</c>); <see langword="false"/> for NODATA.</param>
-    /// <param name="authorities">Authority section records containing at least one valid parsed <c>SOA</c> record.</param>
+    /// <param name="authorities">Authority section records containing a valid parsed <c>SOA</c> when authoritative.</param>
     /// <param name="dnssecStatus">DNSSEC cryptographic trust status verified for this negative proof.</param>
+    /// <param name="allowFallbackWithoutSoa">When <see langword="true"/>, allows bounded negative caching using <c>Cache.FallbackNegativeTtlSeconds</c> when no SOA is attached.</param>
     void StoreNegative(
         string qname,
         ushort qtype,
@@ -72,7 +85,8 @@ internal interface IDnsRecordCache
         bool dnssecOk,
         bool isNxDomain,
         IReadOnlyList<DnsResourceRecord> authorities,
-        DnssecStatus dnssecStatus = DnssecStatus.Indeterminate);
+        DnssecStatus dnssecStatus = DnssecStatus.Indeterminate,
+        bool allowFallbackWithoutSoa = false);
 
     /// <summary>
     /// Attempts to retrieve live delegated nameserver targets for an exact normalized zone cut.
@@ -92,7 +106,7 @@ internal interface IDnsRecordCache
     /// <summary>
     /// Increments the lifetime request ticker for <paramref name="domainName"/> on an incoming client request,
     /// records the observed query signature, and promotes the domain onto the Priority Domain List once the lifetime
-    /// count strictly exceeds <c>PriorityDomainRequestThreshold</c>.
+    /// count strictly exceeds <c>Cache.PriorityDomainRequestThreshold</c>.
     /// </summary>
     /// <param name="domainName">Requested domain name.</param>
     /// <param name="qtype">16-bit RR type requested by the client.</param>
@@ -150,20 +164,12 @@ internal interface IDnsRecordCache
     bool EnqueueDomainScrape(string domainName, ushort qclass, bool dnssecOk);
 
     /// <summary>
-    /// Attempts to dequeue the next pending <see cref="DomainScrapeTarget"/> managed by the cache without blocking.
+    /// Returns an asynchronous stream yielding queued <see cref="DomainScrapeTarget"/> items as they arrive
+    /// in the cache-managed scrape channel for consumption by the dedicated scrubber background worker.
     /// </summary>
-    /// <param name="target">Receives the next scrape target if available; otherwise <see langword="null"/>.</param>
-    /// <returns><see langword="true"/> if a queued domain scrape target was dequeued.</returns>
-    bool TryDequeueDomainScrape(out DomainScrapeTarget? target);
-
-    /// <summary>
-    /// Waits asynchronously until a queued domain scrape is available, <paramref name="maxWait"/> elapses,
-    /// or <paramref name="cancellationToken"/> is signaled.
-    /// </summary>
-    /// <param name="maxWait">Maximum interval to wait before returning control to the scrubber tick loop.</param>
     /// <param name="cancellationToken">Shutdown cancellation token.</param>
-    /// <returns><see langword="true"/> when queued scrape work is ready; <see langword="false"/> on timeout elapsed.</returns>
-    ValueTask<bool> WaitForScrapeWorkAsync(TimeSpan maxWait, CancellationToken cancellationToken);
+    /// <returns>Asynchronous stream of pending <see cref="DomainScrapeTarget"/> items.</returns>
+    IAsyncEnumerable<DomainScrapeTarget> ReadAllScrapeTargetsAsync(CancellationToken cancellationToken);
 
     /// <summary>
     /// Returns live and dictionary occupancy counts across record, NXDOMAIN, delegation, domain, and priority partitions.

@@ -92,32 +92,9 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         long now = Environment.TickCount64;
 
         // Step 1: Check RFC 2308 domain-wide NXDOMAIN cache first so non-existent names short-circuit all types.
-        var nxKey = new DomainKey(norm, qclass, dnssecOk);
-        if (_nxDomains.TryGetValue(nxKey, out CachedRecordEntry? nxEntry))
+        if (TryGetNxDomain(norm, qclass, dnssecOk, out result))
         {
-            if (now < nxEntry.ExpiresAtTicks)
-            {
-                nxEntry.Touch(now);
-                uint remainingTtl = (uint)Math.Max(1, (nxEntry.ExpiresAtTicks - now) / 1000);
-                List<DnsResourceRecord> adjustedAuth = nxEntry.AuthorityRecords
-                    .Select(r => r with { Ttl = remainingTtl })
-                    .ToList();
-
-                Log_CacheNxDomainHit(norm, DnsTypes.FormatClass(qclass), dnssecOk, nxEntry.DnssecStatus, remainingTtl);
-
-                result = new CachedRecordResult(
-                    CachedResultKind.NxDomain,
-                    IsCnameAlias: false,
-                    Array.Empty<DnsResourceRecord>(),
-                    adjustedAuth,
-                    nxEntry.DnssecStatus);
-                return true;
-            }
-
-            if (_nxDomains.TryRemove(new KeyValuePair<DomainKey, CachedRecordEntry>(nxKey, nxEntry)))
-            {
-                Log_RemovedExpiredNxDomainOnRead(norm, dnssecOk);
-            }
+            return true;
         }
 
         // Step 2: Check exact (QName, QType, QClass, DO) record or NODATA entry.
@@ -159,7 +136,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             }
         }
 
-        // Step 3: Check cached CNAME alias when querying non-CNAME/non-DNSSEC-meta types per RFC 1034 §3.6.2.
+        // Step 3: Check cached positive CNAME alias when querying non-CNAME/non-DNSSEC-meta types per RFC 1034 §3.6.2.
         if (qtype is not (5 or 43 or 46 or 47 or 48 or 50 or 255))
         {
             var cnameKey = new CacheKey(norm, 5, qclass, dnssecOk);
@@ -167,24 +144,28 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             {
                 if (now < cnameEntry.ExpiresAtTicks)
                 {
-                    cnameEntry.Touch(now);
-                    uint remainingTtl = (uint)Math.Max(1, (cnameEntry.ExpiresAtTicks - now) / 1000);
-                    List<DnsResourceRecord> adjustedCname = cnameEntry.Records
-                        .Select(r => r with { Ttl = remainingTtl })
-                        .ToList();
+                    if (cnameEntry.Kind == CachedResultKind.Positive &&
+                        cnameEntry.IsCnameAlias &&
+                        cnameEntry.Records.Count > 0)
+                    {
+                        cnameEntry.Touch(now);
+                        uint remainingTtl = (uint)Math.Max(1, (cnameEntry.ExpiresAtTicks - now) / 1000);
+                        List<DnsResourceRecord> adjustedCname = cnameEntry.Records
+                            .Select(r => r with { Ttl = remainingTtl })
+                            .ToList();
 
-                    Log_CacheCnameAliasHit(norm, DnsTypes.FormatRecordType(qtype), dnssecOk, cnameEntry.DnssecStatus, remainingTtl);
+                        Log_CacheCnameAliasHit(norm, DnsTypes.FormatRecordType(qtype), dnssecOk, cnameEntry.DnssecStatus, remainingTtl);
 
-                    result = new CachedRecordResult(
-                        CachedResultKind.Positive,
-                        IsCnameAlias: true,
-                        adjustedCname,
-                        Array.Empty<DnsResourceRecord>(),
-                        cnameEntry.DnssecStatus);
-                    return true;
+                        result = new CachedRecordResult(
+                            CachedResultKind.Positive,
+                            IsCnameAlias: true,
+                            adjustedCname,
+                            Array.Empty<DnsResourceRecord>(),
+                            cnameEntry.DnssecStatus);
+                        return true;
+                    }
                 }
-
-                if (_records.TryRemove(new KeyValuePair<CacheKey, CachedRecordEntry>(cnameKey, cnameEntry)))
+                else if (_records.TryRemove(new KeyValuePair<CacheKey, CachedRecordEntry>(cnameKey, cnameEntry)))
                 {
                     Log_RemovedExpiredCnameOnRead(norm, dnssecOk);
                 }
@@ -196,9 +177,56 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     }
 
     /// <summary>
+    /// Looks up a non-expired domain-wide <c>NXDOMAIN</c> proof across any RR type for
+    /// <paramref name="qname"/>, <paramref name="qclass"/>, and <paramref name="dnssecOk"/>,
+    /// updating LRU access ticks and TTLs or atomically evicting expired entries.
+    /// </summary>
+    /// <param name="qname">Domain name to check.</param>
+    /// <param name="qclass">16-bit DNS class code.</param>
+    /// <param name="dnssecOk">DNSSEC-OK partition flag.</param>
+    /// <param name="result">When <see langword="true"/>, receives the TTL-adjusted NXDOMAIN <see cref="CachedRecordResult"/>.</param>
+    /// <returns><see langword="true"/> on a live NXDOMAIN cache hit; <see langword="false"/> if absent or expired.</returns>
+    public bool TryGetNxDomain(string qname, ushort qclass, bool dnssecOk, out CachedRecordResult? result)
+    {
+        string norm = DnsNameUtil.NormalizeFqdn(qname);
+        long now = Environment.TickCount64;
+        var nxKey = new DomainKey(norm, qclass, dnssecOk);
+
+        if (_nxDomains.TryGetValue(nxKey, out CachedRecordEntry? nxEntry))
+        {
+            if (now < nxEntry.ExpiresAtTicks)
+            {
+                nxEntry.Touch(now);
+                uint remainingTtl = (uint)Math.Max(1, (nxEntry.ExpiresAtTicks - now) / 1000);
+                List<DnsResourceRecord> adjustedAuth = nxEntry.AuthorityRecords
+                    .Select(r => r with { Ttl = remainingTtl })
+                    .ToList();
+
+                Log_CacheNxDomainHit(norm, DnsTypes.FormatClass(qclass), dnssecOk, nxEntry.DnssecStatus, remainingTtl);
+
+                result = new CachedRecordResult(
+                    CachedResultKind.NxDomain,
+                    IsCnameAlias: false,
+                    Array.Empty<DnsResourceRecord>(),
+                    adjustedAuth,
+                    nxEntry.DnssecStatus);
+                return true;
+            }
+
+            if (_nxDomains.TryRemove(new KeyValuePair<DomainKey, CachedRecordEntry>(nxKey, nxEntry)))
+            {
+                Log_RemovedExpiredNxDomainOnRead(norm, dnssecOk);
+            }
+        }
+
+        result = null;
+        return false;
+    }
+
+    /// <summary>
     /// Stores a positive RRSet in the cache normalized to a uniform RRSet TTL per RFC 2181 §5.2,
     /// enforcing configured maximum positive TTL, RFC 2181 §5.4.1 credibility precedence, 1,000-entry LRU batch eviction
-    /// on <see cref="DnsServerOptions.MaxRecordCacheEntries"/> overflow, and rejecting <c>Bogus</c> entries.
+    /// on <see cref="DnsCacheOptions.MaxRecordCacheEntries"/> overflow, and rejecting <c>Bogus</c> entries.
     /// </summary>
     /// <param name="qname">Owner domain name of the stored RRSet.</param>
     /// <param name="qtype">16-bit RR type code.</param>
@@ -231,7 +259,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
 
         // Compute uniform RRSet TTL clamped by RFC 2181 §8 MSB rule and configured ceiling.
         uint minTtl = records.Min(r => (r.Ttl & 0x80000000u) != 0 ? 0u : r.Ttl);
-        minTtl = Math.Min(minTtl, _options.MaxPositiveTtlSeconds);
+        minTtl = Math.Min(minTtl, _options.Cache.MaxPositiveTtlSeconds);
         if (minTtl == 0)
         {
             Log_SkippedZeroTtlPositive(qname, DnsTypes.FormatRecordType(qtype));
@@ -262,7 +290,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         }
 
         // Enforce capacity bound with expired sweep + 1,000-entry LRU batch eviction before inserting a new entry.
-        if (!alreadyPresent && (_records.Count + _nxDomains.Count) >= _options.MaxRecordCacheEntries)
+        if (!alreadyPresent && (_records.Count + _nxDomains.Count) >= _options.Cache.MaxRecordCacheEntries)
         {
             EvictRecordOverflowBatch(now);
         }
@@ -300,16 +328,19 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     }
 
     /// <summary>
-    /// Stores an authoritative negative response (NXDOMAIN or NODATA) using <c>min(SOA.TTL, SOA.Minimum, MaxNegativeTtlSeconds)</c>
-    /// in compliance with RFC 2308 §5, enforcing 1,000-entry LRU batch eviction on overflow and refusing <see cref="DnssecStatus.Bogus"/>.
+    /// Stores an authoritative negative response (NXDOMAIN or NODATA) using <c>min(SOA.TTL, SOA.Minimum, Cache.MaxNegativeTtlSeconds)</c>
+    /// in compliance with RFC 2308 §5, or optionally falls back to <see cref="DnsCacheOptions.FallbackNegativeTtlSeconds"/>
+    /// when <paramref name="allowFallbackWithoutSoa"/> is <see langword="true"/> and an authoritative/forwarder negative reply
+    /// omits an SOA record. Enforces 1,000-entry LRU batch eviction on overflow and refuses <see cref="DnssecStatus.Bogus"/>.
     /// </summary>
     /// <param name="qname">Queried domain name.</param>
     /// <param name="qtype">Queried RR type.</param>
     /// <param name="qclass">Queried class.</param>
     /// <param name="dnssecOk">DNSSEC-OK flag for partition isolation.</param>
     /// <param name="isNxDomain"><see langword="true"/> for NXDOMAIN (<c>RCODE=3</c>); <see langword="false"/> for NODATA.</param>
-    /// <param name="authorities">Authority section records; must contain a valid parsed <c>SOA</c>.</param>
+    /// <param name="authorities">Authority section records containing an <c>SOA</c> when provided.</param>
     /// <param name="dnssecStatus">Validated DNSSEC status assigned to this negative entry.</param>
+    /// <param name="allowFallbackWithoutSoa">When <see langword="true"/>, permits caching SOA-less non-referral negative answers with <see cref="DnsCacheOptions.FallbackNegativeTtlSeconds"/>.</param>
     public void StoreNegative(
         string qname,
         ushort qtype,
@@ -317,7 +348,8 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         bool dnssecOk,
         bool isNxDomain,
         IReadOnlyList<DnsResourceRecord> authorities,
-        DnssecStatus dnssecStatus = DnssecStatus.Indeterminate)
+        DnssecStatus dnssecStatus = DnssecStatus.Indeterminate,
+        bool allowFallbackWithoutSoa = false)
     {
         if (dnssecStatus == DnssecStatus.Bogus)
         {
@@ -325,17 +357,33 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             return;
         }
 
-        // RFC 2308 §5 forbids negative caching unless a valid SOA record is present in Authority.
+        uint ttl;
+        string soaOwner;
+        List<DnsResourceRecord> normalizedAuth;
+
+        // Prefer RFC 2308 §5 min(SOA.TTL, SOA.Minimum) when a valid SOA is present in Authority.
         DnsResourceRecord? soa = authorities.FirstOrDefault(a => a.Type == 6 && a.ParsedData is SoaRecordData);
-        if (soa?.ParsedData is not SoaRecordData soaData)
+        if (soa?.ParsedData is SoaRecordData soaData)
+        {
+            uint soaTtl = (soa.Ttl & 0x80000000u) != 0 ? 0u : soa.Ttl;
+            uint soaMin = (soaData.Minimum & 0x80000000u) != 0 ? 0u : soaData.Minimum;
+            ttl = Math.Min(Math.Min(soaTtl, soaMin), _options.Cache.MaxNegativeTtlSeconds);
+            soaOwner = soa.Name;
+            normalizedAuth = authorities.Select(a => a with { Ttl = ttl }).ToList();
+        }
+        else if (allowFallbackWithoutSoa && _options.Cache.FallbackNegativeTtlSeconds > 0)
+        {
+            // Non-referral SOA-less authoritative/forwarder negative reply: cache briefly up to FallbackNegativeTtlSeconds.
+            ttl = Math.Min(_options.Cache.FallbackNegativeTtlSeconds, _options.Cache.MaxNegativeTtlSeconds);
+            soaOwner = "<fallback-no-soa>";
+            normalizedAuth = new List<DnsResourceRecord>();
+        }
+        else
         {
             Log_SkippedNegativeMissingSoa(qname);
             return;
         }
 
-        uint soaTtl = (soa.Ttl & 0x80000000u) != 0 ? 0u : soa.Ttl;
-        uint soaMin = (soaData.Minimum & 0x80000000u) != 0 ? 0u : soaData.Minimum;
-        uint ttl = Math.Min(Math.Min(soaTtl, soaMin), _options.MaxNegativeTtlSeconds);
         if (ttl == 0)
         {
             Log_SkippedNegativeZeroTtl(qname);
@@ -346,13 +394,12 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         long now = Environment.TickCount64;
         long ttlMs = ttl * 1000L;
         long expiresAt = now + ttlMs;
-        List<DnsResourceRecord> normalizedAuth = authorities.Select(a => a with { Ttl = ttl }).ToList();
 
         // Store either in the domain-wide NXDOMAIN partition or the per-QType NODATA partition.
         if (isNxDomain)
         {
             var nxKey = new DomainKey(norm, qclass, dnssecOk);
-            if (!_nxDomains.ContainsKey(nxKey) && (_records.Count + _nxDomains.Count) >= _options.MaxRecordCacheEntries)
+            if (!_nxDomains.ContainsKey(nxKey) && (_records.Count + _nxDomains.Count) >= _options.Cache.MaxRecordCacheEntries)
             {
                 EvictRecordOverflowBatch(now);
             }
@@ -379,12 +426,12 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                 }
             }
 
-            Log_CachedNxDomain(norm, dnssecOk, dnssecStatus, ttl, soa.Name);
+            Log_CachedNxDomain(norm, dnssecOk, dnssecStatus, ttl, soaOwner);
         }
         else
         {
             var key = new CacheKey(norm, qtype, qclass, dnssecOk);
-            if (!_records.ContainsKey(key) && (_records.Count + _nxDomains.Count) >= _options.MaxRecordCacheEntries)
+            if (!_records.ContainsKey(key) && (_records.Count + _nxDomains.Count) >= _options.Cache.MaxRecordCacheEntries)
             {
                 EvictRecordOverflowBatch(now);
             }
@@ -400,7 +447,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                 ttlMs,
                 now);
 
-            Log_CachedNoData(norm, DnsTypes.FormatRecordType(qtype), dnssecOk, dnssecStatus, ttl, soa.Name);
+            Log_CachedNoData(norm, DnsTypes.FormatRecordType(qtype), dnssecOk, dnssecStatus, ttl, soaOwner);
         }
     }
 
@@ -443,14 +490,14 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     {
         if (servers.Count == 0) return;
 
-        // Clamp TTL against RFC 2181 MSB rule and MaxPositiveTtlSeconds.
+        // Clamp TTL against RFC 2181 MSB rule and Cache.MaxPositiveTtlSeconds.
         uint minTtl = servers.Min(s => (s.Ttl & 0x80000000u) != 0 ? 0u : s.Ttl);
-        minTtl = Math.Min(minTtl, _options.MaxPositiveTtlSeconds);
+        minTtl = Math.Min(minTtl, _options.Cache.MaxPositiveTtlSeconds);
         if (minTtl == 0) return;
 
         string norm = DnsNameUtil.NormalizeFqdn(zoneCut);
         long now = Environment.TickCount64;
-        if (!_delegations.ContainsKey(norm) && _delegations.Count >= _options.MaxDelegationCacheEntries)
+        if (!_delegations.ContainsKey(norm) && _delegations.Count >= _options.Cache.MaxDelegationCacheEntries)
         {
             EvictExpiredOrLruDelegations(now);
         }
@@ -461,8 +508,9 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
 
     /// <summary>
     /// Increments the lifetime ticker for <paramref name="domainName"/>, records the observed query signature,
-    /// and promotes the domain to the Priority Domain List once the lifetime count strictly exceeds
-    /// <see cref="DnsServerOptions.PriorityDomainRequestThreshold"/>.
+    /// promotes the domain to the Priority Domain List once the lifetime count strictly exceeds
+    /// <see cref="DnsCacheOptions.PriorityDomainRequestThreshold"/>, and only upon promotion enqueues a
+    /// background zone scrape in the scrubber channel worker.
     /// </summary>
     /// <param name="domainName">Requested domain name.</param>
     /// <param name="qtype">Requested RR type code.</param>
@@ -492,26 +540,33 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
 
         Log_DomainRequestIncremented(norm, newCount);
 
-        // Promote once when ticker strictly exceeds configured threshold (default > 10 => on 11th request).
-        if (newCount > _options.PriorityDomainRequestThreshold &&
+        // Promote once when ticker strictly exceeds configured threshold (default > 10 => on 11th request)
+        // and immediately trigger zone scraping exclusively for newly promoted priority domains.
+        if (newCount > _options.Cache.PriorityDomainRequestThreshold &&
             _priorityDomains.TryAdd(norm, now))
         {
-            Log_PromotedPriorityDomain(norm, newCount, _options.PriorityDomainRequestThreshold);
+            Log_PromotedPriorityDomain(norm, newCount, _options.Cache.PriorityDomainRequestThreshold);
+
+            if (_options.Cache.MaximizeNamespaceResponses && norm != ".")
+            {
+                ushort scrapeClass = qclass is 0 or 255 ? (ushort)1 : qclass;
+                _ = EnqueueDomainScrape(norm, scrapeClass, dnssecOk);
+            }
         }
     }
 
     /// <summary>
     /// Enqueues <paramref name="domainName"/> into the bounded channel-backed background scrape queue managed
-    /// by the cache so <c>DnsCacheScrubberService</c> asynchronously scrapes all configured record types for that
-    /// exact domain without blocking the client's first query or recursing into subdomains.
+    /// by the cache so <c>DnsCacheScrubberService</c> asynchronously scrapes all configured/zone record types for that
+    /// exact domain without blocking client queries or recursing into subdomains.
     /// </summary>
-    /// <param name="domainName">Normalized domain name queried by a client.</param>
+    /// <param name="domainName">Normalized priority domain name.</param>
     /// <param name="qclass">16-bit DNS class code.</param>
     /// <param name="dnssecOk">Effective DNSSEC partition flag.</param>
     /// <returns><see langword="true"/> if newly queued; <see langword="false"/> if skipped or deduplicated.</returns>
     public bool EnqueueDomainScrape(string domainName, ushort qclass, bool dnssecOk)
     {
-        if (!_options.MaximizeNamespaceResponses || string.IsNullOrWhiteSpace(domainName))
+        if (!_options.Cache.MaximizeNamespaceResponses || string.IsNullOrWhiteSpace(domainName))
         {
             return false;
         }
@@ -572,36 +627,14 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     }
 
     /// <summary>
-    /// Attempts to dequeue the next pending <see cref="DomainScrapeTarget"/> without blocking.
+    /// Streams queued <see cref="DomainScrapeTarget"/> items directly from the bounded channel for
+    /// consumption by the dedicated scrubber background channel worker.
     /// </summary>
-    /// <param name="target">Receives the queued target if one is pending; otherwise <see langword="null"/>.</param>
-    /// <returns><see langword="true"/> if a target was dequeued.</returns>
-    public bool TryDequeueDomainScrape(out DomainScrapeTarget? target)
-    {
-        return _scrapeQueue.Reader.TryRead(out target);
-    }
-
-    /// <summary>
-    /// Waits asynchronously until queued scrape work becomes readable, <paramref name="maxWait"/> elapses,
-    /// or <paramref name="cancellationToken"/> is canceled.
-    /// </summary>
-    /// <param name="maxWait">Maximum sleep interval before returning control for periodic scrubbing/stats ticks.</param>
     /// <param name="cancellationToken">Service shutdown cancellation token.</param>
-    /// <returns><see langword="true"/> when scrape queue has items available; <see langword="false"/> on timeout.</returns>
-    public async ValueTask<bool> WaitForScrapeWorkAsync(TimeSpan maxWait, CancellationToken cancellationToken)
+    /// <returns>Asynchronous stream of pending scrape targets.</returns>
+    public IAsyncEnumerable<DomainScrapeTarget> ReadAllScrapeTargetsAsync(CancellationToken cancellationToken)
     {
-        using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        waitCts.CancelAfter(maxWait);
-
-        try
-        {
-            return await _scrapeQueue.Reader.WaitToReadAsync(waitCts.Token);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            // Normal wake-up when maxWait interval expired without queued scrape items.
-            return false;
-        }
+        return _scrapeQueue.Reader.ReadAllAsync(cancellationToken);
     }
 
     /// <summary>
@@ -742,7 +775,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
 
         long now = Environment.TickCount64;
         long leadTimeMs = Math.Max(1, leadTimeSeconds) * 1000L;
-        bool defaultDnssecOk = _options.EnableDnssecValidation;
+        bool defaultDnssecOk = _options.Dnssec.Enabled;
         var targets = new List<PriorityDomainRefreshTarget>();
 
         foreach (string priorityDomain in _priorityDomains.Keys)
@@ -761,7 +794,8 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             // Include any live or expiring positive cached RRSet types currently held for this exact priority domain.
             foreach (KeyValuePair<CacheKey, CachedRecordEntry> kvp in _records)
             {
-                if (kvp.Key.QName == priorityDomain && kvp.Value.Kind == CachedResultKind.Positive)
+                if (string.Equals(kvp.Key.QName, priorityDomain, StringComparison.Ordinal) &&
+                    kvp.Value.Kind == CachedResultKind.Positive)
                 {
                     keysToCheck.Add(new ObservedQueryKey(kvp.Key.QType, kvp.Key.QClass, kvp.Key.DnssecOk));
                 }
@@ -914,7 +948,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     }
 
     /// <summary>
-    /// Handles record/NXDOMAIN cache overflow above <see cref="DnsServerOptions.MaxRecordCacheEntries"/> by first sweeping
+    /// Handles record/NXDOMAIN cache overflow above <see cref="DnsCacheOptions.MaxRecordCacheEntries"/> by first sweeping
     /// genuinely expired entries and then evicting the <see cref="LruEvictionBatchSize"/> (1,000) entries accessed furthest
     /// back in time using an O(N log 1000) bounded heap and atomic compare-and-remove.
     /// </summary>
@@ -929,7 +963,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
 
         try
         {
-            int limit = _options.MaxRecordCacheEntries;
+            int limit = _options.Cache.MaxRecordCacheEntries;
             if ((_records.Count + _nxDomains.Count) < limit)
             {
                 return;
@@ -1040,7 +1074,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
 
         try
         {
-            if (_delegations.Count < _options.MaxDelegationCacheEntries)
+            if (_delegations.Count < _options.Cache.MaxDelegationCacheEntries)
             {
                 return;
             }
@@ -1055,7 +1089,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             }
 
             int lruRemoved = 0;
-            if (_delegations.Count >= _options.MaxDelegationCacheEntries)
+            if (_delegations.Count >= _options.Cache.MaxDelegationCacheEntries)
             {
                 int batchSize = Math.Min(LruEvictionBatchSize, _delegations.Count);
                 var oldestHeap = new PriorityQueue<KeyValuePair<string, CachedDelegationEntry>, long>(

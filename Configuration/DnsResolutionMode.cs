@@ -23,7 +23,7 @@ internal enum DnsResolutionMode
     RecursiveFromRoots = 0,
 
     /// <summary>
-    /// Forward queries (<c>RD=1</c>) over cached TCP-only connections to the configured <see cref="DnsServerOptions.PredefinedUpstreamServers"/> list.
+    /// Forward queries (<c>RD=1</c>) over cached TCP-only connections to the configured <see cref="DnsResolutionOptions.PredefinedUpstreamServers"/> list.
     /// </summary>
     PredefinedUpstream = 1
 }

@@ -18,16 +18,16 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Hosting;
 
 /// <summary>
 /// Periodic internal hosted service responsible for scrubbing expired DNS cache and DNSSEC zone-trust entries,
-/// asynchronously draining cache-queued non-recursive domain scrapes, proactively refreshing expiring records
-/// on the Priority Domain List ahead of TTL expiration, and emitting unconditional 1-minute cache summary statistics
+/// consuming priority-domain zone scrapes via a dedicated background channel worker, proactively refreshing expiring
+/// records on the Priority Domain List ahead of TTL expiration, and emitting unconditional 1-minute cache summary statistics
 /// under explicit <c>Internal</c> log scopes.
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Purpose:</b> Keeps client query latency minimal by offloading full-record-type domain scraping to background
-/// scrubber workers, prevents stale cache buildup over long uptimes, keeps popular domain records permanently warm
-/// in cache before TTL expiration (<see cref="DnsServerOptions.PriorityRefreshLeadTimeSeconds"/>), and gives operators
-/// consistent 1-minute visibility into active domains, cache occupancy, and priority list growth.
+/// <b>Purpose:</b> Keeps client query latency minimal by offloading zone-wide RR-type enumeration and scraping exclusively
+/// onto a dedicated background channel worker once domains reach priority status, prevents stale cache buildup over long
+/// uptimes, keeps popular domain records permanently warm in cache before TTL expiration (<see cref="DnsCacheOptions.PriorityRefreshLeadTimeSeconds"/>),
+/// and gives operators consistent 1-minute visibility into active domains, cache occupancy, and priority list growth.
 /// </para>
 /// <para>
 /// <b>Contract:</b> All sweeps use atomic compare-and-remove operations so concurrent requests never race with eviction.
@@ -51,7 +51,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
     /// <summary>
     /// Initializes a new <see cref="DnsCacheScrubberService"/> bound to cache, validator, resolver, options, and logger services.
     /// </summary>
-    /// <param name="cache">Thread-safe record cache supplying scrub, scrape queue, priority target, and statistics APIs.</param>
+    /// <param name="cache">Thread-safe record cache supplying scrub, scrape channel, priority target, and statistics APIs.</param>
     /// <param name="dnssecValidator">DNSSEC validator whose expired zone trust states are swept alongside the record cache.</param>
     /// <param name="resolver">Resolver executing non-ticker background priority refreshes and domain scrapes over TCP-only upstream transport.</param>
     /// <param name="options">Configured server options governing scrubber cadence, lead time, and stats interval.</param>
@@ -71,9 +71,8 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
     }
 
     /// <summary>
-    /// Runs the background scrubber and scrape-drain loop until host shutdown: immediately draining cache-queued
-    /// non-recursive domain scrapes as they arrive while preserving periodic expired-entry scrubbing, priority
-    /// pre-expiry refreshes, and unconditional cache statistics reporting every <see cref="DnsServerOptions.CacheStatsIntervalSeconds"/>.
+    /// Launches the dedicated priority-domain scrape channel worker alongside the periodic expired-entry scrubbing,
+    /// priority pre-expiry refresh, and unconditional cache statistics reporting loop until host shutdown.
     /// </summary>
     /// <param name="stoppingToken">Cancellation token signaled when the generic host shuts down.</param>
     /// <returns>A task representing the background scrubber service lifetime.</returns>
@@ -85,25 +84,31 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
             ("Component", nameof(DnsCacheScrubberService))));
 
         Log_ServiceActive(
-            _options.CacheScrubberIntervalSeconds,
-            _options.PriorityRefreshLeadTimeSeconds,
-            _options.CacheStatsIntervalSeconds,
-            _options.MaxRecordCacheEntries);
+            _options.Cache.ScrubberIntervalSeconds,
+            _options.Cache.PriorityRefreshLeadTimeSeconds,
+            _options.Cache.StatsIntervalSeconds,
+            _options.Cache.MaxRecordCacheEntries);
 
-        long scrubIntervalMs = Math.Max(1, _options.CacheScrubberIntervalSeconds) * 1000L;
-        long statsIntervalMs = Math.Max(1, _options.CacheStatsIntervalSeconds) * 1000L;
+        long scrubIntervalMs = Math.Max(1, _options.Cache.ScrubberIntervalSeconds) * 1000L;
+        long statsIntervalMs = Math.Max(1, _options.Cache.StatsIntervalSeconds) * 1000L;
         long lastScrubTicks = Environment.TickCount64;
         long lastStatsTicks = lastScrubTicks;
 
         using var scrapeGate = new SemaphoreSlim(MaxConcurrentDomainScrapes, MaxConcurrentDomainScrapes);
+        Task? scrapeConsumerTask = null;
 
         try
         {
+            // Spin up a dedicated background channel consumer worker for promoted priority domain zone scrapes.
+            using (ExecutionContext.SuppressFlow())
+            {
+                scrapeConsumerTask = Task.Run(
+                    () => ConsumeScrapeChannelAsync(scrapeGate, stoppingToken),
+                    CancellationToken.None);
+            }
+
             while (!stoppingToken.IsCancellationRequested)
             {
-                // Phase 0: Immediately drain any queued background domain scrapes up to MaxConcurrentDomainScrapes.
-                DrainScrapeQueue(scrapeGate, stoppingToken);
-
                 // Phase 1 & 2: Run periodic cache/DNSSEC expiration sweeps and priority pre-expiry refreshes on schedule.
                 long nowTicks = Environment.TickCount64;
                 if (nowTicks - lastScrubTicks >= scrubIntervalMs)
@@ -120,7 +125,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                     await RefreshExpiringPriorityDomainsAsync(stoppingToken);
                 }
 
-                // Phase 3: Emit unconditional cache summary statistics every CacheStatsIntervalSeconds (default 60s / 1 minute).
+                // Phase 3: Emit unconditional cache summary statistics every Cache.StatsIntervalSeconds (default 60s).
                 nowTicks = Environment.TickCount64;
                 if (nowTicks - lastStatsTicks >= statsIntervalMs)
                 {
@@ -128,32 +133,14 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                     EmitCacheStats();
                 }
 
-                // Re-drain scrape work queued during priority refresh before computing next wait deadline.
-                DrainScrapeQueue(scrapeGate, stoppingToken);
-
                 nowTicks = Environment.TickCount64;
                 long scrubRemainingMs = Math.Max(0L, (lastScrubTicks + scrubIntervalMs) - nowTicks);
                 long statsRemainingMs = Math.Max(0L, (lastStatsTicks + statsIntervalMs) - nowTicks);
                 long waitMs = Math.Min(scrubRemainingMs, statsRemainingMs);
 
-                if (waitMs <= 0)
+                if (waitMs > 0)
                 {
-                    continue;
-                }
-
-                TimeSpan waitDuration = TimeSpan.FromMilliseconds(Math.Min(waitMs, int.MaxValue));
-
-                // Avoid busy-spinning on WaitForScrapeWorkAsync when all domain scrape slots are saturated.
-                if (scrapeGate.CurrentCount > 0)
-                {
-                    await _cache.WaitForScrapeWorkAsync(waitDuration, stoppingToken);
-                }
-                else
-                {
-                    if (await scrapeGate.WaitAsync(waitDuration, stoppingToken))
-                    {
-                        scrapeGate.Release();
-                    }
+                    await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(waitMs, int.MaxValue)), stoppingToken);
                 }
             }
         }
@@ -163,6 +150,18 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         }
         finally
         {
+            if (scrapeConsumerTask is not null)
+            {
+                try
+                {
+                    await scrapeConsumerTask;
+                }
+                catch
+                {
+                    // Consumer handles cancellation cleanly.
+                }
+            }
+
             // Wait for any in-flight domain scrape tasks before disposing scrapeGate.
             Task[] activeScrapes = _activeScrapeTasks.Keys.ToArray();
             if (activeScrapes.Length > 0)
@@ -180,46 +179,50 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
     }
 
     /// <summary>
-    /// Drains queued <see cref="DomainScrapeTarget"/> items from <see cref="_cache"/> up to <see cref="MaxConcurrentDomainScrapes"/>
-    /// concurrent background tasks without blocking caller threads or overflowing task queues.
+    /// Dedicated background channel consumer reading promoted <see cref="DomainScrapeTarget"/> items from <see cref="_cache"/>
+    /// and launching bounded concurrent zone scrapes without blocking caller threads or timer ticks.
     /// </summary>
     /// <param name="scrapeGate">Semaphore bounding simultaneous background domain scrape operations.</param>
     /// <param name="stoppingToken">Host shutdown cancellation token.</param>
-    private void DrainScrapeQueue(SemaphoreSlim scrapeGate, CancellationToken stoppingToken)
+    /// <returns>A task completing when the scrape channel ends or shutdown is requested.</returns>
+    private async Task ConsumeScrapeChannelAsync(SemaphoreSlim scrapeGate, CancellationToken stoppingToken)
     {
-        while (!stoppingToken.IsCancellationRequested)
+        using IDisposable? workerScope = _logger.BeginScope(new DnsLogScope(
+            ("ScopeType", "Internal"),
+            ("InternalScope", "DnsCacheScrubber.ScrapeChannelWorker"),
+            ("Component", nameof(DnsCacheScrubberService))));
+
+        try
         {
-            if (!scrapeGate.Wait(0))
+            await foreach (DomainScrapeTarget target in _cache.ReadAllScrapeTargetsAsync(stoppingToken))
             {
-                break;
-            }
+                await scrapeGate.WaitAsync(stoppingToken);
 
-            if (!_cache.TryDequeueDomainScrape(out DomainScrapeTarget? target) || target is null)
-            {
-                scrapeGate.Release();
-                break;
-            }
+                // Suppress ExecutionContext flow so background scrape tasks never inherit channel worker scopes.
+                Task scrapeTask;
+                using (ExecutionContext.SuppressFlow())
+                {
+                    scrapeTask = Task.Run(
+                        () => ScrapeSingleDomainAsync(target, scrapeGate, stoppingToken),
+                        CancellationToken.None);
+                }
 
-            // Suppress ExecutionContext flow so background scrape tasks never inherit loop scopes or AsyncLocal state.
-            Task scrapeTask;
-            using (ExecutionContext.SuppressFlow())
-            {
-                scrapeTask = Task.Run(
-                    () => ScrapeSingleDomainAsync(target, scrapeGate, stoppingToken),
-                    CancellationToken.None);
-            }
+                _activeScrapeTasks[scrapeTask] = 0;
+                _ = scrapeTask.ContinueWith(
+                    t => _activeScrapeTasks.TryRemove(t, out _),
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
 
-            _activeScrapeTasks[scrapeTask] = 0;
-            _ = scrapeTask.ContinueWith(
-                t => _activeScrapeTasks.TryRemove(t, out _),
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
-
-            if (scrapeTask.IsCompleted)
-            {
-                _activeScrapeTasks.TryRemove(scrapeTask, out _);
+                if (scrapeTask.IsCompleted)
+                {
+                    _activeScrapeTasks.TryRemove(scrapeTask, out _);
+                }
             }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Expected shutdown cancellation while waiting on scrape channel or semaphore.
         }
     }
 
@@ -278,7 +281,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
     private async Task RefreshExpiringPriorityDomainsAsync(CancellationToken stoppingToken)
     {
         IReadOnlyList<PriorityDomainRefreshTarget> targets =
-            _cache.GetPriorityRefreshTargets(_options.PriorityRefreshLeadTimeSeconds);
+            _cache.GetPriorityRefreshTargets(_options.Cache.PriorityRefreshLeadTimeSeconds);
 
         if (targets.Count == 0)
         {

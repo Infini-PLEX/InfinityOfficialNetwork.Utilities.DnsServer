@@ -1,0 +1,30 @@
+#nullable enable
+
+namespace InfinityOfficialNetwork.Utilities.DnsServer.Configuration;
+
+/// <summary>
+/// Configuration options controlling per-request logging suppression, periodic telemetry emission cadence,
+/// and release-mode verbose diagnostic verbosity.
+/// </summary>
+/// <remarks>
+/// <para>
+/// <b>Purpose:</b> Consolidates logging and operational telemetry switches under the nested
+/// <c>DnsServer:Logging</c> configuration section.
+/// </para>
+/// <para>
+/// <b>Contract:</b> Setting <see cref="EnableRequestLogging"/> to <see langword="false"/> suppresses all log records
+/// carrying <c>ScopeType=Request</c> while keeping all <c>ScopeType=Internal</c> lifecycle, scrubber, cache-stats,
+/// keep-alive, telemetry, and test sentinel logs enabled.
+/// </para>
+/// </remarks>
+internal sealed class DnsLoggingOptions
+{
+    /// <summary>Enables emitting logs generated under client request scopes (<c>ScopeType=Request</c>); when <see langword="false"/>, only <c>Internal</c> logs are emitted.</summary>
+    public bool EnableRequestLogging { get; set; } = true;
+
+    /// <summary>Interval in seconds for periodic telemetry logging (<c>0</c> disables periodic telemetry ticks).</summary>
+    public int TelemetryIntervalSeconds { get; set; } = 30;
+
+    /// <summary>Enables <c>Debug</c>-level logging and periodic telemetry output in Release builds.</summary>
+    public bool Verbose { get; set; } = false;
+}

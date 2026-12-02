@@ -189,7 +189,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         DnssecRecordFetchAsync fetchRecordAsync,
         CancellationToken cancellationToken)
     {
-        if (!_options.EnableDnssecValidation)
+        if (!_options.Dnssec.Enabled)
         {
             return DnssecStatus.Indeterminate;
         }
@@ -723,6 +723,8 @@ internal sealed partial class DnssecValidator : IDnssecValidator
     {
         string owner = DnsNameUtil.NormalizeFqdn(rrSet[0].Name);
         bool sawAnySupportedSig = false;
+        bool sawBogusSignerChain = false;
+        bool sawUnsupportedAlg = false;
 
         foreach (DnsResourceRecord sigRr in matchingSigs)
         {
@@ -743,12 +745,14 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             }
             if (signerTrust.Status != DnssecStatus.Secure)
             {
+                sawBogusSignerChain = true;
                 continue;
             }
 
             byte alg = sigData.Header18[2];
             if (!DnssecCryptoVerifier.IsSupportedSigningAlgorithm(alg))
             {
+                sawUnsupportedAlg = true;
                 continue;
             }
             sawAnySupportedSig = true;
@@ -759,9 +763,9 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             }
         }
 
-        if (!sawAnySupportedSig && matchingSigs.Count > 0)
+        if (sawUnsupportedAlg && !sawAnySupportedSig && !sawBogusSignerChain && matchingSigs.Count > 0)
         {
-            // All RRSIG algorithms were unsupported per RFC 6840 §5.11; treat gracefully only if zone trust wasn't broken.
+            // Treat as Insecure only when signer chains were valid and all candidate algorithms were genuinely unsupported per RFC 6840 §5.11.
             return (DnssecStatus.Insecure, false, null, null);
         }
 
@@ -936,7 +940,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                 return new ZoneTrustEntry(".", DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
             }
 
-            uint minTtl = Math.Clamp(keys.Min(k => k.Ttl), 60u, _options.MaxPositiveTtlSeconds);
+            uint minTtl = Math.Clamp(keys.Min(k => k.Ttl), 60u, _options.Cache.MaxPositiveTtlSeconds);
             List<DnskeyWithRaw> allRootKeys = keys.Select(k => new DnskeyWithRaw((DnskeyRecordData)k.ParsedData!, k.RawRData)).ToList();
             var entry = new ZoneTrustEntry(".", DnssecStatus.Secure, allRootKeys, Environment.TickCount64 + (minTtl * 1000L));
             _zoneTrustCache["."] = entry;
@@ -1030,7 +1034,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
 
                 if (supportedDs.Count == 0)
                 {
-                    uint insTtl = Math.Clamp(dsRecords.Min(d => d.Ttl), 60u, _options.MaxPositiveTtlSeconds);
+                    uint insTtl = Math.Clamp(dsRecords.Min(d => d.Ttl), 60u, _options.Cache.MaxPositiveTtlSeconds);
                     var insEntry = new ZoneTrustEntry(childName, DnssecStatus.Insecure, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + (insTtl * 1000L));
                     _zoneTrustCache[childName] = insEntry;
                     return insEntry;
@@ -1081,7 +1085,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                     return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
                 }
 
-                uint ttl = Math.Clamp(Math.Min(dsRecords.Min(d => d.Ttl), childKeys.Min(k => k.Ttl)), 60u, _options.MaxPositiveTtlSeconds);
+                uint ttl = Math.Clamp(Math.Min(dsRecords.Min(d => d.Ttl), childKeys.Min(k => k.Ttl)), 60u, _options.Cache.MaxPositiveTtlSeconds);
                 List<DnskeyWithRaw> allChildKeys = childKeys.Select(k => new DnskeyWithRaw((DnskeyRecordData)k.ParsedData!, k.RawRData)).ToList();
                 var secureEntry = new ZoneTrustEntry(childName, DnssecStatus.Secure, allChildKeys, Environment.TickCount64 + (ttl * 1000L));
                 _zoneTrustCache[childName] = secureEntry;
@@ -1093,7 +1097,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             // Subcase B1: Parent returned a signed intra-zone CNAME/DNAME alias on DS query (node lives in parent zone).
             if (TryVerifyIntraZoneAliasOnDsResponse(childName, dsMsg.Answers, parentTrust, nowUnix, out uint aliasTtl))
             {
-                long aliasExp = Math.Min(parentTrust.ExpiresAtTicks, Environment.TickCount64 + (Math.Clamp(aliasTtl, 60u, _options.MaxPositiveTtlSeconds) * 1000L));
+                long aliasExp = Math.Min(parentTrust.ExpiresAtTicks, Environment.TickCount64 + (Math.Clamp(aliasTtl, 60u, _options.Cache.MaxPositiveTtlSeconds) * 1000L));
                 var intraAliasEntry = new ZoneTrustEntry(parentTrust.ZoneName, DnssecStatus.Secure, parentTrust.Dnskeys, aliasExp);
                 _zoneTrustCache[childName] = intraAliasEntry;
                 LogIntraZoneAliasVerified(childName, parentTrust.ZoneName);
@@ -1112,11 +1116,11 @@ internal sealed partial class DnssecValidator : IDnssecValidator
 
             if (dsDenialStatus is DnssecStatus.Secure or DnssecStatus.Insecure)
             {
-                uint negTtl = Math.Clamp(ExtractSoaOrDefaultTtl(dsMsg.Authorities, _options.MaxNegativeTtlSeconds), 60u, _options.MaxNegativeTtlSeconds);
+                uint negTtl = Math.Clamp(ExtractSoaOrDefaultTtl(dsMsg.Authorities, _options.Cache.MaxNegativeTtlSeconds), 60u, _options.Cache.MaxNegativeTtlSeconds);
                 long negExpiry = Environment.TickCount64 + (negTtl * 1000L);
 
-                // Unsigned delegation cut (signed NS without DS, or NSEC3 Opt-Out covering childName).
-                if (isOptOutInsecure || IsUnsignedDelegationProof(childName, parentTrust.ZoneName, dsMsg.Authorities))
+                // Unsigned delegation cut (signed NS without DS, or NSEC3 Opt-Out NODATA covering childName; never on NXDOMAIN).
+                if (isOptOutInsecure || IsUnsignedDelegationProof(childName, parentTrust.ZoneName, dsMsg.EffectiveResponseCode == 3, dsMsg.Authorities))
                 {
                     var insecureEntry = new ZoneTrustEntry(childName, DnssecStatus.Insecure, Array.Empty<DnskeyWithRaw>(), negExpiry);
                     _zoneTrustCache[childName] = insecureEntry;
@@ -1262,7 +1266,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         IReadOnlyList<DnskeyWithRaw> trustedKeys,
         long nowUnix)
     {
-        if (!DnssecCanonicalizer.IsWithinValidityWindow(sigData, nowUnix, _options.DnssecClockSkewSeconds))
+        if (!DnssecCanonicalizer.IsWithinValidityWindow(sigData, nowUnix, _options.Dnssec.ClockSkewSeconds))
         {
             LogRrsigTimestampInvalid(BinaryPrimitives.ReadUInt16BigEndian(sigData.Header18.AsSpan(16, 2)), sigData.Signer);
             return false;
@@ -1608,15 +1612,21 @@ internal sealed partial class DnssecValidator : IDnssecValidator
 
     /// <summary>
     /// Determines whether cryptographically verified <c>NSEC</c>/<c>NSEC3</c> proofs in <paramref name="authorities"/>
-    /// prove an unsigned zone delegation cut (carrying <c>NS</c> without <c>DS</c> or RFC 5155 Opt-Out) rather than an
+    /// prove an unsigned zone delegation cut (carrying <c>NS</c> without <c>DS</c> or RFC 5155 Opt-Out on <c>NODATA</c>) rather than an
     /// intra-zone name where the parent zone remains authoritative.
     /// </summary>
     /// <param name="childName">Child name queried for <c>DS</c>.</param>
     /// <param name="parentZoneApex">Signed parent zone apex domain name.</param>
+    /// <param name="isNxDomain"><see langword="true"/> if the <c>DS</c> query returned <c>NXDOMAIN</c> (which proves an intra-zone non-existent node, never a delegation).</param>
     /// <param name="authorities">Authority section records returned in the <c>DS</c> negative response.</param>
     /// <returns><see langword="true"/> if proven an unsigned delegated cut (transition to <see cref="DnssecStatus.Insecure"/>).</returns>
-    private static bool IsUnsignedDelegationProof(string childName, string parentZoneApex, IReadOnlyList<DnsResourceRecord> authorities)
+    private static bool IsUnsignedDelegationProof(string childName, string parentZoneApex, bool isNxDomain, IReadOnlyList<DnsResourceRecord> authorities)
     {
+        if (isNxDomain)
+        {
+            return false;
+        }
+
         foreach (DnsResourceRecord rr in authorities)
         {
             if (rr.Type == 47 && rr.ParsedData is NsecRecordData nsec &&

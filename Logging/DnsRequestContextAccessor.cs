@@ -29,9 +29,11 @@ internal static class DnsRequestContextAccessor
     /// </summary>
     /// <param name="Merged">Cumulative dictionary of all active scope properties from root to leaf.</param>
     /// <param name="FormattedScope">Pre-rendered <see cref="DnsLogScope"/> reflecting <paramref name="Merged"/>.</param>
+    /// <param name="IsRequestScope"><see langword="true"/> when the innermost <c>ScopeType</c> is <c>Request</c>.</param>
     private sealed record ScopeSnapshot(
         IReadOnlyDictionary<string, object?> Merged,
-        DnsLogScope FormattedScope);
+        DnsLogScope FormattedScope,
+        bool IsRequestScope);
 
     private static readonly AsyncLocal<ScopeSnapshot?> CurrentScope = new();
 
@@ -40,6 +42,11 @@ internal static class DnsRequestContextAccessor
     /// or <see langword="null"/> if executing outside any pushed request context.
     /// </summary>
     public static DnsLogScope? CurrentScopeObject => CurrentScope.Value?.FormattedScope;
+
+    /// <summary>
+    /// Gets a value indicating whether the active async-local execution scope represents a client request (<c>ScopeType=Request</c>).
+    /// </summary>
+    public static bool IsCurrentScopeRequest => CurrentScope.Value?.IsRequestScope ?? false;
 
     /// <summary>
     /// Looks up a single property value from the active async-local DNS scope dictionary.
@@ -99,15 +106,20 @@ internal static class DnsRequestContextAccessor
             ? new Dictionary<string, object?>(previous.Merged, StringComparer.Ordinal)
             : new Dictionary<string, object?>(contextEntries.Length, StringComparer.Ordinal);
 
+        bool isRequest = previous?.IsRequestScope ?? false;
         foreach ((string key, object? value) in contextEntries)
         {
             merged[key] = value;
+            if (string.Equals(key, "ScopeType", StringComparison.Ordinal) && value is string st)
+            {
+                isRequest = string.Equals(st, "Request", StringComparison.OrdinalIgnoreCase);
+            }
         }
 
         // Publish updated cumulative snapshot to AsyncLocal and push delta entries onto ILogger.
         var deltaScope = new DnsLogScope(loggerEntries);
         var fullScope = new DnsLogScope(merged);
-        CurrentScope.Value = new ScopeSnapshot(merged, fullScope);
+        CurrentScope.Value = new ScopeSnapshot(merged, fullScope, isRequest);
 
         IDisposable? loggerScope = loggerEntries.Length > 0 ? logger.BeginScope(deltaScope) : null;
         return new PopScope(previous, loggerScope);

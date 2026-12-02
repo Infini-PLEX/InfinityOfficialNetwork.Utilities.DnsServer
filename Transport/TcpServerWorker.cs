@@ -104,9 +104,9 @@ internal sealed partial class TcpServerWorker
         _logger = logger;
         _poolShutdownToken = poolShutdownToken;
 
-        _localIdleTimeoutMs = Math.Max(1000L, (long)options.UpstreamIdleTimeout.TotalMilliseconds);
-        _dsoKeepAliveIntervalMs = Math.Max(1000L, (long)options.UpstreamKeepAliveInterval.TotalMilliseconds);
-        _dummyKeepAliveIntervalMs = Math.Max(1000L, (long)options.DummyKeepAliveQueryInterval.TotalMilliseconds);
+        _localIdleTimeoutMs = Math.Max(1000L, (long)options.UpstreamTcp.IdleTimeout.TotalMilliseconds);
+        _dsoKeepAliveIntervalMs = Math.Max(1000L, (long)options.UpstreamTcp.KeepAliveInterval.TotalMilliseconds);
+        _dummyKeepAliveIntervalMs = Math.Max(1000L, (long)options.UpstreamTcp.DummyKeepAliveQueryInterval.TotalMilliseconds);
         _dsoState = initialDsoUnsupported ? DsoSupportState.Unsupported : DsoSupportState.Untested;
     }
 
@@ -491,15 +491,15 @@ internal sealed partial class TcpServerWorker
 
     /// <summary>
     /// Computes the effective local idle eviction timeout in milliseconds: keeps cached connections alive
-    /// for <see cref="DnsServerOptions.UpstreamIdleTimeout"/> while active probes are running, or caps by server
+    /// for <see cref="DnsUpstreamTcpOptions.IdleTimeout"/> while active probes are running, or caps by server
     /// timeout when no application-layer keep-alive is active.
     /// </summary>
     /// <param name="dsoState">Current DSO capability state for this endpoint.</param>
     /// <returns>Idle timeout threshold in milliseconds.</returns>
     private long GetEffectiveIdleTimeoutMs(DsoSupportState dsoState)
     {
-        bool hasAppKeepAlive = (_options.EnableDsoKeepAliveProbe && dsoState != DsoSupportState.Unsupported) ||
-                               _options.EnableDummyKeepAliveQuery;
+        bool hasAppKeepAlive = (_options.UpstreamTcp.EnableDsoKeepAliveProbe && dsoState != DsoSupportState.Unsupported) ||
+                               _options.UpstreamTcp.EnableDummyKeepAliveQuery;
 
         long serverIdle = Interlocked.Read(ref _serverIdleTimeoutMs);
         if (!hasAppKeepAlive && serverIdle > 0)
@@ -521,12 +521,12 @@ internal sealed partial class TcpServerWorker
         long baseInterval;
         KeepAliveProbeMode mode;
 
-        if (_options.EnableDsoKeepAliveProbe && dsoState != DsoSupportState.Unsupported)
+        if (_options.UpstreamTcp.EnableDsoKeepAliveProbe && dsoState != DsoSupportState.Unsupported)
         {
             mode = KeepAliveProbeMode.Rfc8490Dso;
             baseInterval = Interlocked.Read(ref _dsoKeepAliveIntervalMs);
         }
-        else if (_options.EnableDummyKeepAliveQuery)
+        else if (_options.UpstreamTcp.EnableDummyKeepAliveQuery)
         {
             mode = KeepAliveProbeMode.DummyDnsQuery;
             baseInterval = _dummyKeepAliveIntervalMs;
@@ -587,7 +587,7 @@ internal sealed partial class TcpServerWorker
     /// <returns>Connected <see cref="TcpClient"/> and its underlying <see cref="NetworkStream"/>.</returns>
     private async Task<(TcpClient Client, NetworkStream Stream)> OpenSocketAsync(CancellationToken shutdownToken)
     {
-        Log_OpeningSocket(_endPoint, (long)Math.Round(_options.UpstreamConnectTimeout.TotalMilliseconds));
+        Log_OpeningSocket(_endPoint, (long)Math.Round(_options.UpstreamTcp.ConnectTimeout.TotalMilliseconds));
 
         var tcpClient = new TcpClient(_endPoint.AddressFamily) { NoDelay = true };
         try
@@ -606,7 +606,7 @@ internal sealed partial class TcpServerWorker
             }
 
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
-            connectCts.CancelAfter(_options.UpstreamConnectTimeout);
+            connectCts.CancelAfter(_options.UpstreamTcp.ConnectTimeout);
 
             await tcpClient.ConnectAsync(_endPoint.Address, _endPoint.Port, connectCts.Token);
             Log_ConnectedSocket(tcpClient.Client.LocalEndPoint, _endPoint);
@@ -748,7 +748,7 @@ internal sealed partial class TcpServerWorker
             return (dsoState, false);
         }
 
-        long probeTimeoutMs = Math.Clamp((long)_options.UpstreamQueryTimeout.TotalMilliseconds, 1000L, 4000L);
+        long probeTimeoutMs = Math.Clamp((long)_options.UpstreamTcp.QueryTimeout.TotalMilliseconds, 1000L, 4000L);
         var probeItem = new TcpQueryWorkItem(
             _ => Array.Empty<byte>(),
             TimeSpan.FromMilliseconds(probeTimeoutMs),
@@ -867,13 +867,13 @@ internal sealed partial class TcpServerWorker
             return false;
         }
 
-        ushort qtype = DnsTypes.TryParseRecordType(_options.DummyKeepAliveQueryType, out ushort parsedType)
+        ushort qtype = DnsTypes.TryParseRecordType(_options.UpstreamTcp.DummyKeepAliveQueryType, out ushort parsedType)
             ? parsedType
             : (ushort)2;
-        string qname = string.IsNullOrWhiteSpace(_options.DummyKeepAliveQueryName) ? "." : _options.DummyKeepAliveQueryName;
+        string qname = string.IsNullOrWhiteSpace(_options.UpstreamTcp.DummyKeepAliveQueryName) ? "." : _options.UpstreamTcp.DummyKeepAliveQueryName;
         var dummySpec = new DnsQuerySpec(qname, qtype, QClass: 1);
 
-        long probeTimeoutMs = Math.Clamp((long)_options.UpstreamQueryTimeout.TotalMilliseconds, 1000L, 5000L);
+        long probeTimeoutMs = Math.Clamp((long)_options.UpstreamTcp.QueryTimeout.TotalMilliseconds, 1000L, 5000L);
         long startTicks = Environment.TickCount64;
 
         var probeItem = new TcpQueryWorkItem(

@@ -36,7 +36,7 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer;
 /// </remarks>
 internal static partial class Program
 {
-    private static readonly string[] ValueFlags = ["--host", "--udp-port", "--tcp-port", "--mode", "--upstream"];
+    private static readonly string[] ValueFlags = ["--host", "--udp-port", "--tcp-port", "--mode", "--upstream", "--timeout", "--log-file"];
 
 #if DEBUG
     private const string BuildModeName = "DEBUG";
@@ -85,38 +85,62 @@ internal static partial class Program
             });
         }
 
-        // Configure scoped multi-line console logging with Trace under DEBUG or Debug with -v/--verbose in Release.
-        builder.Logging.ClearProviders();
-        builder.Logging.AddSimpleConsole(options =>
+        // Resolve early Logging + RuntimeControl settings before registering custom logger provider.
+        IConfigurationSection loggingSection = builder.Configuration.GetSection("DnsServer:Logging");
+        bool configEnableReqLog = loggingSection.GetValue<bool?>("EnableRequestLogging") ?? true;
+        bool configVerbose = loggingSection.GetValue<bool?>("Verbose") ?? false;
+
+        bool effectiveEnableRequestLogging = cli.EnableRequestLogging ?? configEnableReqLog;
+        bool effectiveVerbose = cli.Verbose || configVerbose;
+        TimeSpan? effectiveTestTimeout = cli.TestMode ? (cli.TestTimeout ?? TimeSpan.FromMinutes(3)) : null;
+
+        string? effectiveLogFilePath = cli.LogFilePath;
+        if (cli.TestMode && string.IsNullOrWhiteSpace(effectiveLogFilePath))
         {
-            options.IncludeScopes = true;
-            options.SingleLine = false;
-            options.TimestampFormat = "yyyy-MM-dd HH:mm:ss.fff ";
-        });
+            effectiveLogFilePath = Path.Combine(
+                "public",
+                "assets",
+                "aistudio",
+                $"test-run-{DateTime.UtcNow:yyyyMMdd-HHmmss}.log");
+        }
+
+        var runtimeControl = new DnsServerRuntimeControl(
+            cli.TestMode,
+            effectiveTestTimeout,
+            effectiveLogFilePath,
+            effectiveEnableRequestLogging);
+
+        // Configure custom scoped console + optional file logger honoring EnableRequestLogging.
+        builder.Logging.ClearProviders();
+        using var loggerProvider = new DnsServerLoggerProvider(runtimeControl);
+        builder.Logging.AddProvider(loggerProvider);
 
 #if DEBUG
-        builder.Logging.SetMinimumLevel(LogLevel.Trace);
+        builder.Logging.SetMinimumLevel(effectiveVerbose ? LogLevel.Trace : LogLevel.Trace);
 #else
-        builder.Logging.SetMinimumLevel(cli.Verbose ? LogLevel.Debug : LogLevel.Information);
+        builder.Logging.SetMinimumLevel(effectiveVerbose ? LogLevel.Debug : LogLevel.Information);
 #endif
         builder.Logging.AddFilter("Microsoft", LogLevel.Warning);
         builder.Logging.AddFilter("System", LogLevel.Warning);
 
-        // Register strongly-typed DNS configuration, validator, TCP-only pool, cache, resolver, and hosted services.
+        // Register strongly-typed DNS configuration, validator, routing matcher, TCP-only pool, cache, resolver, and hosted services.
         builder.Services
             .AddOptions<DnsServerOptions>()
             .BindConfiguration("DnsServer")
             .Configure(opts =>
             {
-                if (cli.Verbose) opts.Verbose = true;
-                if (!string.IsNullOrWhiteSpace(cli.Host)) opts.BindHost = cli.Host;
-                if (cli.UdpPort.HasValue) opts.UdpPort = cli.UdpPort.Value;
-                if (cli.TcpPort.HasValue) opts.TcpPort = cli.TcpPort.Value;
-                if (cli.Mode.HasValue) opts.ResolutionMode = cli.Mode.Value;
-                if (cli.UpstreamServers is not null) opts.PredefinedUpstreamServers = cli.UpstreamServers;
+                if (cli.Verbose) opts.Logging.Verbose = true;
+                if (cli.EnableRequestLogging.HasValue) opts.Logging.EnableRequestLogging = cli.EnableRequestLogging.Value;
+                if (!string.IsNullOrWhiteSpace(cli.Host)) opts.Listener.BindHost = cli.Host;
+                if (cli.UdpPort.HasValue) opts.Listener.UdpPort = cli.UdpPort.Value;
+                if (cli.TcpPort.HasValue) opts.Listener.TcpPort = cli.TcpPort.Value;
+                if (cli.Mode.HasValue) opts.Resolution.Mode = cli.Mode.Value;
+                if (cli.UpstreamServers is not null) opts.Resolution.PredefinedUpstreamServers = cli.UpstreamServers;
             });
 
+        builder.Services.AddSingleton(runtimeControl);
         builder.Services.AddSingleton<IValidateOptions<DnsServerOptions>, DnsServerOptionsValidator>();
+        builder.Services.AddSingleton<DnsRoutingMatcher>();
         builder.Services.AddSingleton<IDnsRecordCache, DnsRecordCache>();
         builder.Services.AddSingleton<IDnssecValidator, DnssecValidator>();
         builder.Services.AddSingleton<IDnsTcpConnectionPool, DnsTcpConnectionPool>();
@@ -139,36 +163,42 @@ internal static partial class Program
         {
             // Force options validation up front and log startup parameters under the Internal main scope.
             DnsServerOptions opts = host.Services.GetRequiredService<IOptions<DnsServerOptions>>().Value;
-            string upstreamSummary = opts.ResolutionMode == DnsResolutionMode.PredefinedUpstream
-                ? string.Join(", ", opts.PredefinedUpstreamServers)
+            string upstreamSummary = opts.Resolution.Mode == DnsResolutionMode.PredefinedUpstream
+                ? string.Join(", ", opts.Resolution.PredefinedUpstreamServers)
                 : "IANA-Root-Hints";
 
             Log_ServerStarting(
                 logger,
-                opts.BindHost,
-                opts.UdpPort,
-                opts.BindHost,
-                opts.TcpPort,
-                opts.ResolutionMode,
+                opts.Listener.BindHost,
+                opts.Listener.UdpPort,
+                opts.Listener.BindHost,
+                opts.Listener.TcpPort,
+                opts.Resolution.Mode,
                 upstreamSummary,
-                opts.EnableUpstreamHedging,
-                (int)opts.UpstreamHedgingDelay.TotalMilliseconds,
-                opts.EnableDnssecValidation,
-                opts.MaximizeNamespaceResponses,
-                opts.PriorityDomainRequestThreshold,
-                opts.CacheScrubberIntervalSeconds,
-                opts.CacheStatsIntervalSeconds,
-                opts.MaxRecordCacheEntries,
-                opts.EnableDsoKeepAliveProbe,
-                opts.EnableDummyKeepAliveQuery,
-                (int)opts.DummyKeepAliveQueryInterval.TotalMilliseconds,
-                opts.DummyKeepAliveQueryName,
-                opts.DummyKeepAliveQueryType,
-                opts.Verbose,
-                opts.MinimalResponses,
-                opts.EnableSpecialUseLocalDomains,
-                opts.AllowPrivateNameserverIps,
-                opts.AllowLoopbackNameserverIps,
+                opts.Routing.Rules.Count,
+                opts.Resolution.EnableUpstreamHedging,
+                (int)opts.Resolution.UpstreamHedgingDelay.TotalMilliseconds,
+                opts.Dnssec.Enabled,
+                opts.Cache.MaximizeNamespaceResponses,
+                opts.Cache.PriorityDomainRequestThreshold,
+                opts.Cache.ScrubberIntervalSeconds,
+                opts.Cache.StatsIntervalSeconds,
+                opts.Cache.MaxRecordCacheEntries,
+                opts.Cache.FallbackNegativeTtlSeconds,
+                opts.UpstreamTcp.EnableDsoKeepAliveProbe,
+                opts.UpstreamTcp.EnableDummyKeepAliveQuery,
+                (int)opts.UpstreamTcp.DummyKeepAliveQueryInterval.TotalMilliseconds,
+                opts.UpstreamTcp.DummyKeepAliveQueryName,
+                opts.UpstreamTcp.DummyKeepAliveQueryType,
+                opts.Logging.Verbose,
+                opts.Logging.EnableRequestLogging,
+                opts.Resolution.MinimalResponses,
+                opts.Resolution.EnableSpecialUseLocalDomains,
+                opts.Security.AllowPrivateNameserverIps,
+                opts.Security.AllowLoopbackNameserverIps,
+                runtimeControl.IsTestMode,
+                runtimeControl.TestTimeout?.ToString() ?? "none",
+                runtimeControl.LogFilePath ?? "none",
                 BuildModeName);
 
             await host.RunAsync();
@@ -207,12 +237,14 @@ internal static partial class Program
     [LoggerMessage(
         Level = LogLevel.Information,
         Message = "Starting DnsServer on UDP {UdpBindHost}:{UdpPort} and TCP {TcpBindHost}:{TcpPort} " +
-                  "(ResolutionMode={ResolutionMode}, Upstream={Upstream}, UpstreamTransport=TCP-Only, Hedging={Hedging}/{HedgeDelayMs}ms, " +
-                  "DnssecValidation={DnssecValidation}, MaximizeNamespace={MaximizeNamespace}, PriorityThreshold={PriorityThreshold}, " +
-                  "ScrubberInterval={ScrubberInterval}s, CacheStatsInterval={CacheStatsInterval}s, MaxCacheEntries={MaxCacheEntries}, " +
-                  "KeepAliveDso={DsoKeepAlive}, DummyKeepAlive={DummyKeepAlive}/{DummyIntervalMs}ms [{DummyQName} {DummyQType}], " +
-                  "Verbose={Verbose}, MinimalResponses={MinimalResponses}, SpecialUseLocalDomains={SpecialUse}, " +
-                  "AllowPrivateNs={AllowPrivate}, AllowLoopbackNs={AllowLoopback}, BuildMode={BuildMode})")]
+                  "(ResolutionMode={ResolutionMode}, Upstream={Upstream}, RoutingRules={RoutingRules}, UpstreamTransport=TCP-Only, " +
+                  "Hedging={Hedging}/{HedgeDelayMs}ms, Dnssec={DnssecValidation}, MaximizeNamespace={MaximizeNamespace}, " +
+                  "PriorityThreshold={PriorityThreshold}, ScrubberInterval={ScrubberInterval}s, CacheStatsInterval={CacheStatsInterval}s, " +
+                  "MaxCacheEntries={MaxCacheEntries}, FallbackNegTtl={FallbackNegTtl}s, KeepAliveDso={DsoKeepAlive}, " +
+                  "DummyKeepAlive={DummyKeepAlive}/{DummyIntervalMs}ms [{DummyQName} {DummyQType}], " +
+                  "Verbose={Verbose}, RequestLogging={RequestLogging}, MinimalResponses={MinimalResponses}, " +
+                  "SpecialUseLocalDomains={SpecialUse}, AllowPrivateNs={AllowPrivate}, AllowLoopbackNs={AllowLoopback}, " +
+                  "TestMode={TestMode}, TestTimeout={TestTimeout}, LogFile={LogFile}, BuildMode={BuildMode})")]
     private static partial void Log_ServerStarting(
         ILogger logger,
         string udpBindHost,
@@ -221,6 +253,7 @@ internal static partial class Program
         int tcpPort,
         DnsResolutionMode resolutionMode,
         string upstream,
+        int routingRules,
         bool hedging,
         int hedgeDelayMs,
         bool dnssecValidation,
@@ -229,16 +262,21 @@ internal static partial class Program
         int scrubberInterval,
         int cacheStatsInterval,
         int maxCacheEntries,
+        uint fallbackNegTtl,
         bool dsoKeepAlive,
         bool dummyKeepAlive,
         int dummyIntervalMs,
         string dummyQName,
         string dummyQType,
         bool verbose,
+        bool requestLogging,
         bool minimalResponses,
         bool specialUse,
         bool allowPrivate,
         bool allowLoopback,
+        bool testMode,
+        string testTimeout,
+        string logFile,
         string buildMode);
 
     /// <summary>Logs clean shutdown exit of the DNS server host.</summary>
@@ -268,17 +306,25 @@ internal static partial class Program
     /// <param name="TcpPort">Optional TCP port override from <c>--tcp-port</c>.</param>
     /// <param name="Mode">Optional resolution mode override from <c>--mode</c>.</param>
     /// <param name="UpstreamServers">Optional comma-separated upstream server list from <c>--upstream</c>.</param>
+    /// <param name="TestMode"><see langword="true"/> when <c>--test</c> was supplied.</param>
+    /// <param name="TestTimeout">Optional parsed duration from <c>--timeout</c>.</param>
+    /// <param name="LogFilePath">Optional log file destination from <c>--log-file</c>.</param>
+    /// <param name="EnableRequestLogging">Optional override for per-request log emission from <c>--request-logging</c>/<c>--no-request-logging</c>.</param>
     private sealed record CliOverrides(
         bool Verbose,
         string? Host,
         int? UdpPort,
         int? TcpPort,
         DnsResolutionMode? Mode,
-        List<string>? UpstreamServers);
+        List<string>? UpstreamServers,
+        bool TestMode,
+        TimeSpan? TestTimeout,
+        string? LogFilePath,
+        bool? EnableRequestLogging);
 
     /// <summary>
     /// Extracts and validates DNS-specific CLI arguments, rejecting missing values, malformed integers,
-    /// out-of-range ports, and unknown resolution modes instead of silently ignoring errors.
+    /// out-of-range ports, invalid timeouts, and unknown resolution modes instead of silently ignoring errors.
     /// </summary>
     /// <param name="args">Raw CLI argument array.</param>
     /// <param name="overrides">Receives parsed override values on success.</param>
@@ -292,6 +338,12 @@ internal static partial class Program
         int? tcpPort = null;
         DnsResolutionMode? mode = null;
         List<string>? upstreams = null;
+        bool testMode = false;
+        TimeSpan? testTimeout = null;
+        string? logFile = null;
+        bool? enableReqLog = null;
+
+        static CliOverrides EmptyOverrides() => new(false, null, null, null, null, null, false, null, null, null);
 
         // Walk arguments once in order, distinguishing --flag=value from separate "--flag value" tokens.
         for (int i = 0; i < args.Length; i++)
@@ -303,11 +355,42 @@ internal static partial class Program
                 continue;
             }
 
+            if (string.Equals(arg, "--test", StringComparison.OrdinalIgnoreCase))
+            {
+                testMode = true;
+                continue;
+            }
+
+            if (string.Equals(arg, "--no-request-logging", StringComparison.OrdinalIgnoreCase))
+            {
+                enableReqLog = false;
+                continue;
+            }
+
+            if (string.Equals(arg, "--request-logging", StringComparison.OrdinalIgnoreCase))
+            {
+                enableReqLog = true;
+                continue;
+            }
+
+            if (arg.StartsWith("--request-logging=", StringComparison.OrdinalIgnoreCase))
+            {
+                string rawBool = arg["--request-logging=".Length..];
+                if (!bool.TryParse(rawBool, out bool parsedReqLog))
+                {
+                    overrides = EmptyOverrides();
+                    error = $"Invalid --request-logging value '{rawBool}'; expected true or false.";
+                    return false;
+                }
+                enableReqLog = parsedReqLog;
+                continue;
+            }
+
             if (TryMatchCliFlag(args, ref i, "--host", out string? hostVal, out string? hostErr))
             {
                 if (hostErr is not null)
                 {
-                    overrides = new CliOverrides(false, null, null, null, null, null);
+                    overrides = EmptyOverrides();
                     error = hostErr;
                     return false;
                 }
@@ -319,7 +402,7 @@ internal static partial class Program
             {
                 if (udpErr is not null || !int.TryParse(udpVal, CultureInfo.InvariantCulture, out int parsedUdp) || parsedUdp is < 1 or > 65535)
                 {
-                    overrides = new CliOverrides(false, null, null, null, null, null);
+                    overrides = EmptyOverrides();
                     error = udpErr ?? $"Invalid --udp-port value '{udpVal}'; expected integer 1..65535.";
                     return false;
                 }
@@ -331,7 +414,7 @@ internal static partial class Program
             {
                 if (tcpErr is not null || !int.TryParse(tcpVal, CultureInfo.InvariantCulture, out int parsedTcp) || parsedTcp is < 1 or > 65535)
                 {
-                    overrides = new CliOverrides(false, null, null, null, null, null);
+                    overrides = EmptyOverrides();
                     error = tcpErr ?? $"Invalid --tcp-port value '{tcpVal}'; expected integer 1..65535.";
                     return false;
                 }
@@ -345,7 +428,7 @@ internal static partial class Program
                     !Enum.TryParse<DnsResolutionMode>(modeVal, ignoreCase: true, out DnsResolutionMode parsedMode) ||
                     !Enum.IsDefined(parsedMode))
                 {
-                    overrides = new CliOverrides(false, null, null, null, null, null);
+                    overrides = EmptyOverrides();
                     error = modeErr ?? $"Invalid --mode value '{modeVal}'; expected RecursiveFromRoots or PredefinedUpstream.";
                     return false;
                 }
@@ -357,19 +440,110 @@ internal static partial class Program
             {
                 if (upstreamErr is not null || string.IsNullOrWhiteSpace(upstreamVal))
                 {
-                    overrides = new CliOverrides(false, null, null, null, null, null);
+                    overrides = EmptyOverrides();
                     error = upstreamErr ?? "Invalid --upstream value; expected comma-separated IP or IP:Port entries.";
                     return false;
                 }
                 upstreams = upstreamVal
                     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                     .ToList();
+                continue;
+            }
+
+            if (TryMatchCliFlag(args, ref i, "--timeout", out string? timeoutVal, out string? timeoutErr))
+            {
+                if (timeoutErr is not null ||
+                    !TryParseFlexibleTimeout(timeoutVal!, out TimeSpan parsedTimeout) ||
+                    parsedTimeout <= TimeSpan.Zero ||
+                    parsedTimeout > TimeSpan.FromHours(24))
+                {
+                    overrides = EmptyOverrides();
+                    error = timeoutErr ?? $"Invalid --timeout value '{timeoutVal}'; expected positive TimeSpan (e.g. '00:02:30', '180s', '3m').";
+                    return false;
+                }
+                testTimeout = parsedTimeout;
+                continue;
+            }
+
+            if (TryMatchCliFlag(args, ref i, "--log-file", out string? logFileVal, out string? logFileErr))
+            {
+                if (logFileErr is not null || string.IsNullOrWhiteSpace(logFileVal))
+                {
+                    overrides = EmptyOverrides();
+                    error = logFileErr ?? "Invalid --log-file value; expected non-empty path.";
+                    return false;
+                }
+                logFile = logFileVal.Trim();
             }
         }
 
-        overrides = new CliOverrides(verbose, host, udpPort, tcpPort, mode, upstreams);
+        if (testTimeout.HasValue && !testMode)
+        {
+            overrides = EmptyOverrides();
+            error = "Option '--timeout' requires '--test' mode to be specified.";
+            return false;
+        }
+
+        overrides = new CliOverrides(
+            verbose,
+            host,
+            udpPort,
+            tcpPort,
+            mode,
+            upstreams,
+            testMode,
+            testTimeout,
+            logFile,
+            enableReqLog);
         error = null;
         return true;
+    }
+
+    /// <summary>
+    /// Parses a test timeout specification supporting both standard <see cref="TimeSpan"/> formats
+    /// and compact numeric suffix shorthands (<c>ms</c>, <c>s</c>, <c>m</c>, <c>h</c>).
+    /// </summary>
+    /// <param name="raw">Raw CLI timeout value string.</param>
+    /// <param name="duration">Receives parsed duration on success.</param>
+    /// <returns><see langword="true"/> when <paramref name="raw"/> parsed cleanly.</returns>
+    private static bool TryParseFlexibleTimeout(string raw, out TimeSpan duration)
+    {
+        string trimmed = raw.Trim();
+        if (trimmed.EndsWith("ms", StringComparison.OrdinalIgnoreCase) &&
+            double.TryParse(trimmed[..^2], CultureInfo.InvariantCulture, out double msVal))
+        {
+            duration = TimeSpan.FromMilliseconds(msVal);
+            return true;
+        }
+
+        if (trimmed.EndsWith('s') &&
+            double.TryParse(trimmed[..^1], CultureInfo.InvariantCulture, out double sVal))
+        {
+            duration = TimeSpan.FromSeconds(sVal);
+            return true;
+        }
+
+        if (trimmed.EndsWith('m') &&
+            double.TryParse(trimmed[..^1], CultureInfo.InvariantCulture, out double mVal))
+        {
+            duration = TimeSpan.FromMinutes(mVal);
+            return true;
+        }
+
+        if (trimmed.EndsWith('h') &&
+            double.TryParse(trimmed[..^1], CultureInfo.InvariantCulture, out double hVal))
+        {
+            duration = TimeSpan.FromHours(hVal);
+            return true;
+        }
+
+        if (double.TryParse(trimmed, CultureInfo.InvariantCulture, out double bareSeconds))
+        {
+            duration = TimeSpan.FromSeconds(bareSeconds);
+            return true;
+        }
+
+        return TimeSpan.TryParse(trimmed, CultureInfo.InvariantCulture, out duration);
     }
 
     /// <summary>
@@ -427,7 +601,8 @@ internal static partial class Program
         for (int i = 0; i < args.Length; i++)
         {
             string a = args[i];
-            if (a is "-v" or "--verbose")
+            if (a is "-v" or "--verbose" or "--test" or "--no-request-logging" or "--request-logging" ||
+                a.StartsWith("--request-logging=", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }

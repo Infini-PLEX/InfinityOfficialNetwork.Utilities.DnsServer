@@ -21,8 +21,8 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Hosting;
 /// negotiated keep-alive timers, and endpoint penalty backoffs without mixing telemetry into client request scopes.
 /// </para>
 /// <para>
-/// <b>Contract:</b> Disabled automatically when <see cref="DnsServerOptions.TelemetryIntervalSeconds"/> is <c>0</c>.
-/// Emits summary entries when <see cref="DnsServerOptions.Verbose"/> or <see cref="LogLevel.Debug"/> is active,
+/// <b>Contract:</b> Disabled automatically when <see cref="DnsLoggingOptions.TelemetryIntervalSeconds"/> is <c>0</c>.
+/// Emits summary entries when <see cref="DnsLoggingOptions.Verbose"/> or <see cref="LogLevel.Debug"/> is active,
 /// and writes detailed per-worker snapshots at <see cref="LogLevel.Debug"/> / <see cref="LogLevel.Trace"/>.
 /// </para>
 /// </remarks>
@@ -65,7 +65,7 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         // Exit immediately when periodic telemetry is configured off.
-        if (_options.TelemetryIntervalSeconds <= 0)
+        if (_options.Logging.TelemetryIntervalSeconds <= 0)
         {
             return;
         }
@@ -76,15 +76,15 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
             ("InternalScope", nameof(DnsServerTelemetryService)),
             ("Component", nameof(DnsServerTelemetryService))));
 
-        Log_TelemetryServiceActive(_options.TelemetryIntervalSeconds, _options.Verbose);
+        Log_TelemetryServiceActive(_options.Logging.TelemetryIntervalSeconds, _options.Logging.Verbose);
 
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(_options.TelemetryIntervalSeconds));
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(_options.Logging.TelemetryIntervalSeconds));
         try
         {
             // Sample and emit aggregate metrics + per-worker snapshots on each configured tick when verbosity/debug is active.
             while (await timer.WaitForNextTickAsync(stoppingToken))
             {
-                if (!_options.Verbose && !_logger.IsEnabled(LogLevel.Debug))
+                if (!_options.Logging.Verbose && !_logger.IsEnabled(LogLevel.Debug))
                 {
                     continue;
                 }
@@ -94,7 +94,7 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
                 int backoffCount = _resolver.GetActiveBackoffCount();
 
                 Log_ServerTelemetrySnapshot(
-                    _options.ResolutionMode,
+                    _options.Resolution.Mode,
                     workers.Count,
                     stats.RecordEntries,
                     stats.NxDomainEntries,

@@ -8,6 +8,7 @@ using System.Net.Sockets;
 using InfinityOfficialNetwork.Utilities.DnsServer.Configuration;
 using InfinityOfficialNetwork.Utilities.DnsServer.Logging;
 using InfinityOfficialNetwork.Utilities.DnsServer.Models;
+using InfinityOfficialNetwork.Utilities.DnsServer.Models.RData;
 using InfinityOfficialNetwork.Utilities.DnsServer.Protocol;
 using InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
 using InfinityOfficialNetwork.Utilities.DnsServer.Transport;
@@ -41,6 +42,8 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
     private readonly DnsServerOptions _options;
     private readonly IPAddress _bindIp;
     private readonly IDnsRecursiveResolver _resolver;
+    private readonly IHostApplicationLifetime _lifetime;
+    private readonly DnsServerRuntimeControl _runtimeControl;
     private readonly ILogger<DnsServerHost> _logger;
 
     private readonly SemaphoreSlim _clientConcurrencyLimit;
@@ -52,39 +55,47 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
     private TcpListener? _tcpListener;
     private Task? _udpAcceptTask;
     private Task? _tcpAcceptTask;
+    private Timer? _testTimeoutTimer;
     private long _nextRequestSeq;
     private long _nextTcpConnSeq;
     private int _disposeState;
 
     /// <summary>
-    /// Initializes a new <see cref="DnsServerHost"/> with configured listener options, resolver service, and structured logger.
+    /// Initializes a new <see cref="DnsServerHost"/> with configured listener options, resolver service, lifetime control, and structured logger.
     /// </summary>
     /// <param name="options">Validated DNS server configuration options.</param>
     /// <param name="resolver">Recursive/upstream resolver handling client DNS questions.</param>
+    /// <param name="lifetime">Host application lifetime used for clean test-timeout and <c>0.0.0.0</c> sentinel shutdowns.</param>
+    /// <param name="runtimeControl">Startup runtime control describing test mode, timeout, log file, and request logging toggle.</param>
     /// <param name="logger">Structured logger for listener lifecycle and per-request telemetry.</param>
     /// <exception cref="ArgumentNullException">Thrown when any constructor dependency is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException">Thrown when <see cref="DnsServerOptions.BindHost"/> is not a parseable IP address.</exception>
+    /// <exception cref="ArgumentException">Thrown when <see cref="DnsListenerOptions.BindHost"/> is not a parseable IP address.</exception>
     public DnsServerHost(
         IOptions<DnsServerOptions> options,
         IDnsRecursiveResolver resolver,
+        IHostApplicationLifetime lifetime,
+        DnsServerRuntimeControl runtimeControl,
         ILogger<DnsServerHost> logger)
     {
         _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
         _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
+        _lifetime = lifetime ?? throw new ArgumentNullException(nameof(lifetime));
+        _runtimeControl = runtimeControl ?? throw new ArgumentNullException(nameof(runtimeControl));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
-        if (!IPAddress.TryParse(_options.BindHost, out IPAddress? parsedIp))
+        if (!IPAddress.TryParse(_options.Listener.BindHost, out IPAddress? parsedIp))
         {
-            throw new ArgumentException($"Bind host '{_options.BindHost}' must be a valid IP address.", nameof(options));
+            throw new ArgumentException($"Bind host '{_options.Listener.BindHost}' must be a valid IP address.", nameof(options));
         }
 
         _bindIp = parsedIp;
-        _clientConcurrencyLimit = new SemaphoreSlim(_options.MaxConcurrentClientHandlers, _options.MaxConcurrentClientHandlers);
-        _tcpConnectionLimit = new SemaphoreSlim(_options.MaxConcurrentTcpConnections, _options.MaxConcurrentTcpConnections);
+        _clientConcurrencyLimit = new SemaphoreSlim(_options.Listener.MaxConcurrentClientHandlers, _options.Listener.MaxConcurrentClientHandlers);
+        _tcpConnectionLimit = new SemaphoreSlim(_options.Listener.MaxConcurrentTcpConnections, _options.Listener.MaxConcurrentTcpConnections);
     }
 
     /// <summary>
-    /// Binds both UDP and TCP DNS server sockets and launches asynchronous accept loops with suppressed execution-context flow.
+    /// Binds both UDP and TCP DNS server sockets, launches asynchronous accept loops with suppressed execution-context flow,
+    /// and arms the test-mode timeout timer when running under <c>--test</c>.
     /// </summary>
     /// <param name="cancellationToken">Host startup cancellation token.</param>
     /// <returns>Completed task once sockets are bound and accept loops have started.</returns>
@@ -101,8 +112,8 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             ("InternalScope", $"{nameof(DnsServerHost)}.Start"),
             ("Service", nameof(DnsServerHost)),
             ("BindIp", _bindIp.ToString()),
-            ("UdpPort", _options.UdpPort),
-            ("TcpPort", _options.TcpPort)));
+            ("UdpPort", _options.Listener.UdpPort),
+            ("TcpPort", _options.Listener.TcpPort)));
 
         Log_BindingListeners();
 
@@ -123,19 +134,19 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                 Log_WindowsUdpConnResetDisabled();
             }
 
-            udpSocket.Bind(new IPEndPoint(_bindIp, _options.UdpPort));
+            udpSocket.Bind(new IPEndPoint(_bindIp, _options.Listener.UdpPort));
             _udpSocket = udpSocket;
             Log_UdpListenerBound(udpSocket.LocalEndPoint);
         }
         catch (Exception ex)
         {
-            Log_UdpBindFailed(ex, _bindIp, _options.UdpPort);
+            Log_UdpBindFailed(ex, _bindIp, _options.Listener.UdpPort);
             udpSocket.Dispose();
             throw;
         }
 
         // Bind TCP stream listener socket and clean up UDP if TCP binding fails.
-        var tcpListener = new TcpListener(_bindIp, _options.TcpPort);
+        var tcpListener = new TcpListener(_bindIp, _options.Listener.TcpPort);
         try
         {
             if (_bindIp.Equals(IPAddress.IPv6Any))
@@ -151,7 +162,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
         }
         catch (Exception ex)
         {
-            Log_TcpBindFailed(ex, _bindIp, _options.TcpPort);
+            Log_TcpBindFailed(ex, _bindIp, _options.Listener.TcpPort);
             tcpListener.Stop();
             _udpSocket.Dispose();
             _udpSocket = null;
@@ -167,11 +178,43 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
 
         Log_AcceptLoopsStarted();
 
+        // Arm automatic clean host shutdown timer when --test / --timeout is active.
+        if (_runtimeControl.IsTestMode && _runtimeControl.TestTimeout is TimeSpan testTimeout)
+        {
+            _testTimeoutTimer = new Timer(
+                _ => TriggerTestTimeoutShutdown(testTimeout),
+                state: null,
+                dueTime: testTimeout,
+                period: Timeout.InfiniteTimeSpan);
+
+            Log_TestTimeoutArmed(testTimeout.ToString());
+        }
+
         return Task.CompletedTask;
     }
 
     /// <summary>
-    /// Cancels accept loops, closes listening sockets, and drains active UDP/TCP client handlers up to 5 seconds.
+    /// Initiates clean host shutdown when the <c>--test</c> timeout timer expires under an explicit <c>Internal</c> log scope.
+    /// </summary>
+    /// <param name="testTimeout">Elapsed configured test timeout duration.</param>
+    private void TriggerTestTimeoutShutdown(TimeSpan testTimeout)
+    {
+        if (Volatile.Read(ref _disposeState) != 0)
+        {
+            return;
+        }
+
+        using IDisposable? scope = _logger.BeginScope(new DnsLogScope(
+            ("ScopeType", "Internal"),
+            ("InternalScope", "TestTimeout"),
+            ("Timeout", testTimeout.ToString())));
+
+        Log_TestTimeoutElapsed(testTimeout.ToString());
+        _lifetime.StopApplication();
+    }
+
+    /// <summary>
+    /// Cancels accept loops, disposes test timers, closes listening sockets, and drains active UDP/TCP client handlers up to 5 seconds.
     /// </summary>
     /// <param name="cancellationToken">Host shutdown deadline token.</param>
     /// <returns>A task that completes when listeners are stopped and active tasks have drained or timed out.</returns>
@@ -181,6 +224,9 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
         {
             return;
         }
+
+        _testTimeoutTimer?.Dispose();
+        _testTimeoutTimer = null;
 
         using IDisposable? scope = _logger.BeginScope(new DnsLogScope(
             ("ScopeType", "Internal"),
@@ -327,7 +373,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                 if (!_tcpConnectionLimit.Wait(0))
                 {
                     Log_TcpConnectionLimitReached(
-                        _options.MaxConcurrentTcpConnections,
+                        _options.Listener.MaxConcurrentTcpConnections,
                         remoteEp?.ToString() ?? "unknown");
                     client.Dispose();
                     continue;
@@ -403,7 +449,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             // Enforce bounded concurrent query handlers; respond SERVFAIL when saturated.
             if (!await _clientConcurrencyLimit.WaitAsync(TimeSpan.FromSeconds(1), serverToken))
             {
-                Log_UdpConcurrencySaturated(_options.MaxConcurrentClientHandlers, requestPacket.Length, clientEndPoint);
+                Log_UdpConcurrencySaturated(_options.Listener.MaxConcurrentClientHandlers, requestPacket.Length, clientEndPoint);
 
                 if (requestPacket.Length >= 12 && (requestPacket[2] & 0x80) == 0)
                 {
@@ -501,7 +547,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
 
             stream = client.GetStream();
             writeLock = new SemaphoreSlim(1, 1);
-            perConnPipelineLimit = new SemaphoreSlim(_options.MaxInFlightQueriesPerTcpConnection, _options.MaxInFlightQueriesPerTcpConnection);
+            perConnPipelineLimit = new SemaphoreSlim(_options.Listener.MaxInFlightQueriesPerTcpConnection, _options.Listener.MaxInFlightQueriesPerTcpConnection);
 
             var inFlightClientTasks = new ConcurrentDictionary<long, Task>();
             byte[] lengthBuf = new byte[2];
@@ -510,7 +556,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             while (!serverToken.IsCancellationRequested)
             {
                 using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
-                idleCts.CancelAfter(TimeSpan.FromSeconds(_options.ServerTcpIdleTimeoutSeconds));
+                idleCts.CancelAfter(TimeSpan.FromSeconds(_options.Listener.ServerTcpIdleTimeoutSeconds));
 
                 bool gotFrameHeader;
                 try
@@ -519,7 +565,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                 }
                 catch (OperationCanceledException) when (!serverToken.IsCancellationRequested)
                 {
-                    Log_ClosingIdleTcpClient(_options.ServerTcpIdleTimeoutSeconds, queriesOnConnection);
+                    Log_ClosingIdleTcpClient(_options.Listener.ServerTcpIdleTimeoutSeconds, queriesOnConnection);
                     break;
                 }
 
@@ -582,7 +628,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                         ("Transport", "TCP"),
                         ("ClientEndPoint", remoteEpText));
 
-                    Log_TcpPipelineLimitExceeded(_options.MaxInFlightQueriesPerTcpConnection);
+                    Log_TcpPipelineLimitExceeded(_options.Listener.MaxInFlightQueriesPerTcpConnection);
                     if ((queryBuffer[2] & 0x80) == 0)
                     {
                         byte[] busyResp = DnsWireProtocol.BuildSimpleErrorResponse(queryBuffer, rcode: 2);
@@ -707,7 +753,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             // Enforce global concurrency cap across UDP and TCP handlers.
             if (!await _clientConcurrencyLimit.WaitAsync(TimeSpan.FromSeconds(1), serverToken))
             {
-                Log_GlobalConcurrencySaturated(_options.MaxConcurrentClientHandlers);
+                Log_GlobalConcurrencySaturated(_options.Listener.MaxConcurrentClientHandlers);
 
                 if (queryBuffer.Length >= 12 && (queryBuffer[2] & 0x80) == 0)
                 {
@@ -855,7 +901,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
         int maxResponseBytes = isTcp
             ? ushort.MaxValue
             : (request.Edns is not null
-                ? Math.Clamp((int)request.Edns.UdpPayloadSize, 512, _options.MaxResponseUdpSize)
+                ? Math.Clamp((int)request.Edns.UdpPayloadSize, 512, _options.Listener.MaxResponseUdpSize)
                 : 512);
 
         Log_DnsRequest(
@@ -917,6 +963,86 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             return BuildAndLogErrorResponse(request, rcode: 5, maxResponseBytes, isTcp, clientEndPoint, startTicks);
         }
 
+        // Treat queries for 0.0.0.0 as a deterministic shutdown sentinel when running in --test mode.
+        if (_runtimeControl.IsTestMode &&
+            string.Equals(DnsNameUtil.NormalizeFqdn(request.Question.Name), "0.0.0.0", StringComparison.Ordinal))
+        {
+            using IDisposable? sentinelScope = _logger.BeginScope(new DnsLogScope(
+                ("ScopeType", "Internal"),
+                ("InternalScope", "TestSentinel"),
+                ("SentinelQuery", request.Question.Name),
+                ("Transport", transport)));
+
+            Log_TestSentinelShutdownTriggered(
+                transport,
+                clientEndPoint,
+                request.Question.Name,
+                DnsTypes.FormatRecordType(request.Question.QType));
+
+            var sentinelAnswers = new List<DnsResourceRecord>();
+            if (request.Question.QType is 1 or 255)
+            {
+                byte[] zeroBytes = IPAddress.Any.GetAddressBytes();
+                sentinelAnswers.Add(new DnsResourceRecord(
+                    "0.0.0.0",
+                    Type: 1,
+                    RawClass: 1,
+                    Ttl: 1,
+                    RdLength: (ushort)zeroBytes.Length,
+                    RData: "0.0.0.0",
+                    RawRData: zeroBytes,
+                    ParsedData: new AddressRecordData(IPAddress.Any)));
+            }
+
+            var sentinelHeader = new DnsHeader(
+                Id: request.Id,
+                RawFlags: 0x8080,
+                IsResponse: true,
+                Opcode: 0,
+                AuthoritativeAnswer: true,
+                Truncated: false,
+                RecursionDesired: request.RecursionDesired,
+                RecursionAvailable: true,
+                AuthenticData: false,
+                CheckingDisabled: request.CheckingDisabled,
+                HeaderResponseCode: 0,
+                QuestionCount: 1,
+                AnswerCount: (ushort)sentinelAnswers.Count,
+                AuthorityCount: 0,
+                AdditionalCount: 0);
+
+            var sentinelMessage = new DnsMessage(
+                sentinelHeader,
+                EffectiveResponseCode: 0,
+                EdnsInfo: null,
+                new[] { new DnsQuestion("0.0.0.0", request.Question.QType, request.Question.QClass) },
+                sentinelAnswers,
+                Array.Empty<DnsResourceRecord>(),
+                Array.Empty<DnsResourceRecord>());
+
+            WireResponsePacket sentinelWire = DnsWireProtocol.BuildWireResponse(
+                request,
+                sentinelMessage,
+                maxResponseBytes,
+                _options.Listener.MaxResponseUdpSize,
+                isTcp,
+                _options.Listener.ServerTcpIdleTimeoutSeconds,
+                _options.Resolution.MinimalResponses,
+                _logger);
+
+            // Delay host stop briefly so the UDP/TCP client receives the acknowledgment reply before sockets close.
+            using (ExecutionContext.SuppressFlow())
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(75);
+                    _lifetime.StopApplication();
+                });
+            }
+
+            return sentinelWire.Bytes;
+        }
+
         bool clientDnssecOk = request.Edns?.DnssecOk ?? false;
         DnsQuerySpec spec = new(request.Question.Name, request.Question.QType, request.Question.QClass);
 
@@ -948,8 +1074,8 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                     spec,
                     useEdns: true,
                     dnssecOk: clientDnssecOk,
-                    perExchangeTimeout: _options.UpstreamQueryTimeout,
-                    totalBudget: _options.PerClientQueryBudget,
+                    perExchangeTimeout: _options.UpstreamTcp.QueryTimeout,
+                    totalBudget: _options.Resolution.PerClientQueryBudget,
                     cancellationToken,
                     checkingDisabled: request.CheckingDisabled);
 
@@ -964,10 +1090,10 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                 request,
                 resolvedMessage,
                 maxResponseBytes,
-                _options.MaxResponseUdpSize,
+                _options.Listener.MaxResponseUdpSize,
                 isTcp,
-                _options.ServerTcpIdleTimeoutSeconds,
-                _options.MinimalResponses,
+                _options.Listener.ServerTcpIdleTimeoutSeconds,
+                _options.Resolution.MinimalResponses,
                 _logger);
 
             long elapsedMs = Math.Max(0, Environment.TickCount64 - startTicks);
@@ -1057,10 +1183,10 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             request,
             DnsMessage.CreateError(request.Question, rcode),
             maxResponseBytes,
-            _options.MaxResponseUdpSize,
+            _options.Listener.MaxResponseUdpSize,
             isTcp,
-            _options.ServerTcpIdleTimeoutSeconds,
-            _options.MinimalResponses,
+            _options.Listener.ServerTcpIdleTimeoutSeconds,
+            _options.Resolution.MinimalResponses,
             _logger);
 
         long elapsedMs = Math.Max(0, Environment.TickCount64 - startTicks);
@@ -1185,6 +1311,18 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
     /// <summary>Logs that both UDP and TCP accept loops have started.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "DNS UDP and TCP accept loops started.")]
     private partial void Log_AcceptLoopsStarted();
+
+    /// <summary>Logs arming the test-mode automatic shutdown timer.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Test mode timeout timer armed for {Timeout}.")]
+    private partial void Log_TestTimeoutArmed(string timeout);
+
+    /// <summary>Logs expiration of the test-mode timeout timer prior to host shutdown.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Test mode timeout ({Timeout}) elapsed; initiating clean host shutdown.")]
+    private partial void Log_TestTimeoutElapsed(string timeout);
+
+    /// <summary>Logs receipt of the 0.0.0.0 sentinel shutdown query in test mode.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Received test-mode sentinel shutdown query '{QName}' ({QType}) via {Transport} from {ClientEndPoint}; initiating clean host shutdown.")]
+    private partial void Log_TestSentinelShutdownTriggered(string transport, EndPoint? clientEndPoint, string qName, string qType);
 
     /// <summary>Logs initiation of graceful shutdown and in-flight task draining.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "Stopping DNS server listeners and draining {ActiveTaskCount} active tasks...")]

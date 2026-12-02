@@ -426,6 +426,58 @@ internal static class DnssecCanonicalizer
     }
 
     /// <summary>
+    /// Decodes all set RR type codes inside an RFC 4034 §4.1.2 / RFC 5155 §3.2 <c>TypeBitMaps</c> block
+    /// into a sorted list of 16-bit RR type identifiers.
+    /// </summary>
+    /// <param name="typeBitMaps">Encoded type bitmap window octets from an <c>NSEC</c> or <c>NSEC3</c> record.</param>
+    /// <returns>Ordered list of encoded 16-bit RR type codes.</returns>
+    public static IReadOnlyList<ushort> DecodeTypeBitmap(ReadOnlySpan<byte> typeBitMaps)
+    {
+        if (typeBitMaps.IsEmpty)
+        {
+            return Array.Empty<ushort>();
+        }
+
+        var result = new List<ushort>();
+        int pos = 0;
+
+        // Walk each (Window Block #, Bitmap Length, Bitmap Octets) tuple sequentially.
+        while (pos + 2 <= typeBitMaps.Length)
+        {
+            byte window = typeBitMaps[pos];
+            byte mapLen = typeBitMaps[pos + 1];
+            pos += 2;
+
+            if (mapLen == 0 || mapLen > 32 || pos + mapLen > typeBitMaps.Length)
+            {
+                break;
+            }
+
+            for (int byteIndex = 0; byteIndex < mapLen; byteIndex++)
+            {
+                byte octet = typeBitMaps[pos + byteIndex];
+                if (octet == 0)
+                {
+                    continue;
+                }
+
+                for (int bitIndex = 0; bitIndex < 8; bitIndex++)
+                {
+                    if ((octet & (0x80 >> bitIndex)) != 0)
+                    {
+                        ushort rrType = (ushort)((window << 8) | (byteIndex << 3) | bitIndex);
+                        result.Add(rrType);
+                    }
+                }
+            }
+
+            pos += mapLen;
+        }
+
+        return result;
+    }
+
+    /// <summary>
     /// Computes an RFC 5155 §5 iterated SHA-1 NSEC3 hash digest over canonical wire <paramref name="domainName"/>.
     /// </summary>
     /// <param name="domainName">Domain name to hash.</param>
