@@ -1,6 +1,7 @@
 #nullable enable
 
 using System.Collections.Concurrent;
+using System.Threading.Channels;
 using InfinityOfficialNetwork.Utilities.DnsServer.Configuration;
 using InfinityOfficialNetwork.Utilities.DnsServer.Dnssec;
 using InfinityOfficialNetwork.Utilities.DnsServer.Models;
@@ -13,24 +14,31 @@ using Microsoft.Extensions.Options;
 namespace InfinityOfficialNetwork.Utilities.DnsServer.Caching;
 
 /// <summary>
-/// Thread-safe, bounded, TTL-respecting DNS RRSet, negative response, delegation, and priority-tracking cache
+/// Thread-safe, bounded, TTL-respecting DNS RRSet, negative response, delegation, scrape-queue, and priority-tracking cache
 /// conforming to RFC 1034, RFC 2181 §5.2/§5.4.1/§8, and RFC 2308 §5/§6.
 /// </summary>
 /// <remarks>
 /// <para>
 /// <b>Purpose:</b> Eliminates redundant upstream DNS-over-TCP round trips while preserving authoritative credibility
 /// ordering, domain-wide NXDOMAIN semantics, per-type NODATA caching, DNSSEC (<c>DO</c>/<c>AD</c>) partitioning,
-/// lifetime per-domain request counters, Priority Domain List promotion, and atomic background scrubbing.
+/// lifetime per-domain request counters, Priority Domain List promotion, background all-record scrape queueing,
+/// strict capacity bounding (<c>MaxRecordCacheEntries</c> default <c>20,000</c>, minimum <c>5,000</c>) with 1,000-entry
+/// LRU batch eviction, and atomic background scrubbing.
 /// </para>
 /// <para>
 /// <b>Contract:</b> Every stored and returned TTL is clamped and decremented by elapsed monotonic wall time
-/// (<c>Environment.TickCount64</c>). All expired removals use value-matched <see cref="ConcurrentDictionary{TKey, TValue}.TryRemove(KeyValuePair{TKey, TValue})"/>
-/// so concurrent request handlers racing with the scrubber never observe partial state or delete newly stored entries.
+/// (<c>Environment.TickCount64</c>). Read hits update <c>LastAccessedTicks</c> atomically for true LRU tracking,
+/// and all removals use value-matched <see cref="ConcurrentDictionary{TKey, TValue}.TryRemove(KeyValuePair{TKey, TValue})"/>
+/// so concurrent request handlers racing with the scrubber or LRU evictor never delete newly stored entries.
 /// </para>
 /// </remarks>
-internal sealed class DnsRecordCache : IDnsRecordCache
+internal sealed partial class DnsRecordCache : IDnsRecordCache
 {
     private const int MaxObservedQueryTypesPerDomain = 24;
+    private const int LruEvictionBatchSize = 1000;
+    private const int ScrapeQueueCapacity = 4096;
+    private const long ScrapeDedupWindowMs = 60_000L;
+    private static readonly IComparer<long> DescendingLongComparer = Comparer<long>.Create(static (a, b) => b.CompareTo(a));
 
     private readonly DnsServerOptions _options;
     private readonly ILogger<DnsRecordCache> _logger;
@@ -44,11 +52,23 @@ internal sealed class DnsRecordCache : IDnsRecordCache
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<ObservedQueryKey, long>> _domainObservedQueries = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<CacheKey, RefreshCooldownState> _priorityRefreshHistory = new();
 
+    private readonly ConcurrentDictionary<DomainKey, long> _scrapeCooldowns = new();
+    private readonly Channel<DomainScrapeTarget> _scrapeQueue = Channel.CreateBounded<DomainScrapeTarget>(
+        new BoundedChannelOptions(ScrapeQueueCapacity)
+        {
+            FullMode = BoundedChannelFullMode.DropWrite,
+            SingleReader = false,
+            SingleWriter = false
+        });
+
+    private int _recordEvictionInProgress;
+    private int _delegationEvictionInProgress;
+
     /// <summary>
     /// Initializes a new <see cref="DnsRecordCache"/> bound to server cache TTL and capacity limits.
     /// </summary>
     /// <param name="options">Validated DNS server configuration options.</param>
-    /// <param name="logger">Structured logger for cache hit/store/eviction/promotion diagnostics.</param>
+    /// <param name="logger">Structured logger for cache hit/store/eviction/promotion/scrape-queue diagnostics.</param>
     public DnsRecordCache(IOptions<DnsServerOptions> options, ILogger<DnsRecordCache> logger)
     {
         // Guard injected dependencies cleanly at construction time.
@@ -58,7 +78,7 @@ internal sealed class DnsRecordCache : IDnsRecordCache
 
     /// <summary>
     /// Looks up a live positive RRSet, cached CNAME indirection, domain-wide NXDOMAIN, or type-specific NODATA entry.
-    /// Guarantees expired entries are rejected even if the background scrubber has not yet swept them.
+    /// Updates monotonic <c>LastAccessedTicks</c> on hits and guarantees expired entries are rejected even if un-scrubbed.
     /// </summary>
     /// <param name="qname">Domain name to query.</param>
     /// <param name="qtype">16-bit RR type code.</param>
@@ -77,14 +97,13 @@ internal sealed class DnsRecordCache : IDnsRecordCache
         {
             if (now < nxEntry.ExpiresAtTicks)
             {
+                nxEntry.Touch(now);
                 uint remainingTtl = (uint)Math.Max(1, (nxEntry.ExpiresAtTicks - now) / 1000);
                 List<DnsResourceRecord> adjustedAuth = nxEntry.AuthorityRecords
                     .Select(r => r with { Ttl = remainingTtl })
                     .ToList();
 
-                _logger.LogDebug(
-                    "RecordCache NXDOMAIN hit for ({QName}, Class={QClass}, DO={DO}, Dnssec={Dnssec}, RemainingTtl={Ttl}s).",
-                    norm, DnsTypes.FormatClass(qclass), dnssecOk, nxEntry.DnssecStatus, remainingTtl);
+                Log_CacheNxDomainHit(norm, DnsTypes.FormatClass(qclass), dnssecOk, nxEntry.DnssecStatus, remainingTtl);
 
                 result = new CachedRecordResult(
                     CachedResultKind.NxDomain,
@@ -97,7 +116,7 @@ internal sealed class DnsRecordCache : IDnsRecordCache
 
             if (_nxDomains.TryRemove(new KeyValuePair<DomainKey, CachedRecordEntry>(nxKey, nxEntry)))
             {
-                _logger.LogDebug("Removed expired NXDOMAIN entry on read for ({QName}, DO={DO}).", norm, dnssecOk);
+                Log_RemovedExpiredNxDomainOnRead(norm, dnssecOk);
             }
         }
 
@@ -107,6 +126,7 @@ internal sealed class DnsRecordCache : IDnsRecordCache
         {
             if (now < entry.ExpiresAtTicks)
             {
+                entry.Touch(now);
                 uint remainingTtl = (uint)Math.Max(1, (entry.ExpiresAtTicks - now) / 1000);
                 List<DnsResourceRecord> adjustedRecords = entry.Records
                     .Select(r => r with { Ttl = remainingTtl })
@@ -115,9 +135,14 @@ internal sealed class DnsRecordCache : IDnsRecordCache
                     .Select(r => r with { Ttl = remainingTtl })
                     .ToList();
 
-                _logger.LogDebug(
-                    "RecordCache {Kind} hit for ({QName}, {QType}, DO={DO}, Dnssec={Dnssec}, Count={Count}, RemainingTtl={Ttl}s).",
-                    entry.Kind, norm, DnsTypes.FormatRecordType(qtype), dnssecOk, entry.DnssecStatus, adjustedRecords.Count, remainingTtl);
+                Log_CacheRecordHit(
+                    entry.Kind,
+                    norm,
+                    DnsTypes.FormatRecordType(qtype),
+                    dnssecOk,
+                    entry.DnssecStatus,
+                    adjustedRecords.Count,
+                    remainingTtl);
 
                 result = new CachedRecordResult(
                     entry.Kind,
@@ -130,8 +155,7 @@ internal sealed class DnsRecordCache : IDnsRecordCache
 
             if (_records.TryRemove(new KeyValuePair<CacheKey, CachedRecordEntry>(key, entry)))
             {
-                _logger.LogDebug("Removed expired {Kind} entry on read for ({QName}, {QType}, DO={DO}).",
-                    entry.Kind, norm, DnsTypes.FormatRecordType(qtype), dnssecOk);
+                Log_RemovedExpiredRecordOnRead(entry.Kind, norm, DnsTypes.FormatRecordType(qtype), dnssecOk);
             }
         }
 
@@ -143,14 +167,13 @@ internal sealed class DnsRecordCache : IDnsRecordCache
             {
                 if (now < cnameEntry.ExpiresAtTicks)
                 {
+                    cnameEntry.Touch(now);
                     uint remainingTtl = (uint)Math.Max(1, (cnameEntry.ExpiresAtTicks - now) / 1000);
                     List<DnsResourceRecord> adjustedCname = cnameEntry.Records
                         .Select(r => r with { Ttl = remainingTtl })
                         .ToList();
 
-                    _logger.LogDebug(
-                        "RecordCache CNAME alias hit for ({QName}, ReqType={QType}, DO={DO}, Dnssec={Dnssec}, RemainingTtl={Ttl}s).",
-                        norm, DnsTypes.FormatRecordType(qtype), dnssecOk, cnameEntry.DnssecStatus, remainingTtl);
+                    Log_CacheCnameAliasHit(norm, DnsTypes.FormatRecordType(qtype), dnssecOk, cnameEntry.DnssecStatus, remainingTtl);
 
                     result = new CachedRecordResult(
                         CachedResultKind.Positive,
@@ -163,7 +186,7 @@ internal sealed class DnsRecordCache : IDnsRecordCache
 
                 if (_records.TryRemove(new KeyValuePair<CacheKey, CachedRecordEntry>(cnameKey, cnameEntry)))
                 {
-                    _logger.LogDebug("Removed expired CNAME alias entry on read for ({QName}, DO={DO}).", norm, dnssecOk);
+                    Log_RemovedExpiredCnameOnRead(norm, dnssecOk);
                 }
             }
         }
@@ -174,9 +197,10 @@ internal sealed class DnsRecordCache : IDnsRecordCache
 
     /// <summary>
     /// Stores a positive RRSet in the cache normalized to a uniform RRSet TTL per RFC 2181 §5.2,
-    /// enforcing configured maximum positive TTL, RFC 2181 §5.4.1 credibility precedence, and rejecting <c>Bogus</c> entries.
+    /// enforcing configured maximum positive TTL, RFC 2181 §5.4.1 credibility precedence, 1,000-entry LRU batch eviction
+    /// on <see cref="DnsServerOptions.MaxRecordCacheEntries"/> overflow, and rejecting <c>Bogus</c> entries.
     /// </summary>
-    /// <param name="qname">Owner domain name of the RRSet.</param>
+    /// <param name="qname">Owner domain name of the stored RRSet.</param>
     /// <param name="qtype">16-bit RR type code.</param>
     /// <param name="qclass">16-bit DNS class code.</param>
     /// <param name="dnssecOk">Whether DNSSEC signatures are included in <paramref name="records"/>.</param>
@@ -201,8 +225,7 @@ internal sealed class DnsRecordCache : IDnsRecordCache
         // Never store cryptographically Bogus data in the cache per RFC 4035.
         if (dnssecStatus == DnssecStatus.Bogus)
         {
-            _logger.LogWarning("Refused caching Bogus DNSSEC RRSet for ({QName}, {QType}).",
-                qname, DnsTypes.FormatRecordType(qtype));
+            Log_RefusedCachingBogusPositive(qname, DnsTypes.FormatRecordType(qtype));
             return;
         }
 
@@ -211,7 +234,7 @@ internal sealed class DnsRecordCache : IDnsRecordCache
         minTtl = Math.Min(minTtl, _options.MaxPositiveTtlSeconds);
         if (minTtl == 0)
         {
-            _logger.LogDebug("Skipping cache store for ({QName}, {QType}): effective TTL is 0.", qname, DnsTypes.FormatRecordType(qtype));
+            Log_SkippedZeroTtlPositive(qname, DnsTypes.FormatRecordType(qtype));
             return;
         }
 
@@ -222,20 +245,26 @@ internal sealed class DnsRecordCache : IDnsRecordCache
         var key = new CacheKey(norm, qtype, qclass, dnssecOk);
 
         // Enforce RFC 2181 §5.4.1: lower-credibility glue may never replace live authoritative entries.
-        if (_records.TryGetValue(key, out CachedRecordEntry? existing) &&
-            now < existing.ExpiresAtTicks &&
+        bool alreadyPresent = _records.TryGetValue(key, out CachedRecordEntry? existing);
+        if (alreadyPresent &&
+            now < existing!.ExpiresAtTicks &&
             (existing.Credibility > credibility ||
              (existing.Credibility == credibility && existing.DnssecStatus == DnssecStatus.Secure && dnssecStatus == DnssecStatus.Indeterminate)))
         {
-            _logger.LogDebug("Refused cache overwrite ({NewCred}/{NewSec}) for ({QName}, {QType}); keeping ({ExistingCred}/{ExistingSec}).",
-                credibility, dnssecStatus, norm, DnsTypes.FormatRecordType(qtype), existing.Credibility, existing.DnssecStatus);
+            Log_RefusedLowCredibilityOverwrite(
+                credibility,
+                dnssecStatus,
+                norm,
+                DnsTypes.FormatRecordType(qtype),
+                existing.Credibility,
+                existing.DnssecStatus);
             return;
         }
 
-        // Enforce soft capacity bound before inserting new entries.
-        if (_records.Count >= _options.MaxRecordCacheEntries)
+        // Enforce capacity bound with expired sweep + 1,000-entry LRU batch eviction before inserting a new entry.
+        if (!alreadyPresent && (_records.Count + _nxDomains.Count) >= _options.MaxRecordCacheEntries)
         {
-            EvictExpiredOrOldest(_records, _options.MaxRecordCacheEntries, now, "RecordCache");
+            EvictRecordOverflowBatch(now);
         }
 
         List<DnsResourceRecord> normalizedRecords = records.Select(r => r with { Ttl = minTtl }).ToList();
@@ -247,15 +276,32 @@ internal sealed class DnsRecordCache : IDnsRecordCache
             normalizedRecords,
             authorities.ToList(),
             expiresAt,
-            ttlMs);
+            ttlMs,
+            now);
 
-        _logger.LogDebug("Cached POSITIVE ({QName}, {QType}, DO={DO}, Dnssec={Dnssec}, Count={Count}, TTL={Ttl}s, Cred={Cred}).",
-            norm, DnsTypes.FormatRecordType(qtype), dnssecOk, dnssecStatus, normalizedRecords.Count, minTtl, credibility);
+        // Clear any stale NXDOMAIN proof for this domain partition when authoritative positive records are stored.
+        if (credibility == CredibilityRank.Authoritative)
+        {
+            var nxKey = new DomainKey(norm, qclass, dnssecOk);
+            if (_nxDomains.TryGetValue(nxKey, out CachedRecordEntry? staleNx))
+            {
+                _nxDomains.TryRemove(new KeyValuePair<DomainKey, CachedRecordEntry>(nxKey, staleNx));
+            }
+        }
+
+        Log_CachedPositive(
+            norm,
+            DnsTypes.FormatRecordType(qtype),
+            dnssecOk,
+            dnssecStatus,
+            normalizedRecords.Count,
+            minTtl,
+            credibility);
     }
 
     /// <summary>
     /// Stores an authoritative negative response (NXDOMAIN or NODATA) using <c>min(SOA.TTL, SOA.Minimum, MaxNegativeTtlSeconds)</c>
-    /// in compliance with RFC 2308 §5, refusing storage if <paramref name="dnssecStatus"/> is <see cref="DnssecStatus.Bogus"/>.
+    /// in compliance with RFC 2308 §5, enforcing 1,000-entry LRU batch eviction on overflow and refusing <see cref="DnssecStatus.Bogus"/>.
     /// </summary>
     /// <param name="qname">Queried domain name.</param>
     /// <param name="qtype">Queried RR type.</param>
@@ -275,7 +321,7 @@ internal sealed class DnsRecordCache : IDnsRecordCache
     {
         if (dnssecStatus == DnssecStatus.Bogus)
         {
-            _logger.LogWarning("Refused caching Bogus DNSSEC negative response for '{QName}'.", qname);
+            Log_RefusedCachingBogusNegative(qname);
             return;
         }
 
@@ -283,7 +329,7 @@ internal sealed class DnsRecordCache : IDnsRecordCache
         DnsResourceRecord? soa = authorities.FirstOrDefault(a => a.Type == 6 && a.ParsedData is SoaRecordData);
         if (soa?.ParsedData is not SoaRecordData soaData)
         {
-            _logger.LogDebug("Skipping negative cache store for '{QName}': no valid SOA record present per RFC 2308 §5.", qname);
+            Log_SkippedNegativeMissingSoa(qname);
             return;
         }
 
@@ -292,7 +338,7 @@ internal sealed class DnsRecordCache : IDnsRecordCache
         uint ttl = Math.Min(Math.Min(soaTtl, soaMin), _options.MaxNegativeTtlSeconds);
         if (ttl == 0)
         {
-            _logger.LogDebug("Skipping negative cache store for '{QName}': effective negative TTL is 0.", qname);
+            Log_SkippedNegativeZeroTtl(qname);
             return;
         }
 
@@ -305,48 +351,61 @@ internal sealed class DnsRecordCache : IDnsRecordCache
         // Store either in the domain-wide NXDOMAIN partition or the per-QType NODATA partition.
         if (isNxDomain)
         {
-            if (_nxDomains.Count >= _options.MaxRecordCacheEntries)
+            var nxKey = new DomainKey(norm, qclass, dnssecOk);
+            if (!_nxDomains.ContainsKey(nxKey) && (_records.Count + _nxDomains.Count) >= _options.MaxRecordCacheEntries)
             {
-                EvictExpiredOrOldest(_nxDomains, _options.MaxRecordCacheEntries, now, "NxDomainCache");
+                EvictRecordOverflowBatch(now);
             }
 
-            _nxDomains[new DomainKey(norm, qclass, dnssecOk)] = new CachedRecordEntry(
+            _nxDomains[nxKey] = new CachedRecordEntry(
                 CachedResultKind.NxDomain,
-                IsCnameAlias: false,
+                isCnameAlias: false,
                 CredibilityRank.Authoritative,
                 dnssecStatus,
                 Array.Empty<DnsResourceRecord>(),
                 normalizedAuth,
                 expiresAt,
-                ttlMs);
+                ttlMs,
+                now);
 
-            _logger.LogDebug("Cached NXDOMAIN ({QName}, DO={DO}, Dnssec={Dnssec}, TTL={Ttl}s, SOA={SoaOwner}).",
-                norm, dnssecOk, dnssecStatus, ttl, soa.Name);
+            // Evict any stale positive/NODATA entries for this domain partition so GetNamespaceRecords stays consistent.
+            foreach (KeyValuePair<CacheKey, CachedRecordEntry> kvp in _records)
+            {
+                if (kvp.Key.QClass == qclass &&
+                    kvp.Key.DnssecOk == dnssecOk &&
+                    string.Equals(kvp.Key.QName, norm, StringComparison.Ordinal))
+                {
+                    _records.TryRemove(kvp);
+                }
+            }
+
+            Log_CachedNxDomain(norm, dnssecOk, dnssecStatus, ttl, soa.Name);
         }
         else
         {
-            if (_records.Count >= _options.MaxRecordCacheEntries)
+            var key = new CacheKey(norm, qtype, qclass, dnssecOk);
+            if (!_records.ContainsKey(key) && (_records.Count + _nxDomains.Count) >= _options.MaxRecordCacheEntries)
             {
-                EvictExpiredOrOldest(_records, _options.MaxRecordCacheEntries, now, "RecordCache");
+                EvictRecordOverflowBatch(now);
             }
 
-            _records[new CacheKey(norm, qtype, qclass, dnssecOk)] = new CachedRecordEntry(
+            _records[key] = new CachedRecordEntry(
                 CachedResultKind.NoData,
-                IsCnameAlias: false,
+                isCnameAlias: false,
                 CredibilityRank.Authoritative,
                 dnssecStatus,
                 Array.Empty<DnsResourceRecord>(),
                 normalizedAuth,
                 expiresAt,
-                ttlMs);
+                ttlMs,
+                now);
 
-            _logger.LogDebug("Cached NODATA ({QName}, {QType}, DO={DO}, Dnssec={Dnssec}, TTL={Ttl}s, SOA={SoaOwner}).",
-                norm, DnsTypes.FormatRecordType(qtype), dnssecOk, dnssecStatus, ttl, soa.Name);
+            Log_CachedNoData(norm, DnsTypes.FormatRecordType(qtype), dnssecOk, dnssecStatus, ttl, soa.Name);
         }
     }
 
     /// <summary>
-    /// Retrieves cached nameserver delegation targets for a zone cut if still within TTL.
+    /// Retrieves cached nameserver delegation targets for a zone cut if still within TTL, updating LRU access ticks.
     /// </summary>
     /// <param name="zoneCut">Zone cut domain name (e.g., <c>"example.com"</c>).</param>
     /// <param name="servers">Receives a copy of live <see cref="NsTarget"/> entries on hit.</param>
@@ -354,17 +413,19 @@ internal sealed class DnsRecordCache : IDnsRecordCache
     public bool TryGetDelegation(string zoneCut, out List<NsTarget>? servers)
     {
         string norm = DnsNameUtil.NormalizeFqdn(zoneCut);
+        long now = Environment.TickCount64;
         if (_delegations.TryGetValue(norm, out CachedDelegationEntry? entry))
         {
-            if (Environment.TickCount64 < entry.ExpiresAtTicks)
+            if (now < entry.ExpiresAtTicks)
             {
+                entry.Touch(now);
                 servers = entry.Servers.ToList();
                 return true;
             }
 
             if (_delegations.TryRemove(new KeyValuePair<string, CachedDelegationEntry>(norm, entry)))
             {
-                _logger.LogDebug("Removed expired delegation entry on read for zone '{ZoneCut}'.", norm);
+                Log_RemovedExpiredDelegationOnRead(norm);
             }
         }
 
@@ -373,7 +434,8 @@ internal sealed class DnsRecordCache : IDnsRecordCache
     }
 
     /// <summary>
-    /// Stores delegated nameserver targets for a zone cut using the minimum NS record TTL capped by configuration.
+    /// Stores delegated nameserver targets for a zone cut using the minimum NS record TTL capped by configuration,
+    /// triggering 1,000-entry batch LRU eviction when delegation capacity overflows.
     /// </summary>
     /// <param name="zoneCut">Delegated zone cut name.</param>
     /// <param name="servers">Non-empty list of <see cref="NsTarget"/> entries.</param>
@@ -386,22 +448,21 @@ internal sealed class DnsRecordCache : IDnsRecordCache
         minTtl = Math.Min(minTtl, _options.MaxPositiveTtlSeconds);
         if (minTtl == 0) return;
 
+        string norm = DnsNameUtil.NormalizeFqdn(zoneCut);
         long now = Environment.TickCount64;
-        if (_delegations.Count >= _options.MaxDelegationCacheEntries)
+        if (!_delegations.ContainsKey(norm) && _delegations.Count >= _options.MaxDelegationCacheEntries)
         {
-            EvictExpiredOrOldestDelegations(now);
+            EvictExpiredOrLruDelegations(now);
         }
 
-        string norm = DnsNameUtil.NormalizeFqdn(zoneCut);
-        _delegations[norm] = new CachedDelegationEntry(servers.ToList(), now + (minTtl * 1000L));
-
-        _logger.LogDebug("Cached delegation for zone '{ZoneCut}' ({NsCount} servers, TTL={Ttl}s).", norm, servers.Count, minTtl);
+        _delegations[norm] = new CachedDelegationEntry(servers.ToList(), now + (minTtl * 1000L), now);
+        Log_CachedDelegation(norm, servers.Count, minTtl);
     }
 
     /// <summary>
-    /// Increments the lifetime ticker for <paramref name="domainName"/>, logs debug count progression,
-    /// tracks observed query signatures, and promotes the domain to the Priority Domain List once the
-    /// lifetime count strictly exceeds <see cref="DnsServerOptions.PriorityDomainRequestThreshold"/>.
+    /// Increments the lifetime ticker for <paramref name="domainName"/>, records the observed query signature,
+    /// and promotes the domain to the Priority Domain List once the lifetime count strictly exceeds
+    /// <see cref="DnsServerOptions.PriorityDomainRequestThreshold"/>.
     /// </summary>
     /// <param name="domainName">Requested domain name.</param>
     /// <param name="qtype">Requested RR type code.</param>
@@ -429,21 +490,123 @@ internal sealed class DnsRecordCache : IDnsRecordCache
             }
         }
 
-        _logger.LogDebug("Domain request ticker incremented: Domain={Domain}, LifetimeRequests={Count}.", norm, newCount);
+        Log_DomainRequestIncremented(norm, newCount);
 
         // Promote once when ticker strictly exceeds configured threshold (default > 10 => on 11th request).
         if (newCount > _options.PriorityDomainRequestThreshold &&
             _priorityDomains.TryAdd(norm, now))
         {
-            _logger.LogInformation(
-                "Promoted domain '{Domain}' to Priority Domain List (LifetimeRequests={Count}, Threshold={Threshold}).",
-                norm, newCount, _options.PriorityDomainRequestThreshold);
+            Log_PromotedPriorityDomain(norm, newCount, _options.PriorityDomainRequestThreshold);
         }
     }
 
     /// <summary>
-    /// Collects all live positive resource records across the entire namespace rooted at <paramref name="rootDomain"/>
-    /// (both exact owner records and cached subdomains) with decremented TTLs.
+    /// Enqueues <paramref name="domainName"/> into the bounded channel-backed background scrape queue managed
+    /// by the cache so <c>DnsCacheScrubberService</c> asynchronously scrapes all configured record types for that
+    /// exact domain without blocking the client's first query or recursing into subdomains.
+    /// </summary>
+    /// <param name="domainName">Normalized domain name queried by a client.</param>
+    /// <param name="qclass">16-bit DNS class code.</param>
+    /// <param name="dnssecOk">Effective DNSSEC partition flag.</param>
+    /// <returns><see langword="true"/> if newly queued; <see langword="false"/> if skipped or deduplicated.</returns>
+    public bool EnqueueDomainScrape(string domainName, ushort qclass, bool dnssecOk)
+    {
+        if (!_options.MaximizeNamespaceResponses || string.IsNullOrWhiteSpace(domainName))
+        {
+            return false;
+        }
+
+        string norm = DnsNameUtil.NormalizeFqdn(domainName);
+        if (norm == ".")
+        {
+            return false;
+        }
+
+        long now = Environment.TickCount64;
+        var dk = new DomainKey(norm, qclass, dnssecOk);
+
+        // Do not enqueue domains already covered by a live domain-wide NXDOMAIN proof.
+        if (_nxDomains.TryGetValue(dk, out CachedRecordEntry? nxEntry) && now < nxEntry.ExpiresAtTicks)
+        {
+            return false;
+        }
+
+        // Deduplicate concurrent bursts and rapid re-queues within ScrapeDedupWindowMs using atomic CAS.
+        long assignedExpiry;
+        while (true)
+        {
+            if (_scrapeCooldowns.TryGetValue(dk, out long eligibleAt))
+            {
+                if (now < eligibleAt)
+                {
+                    return false;
+                }
+
+                assignedExpiry = now + ScrapeDedupWindowMs;
+                if (_scrapeCooldowns.TryUpdate(dk, assignedExpiry, eligibleAt))
+                {
+                    break;
+                }
+            }
+            else
+            {
+                assignedExpiry = now + ScrapeDedupWindowMs;
+                if (_scrapeCooldowns.TryAdd(dk, assignedExpiry))
+                {
+                    break;
+                }
+            }
+        }
+
+        var target = new DomainScrapeTarget(norm, qclass, dnssecOk);
+        if (_scrapeQueue.Writer.TryWrite(target))
+        {
+            Log_EnqueuedDomainScrape(norm, DnsTypes.FormatClass(qclass), dnssecOk);
+            return true;
+        }
+
+        // Roll back the cooldown stamp atomically when the bounded channel dropped the enqueue attempt.
+        _scrapeCooldowns.TryRemove(new KeyValuePair<DomainKey, long>(dk, assignedExpiry));
+        Log_ScrapeQueueFullDropped(norm);
+        return false;
+    }
+
+    /// <summary>
+    /// Attempts to dequeue the next pending <see cref="DomainScrapeTarget"/> without blocking.
+    /// </summary>
+    /// <param name="target">Receives the queued target if one is pending; otherwise <see langword="null"/>.</param>
+    /// <returns><see langword="true"/> if a target was dequeued.</returns>
+    public bool TryDequeueDomainScrape(out DomainScrapeTarget? target)
+    {
+        return _scrapeQueue.Reader.TryRead(out target);
+    }
+
+    /// <summary>
+    /// Waits asynchronously until queued scrape work becomes readable, <paramref name="maxWait"/> elapses,
+    /// or <paramref name="cancellationToken"/> is canceled.
+    /// </summary>
+    /// <param name="maxWait">Maximum sleep interval before returning control for periodic scrubbing/stats ticks.</param>
+    /// <param name="cancellationToken">Service shutdown cancellation token.</param>
+    /// <returns><see langword="true"/> when scrape queue has items available; <see langword="false"/> on timeout.</returns>
+    public async ValueTask<bool> WaitForScrapeWorkAsync(TimeSpan maxWait, CancellationToken cancellationToken)
+    {
+        using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        waitCts.CancelAfter(maxWait);
+
+        try
+        {
+            return await _scrapeQueue.Reader.WaitToReadAsync(waitCts.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Normal wake-up when maxWait interval expired without queued scrape items.
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Collects all live positive resource records across cached entries matching <paramref name="rootDomain"/>
+    /// (updating LRU access timestamps) with TTLs decremented by elapsed monotonic time.
     /// </summary>
     /// <param name="rootDomain">Root domain namespace.</param>
     /// <param name="qclass">DNS class filter.</param>
@@ -468,7 +631,7 @@ internal sealed class DnsRecordCache : IDnsRecordCache
                 continue;
             }
 
-            if (!DnsNameUtil.IsSubdomainOrEqual(kvp.Key.QName, rootNorm))
+            if (!string.Equals(kvp.Key.QName, rootNorm, StringComparison.Ordinal))
             {
                 continue;
             }
@@ -478,6 +641,7 @@ internal sealed class DnsRecordCache : IDnsRecordCache
                 continue;
             }
 
+            entry.Touch(now);
             uint remainingTtl = (uint)Math.Max(1, (entry.ExpiresAtTicks - now) / 1000);
             IEnumerable<DnsResourceRecord> sourceRecords = includeDnssec
                 ? entry.Records
@@ -495,17 +659,15 @@ internal sealed class DnsRecordCache : IDnsRecordCache
             }
         }
 
-        // Order exact root domain records first, followed by subdomains alphabetically and RRType ascending.
+        // Order returned domain records deterministically by RRType ascending.
         return bestByOwnerType
-            .OrderBy(kv => kv.Key.Owner == rootNorm ? 0 : 1)
-            .ThenBy(kv => kv.Key.Owner, StringComparer.Ordinal)
-            .ThenBy(kv => kv.Key.QType)
+            .OrderBy(kv => kv.Key.QType)
             .SelectMany(kv => kv.Value.Records)
             .ToList();
     }
 
     /// <summary>
-    /// Scans all cache dictionaries and atomically compare-and-removes expired entries, also pruning stale cooldown history.
+    /// Scans all cache dictionaries and atomically compare-and-removes expired entries, also pruning stale cooldown histories.
     /// </summary>
     /// <returns>Total number of expired entries removed across record, NXDOMAIN, and delegation partitions.</returns>
     public int ScrubExpiredEntries()
@@ -553,6 +715,15 @@ internal sealed class DnsRecordCache : IDnsRecordCache
             }
         }
 
+        // Prune expired domain scrape deduplication cooldown timestamps.
+        foreach (KeyValuePair<DomainKey, long> kvp in _scrapeCooldowns)
+        {
+            if (now >= kvp.Value)
+            {
+                _scrapeCooldowns.TryRemove(new KeyValuePair<DomainKey, long>(kvp.Key, kvp.Value));
+            }
+        }
+
         return removed;
     }
 
@@ -587,7 +758,7 @@ internal sealed class DnsRecordCache : IDnsRecordCache
                 }
             }
 
-            // Include any live or expiring cached RRSet types currently held for this exact priority domain.
+            // Include any live or expiring positive cached RRSet types currently held for this exact priority domain.
             foreach (KeyValuePair<CacheKey, CachedRecordEntry> kvp in _records)
             {
                 if (kvp.Key.QName == priorityDomain && kvp.Value.Kind == CachedResultKind.Positive)
@@ -743,72 +914,182 @@ internal sealed class DnsRecordCache : IDnsRecordCache
     }
 
     /// <summary>
-    /// Sweeps expired entries from a record/NXDOMAIN dictionary or evicts the oldest-expiring 10% slice under memory pressure
-    /// using atomic value-matched removals.
+    /// Handles record/NXDOMAIN cache overflow above <see cref="DnsServerOptions.MaxRecordCacheEntries"/> by first sweeping
+    /// genuinely expired entries and then evicting the <see cref="LruEvictionBatchSize"/> (1,000) entries accessed furthest
+    /// back in time using an O(N log 1000) bounded heap and atomic compare-and-remove.
     /// </summary>
-    /// <typeparam name="TKey">Dictionary key type (<see cref="CacheKey"/> or <see cref="DomainKey"/>).</typeparam>
-    /// <param name="dict">Target dictionary to prune.</param>
-    /// <param name="maxEntries">Configured entry limit used to size fallback eviction batch.</param>
-    /// <param name="now">Current monotonic tick count in milliseconds.</param>
-    /// <param name="cacheName">Logical partition name emitted in diagnostics.</param>
-    private void EvictExpiredOrOldest<TKey>(
-        ConcurrentDictionary<TKey, CachedRecordEntry> dict,
-        int maxEntries,
-        long now,
-        string cacheName) where TKey : notnull
+    /// <param name="now">Current monotonic millisecond tick count.</param>
+    private void EvictRecordOverflowBatch(long now)
     {
-        int removed = 0;
-
-        // First pass: atomically remove genuinely expired entries without touching concurrently refreshed values.
-        foreach (KeyValuePair<TKey, CachedRecordEntry> kvp in dict)
+        // Prevent concurrent writer threads from triggering duplicate simultaneous LRU batch sweeps.
+        if (Interlocked.CompareExchange(ref _recordEvictionInProgress, 1, 0) != 0)
         {
-            if (now >= kvp.Value.ExpiresAtTicks && dict.TryRemove(kvp))
-            {
-                removed++;
-            }
+            return;
         }
 
-        // Second pass: if capacity is still exhausted by live entries, evict oldest-expiring 10% atomically.
-        if (removed == 0)
+        try
         {
-            int toEvict = Math.Max(1, maxEntries / 10);
-            foreach (KeyValuePair<TKey, CachedRecordEntry> kvp in dict.OrderBy(k => k.Value.ExpiresAtTicks).Take(toEvict))
+            int limit = _options.MaxRecordCacheEntries;
+            if ((_records.Count + _nxDomains.Count) < limit)
             {
-                if (dict.TryRemove(kvp)) removed++;
+                return;
             }
-        }
 
-        _logger.LogDebug("Evicted {Count} entries from {CacheName} (Remaining={Remaining}).", removed, cacheName, dict.Count);
+            // Pass 1: Sweep genuinely expired entries from both record and NXDOMAIN partitions atomically.
+            int expiredRemoved = 0;
+            foreach (KeyValuePair<CacheKey, CachedRecordEntry> kvp in _records)
+            {
+                if (now >= kvp.Value.ExpiresAtTicks && _records.TryRemove(kvp))
+                {
+                    expiredRemoved++;
+                }
+            }
+
+            foreach (KeyValuePair<DomainKey, CachedRecordEntry> kvp in _nxDomains)
+            {
+                if (now >= kvp.Value.ExpiresAtTicks && _nxDomains.TryRemove(kvp))
+                {
+                    expiredRemoved++;
+                }
+            }
+
+            // Pass 2: If total entries remain at/above limit, evict least-recently-used entries in 1,000-entry batches.
+            int lruRemoved = 0;
+            int safetyPasses = 0;
+            while ((_records.Count + _nxDomains.Count) >= limit && safetyPasses < 4)
+            {
+                safetyPasses++;
+
+                // Maintain a bounded max-heap keyed by descending LastAccessedTicks so the top holds the newest
+                // among the 1,000 oldest-accessed entries across _records and _nxDomains without sign negation.
+                var oldestHeap = new PriorityQueue<(bool IsNx, object Key, CachedRecordEntry Value), long>(
+                    LruEvictionBatchSize + 1,
+                    DescendingLongComparer);
+
+                void ConsiderCandidate(bool isNx, object keyObj, CachedRecordEntry value)
+                {
+                    long lastUsed = value.LastAccessedTicks;
+                    if (oldestHeap.Count < LruEvictionBatchSize)
+                    {
+                        oldestHeap.Enqueue((isNx, keyObj, value), lastUsed);
+                    }
+                    else if (oldestHeap.TryPeek(out _, out long newestInBatch) && lastUsed < newestInBatch)
+                    {
+                        oldestHeap.EnqueueDequeue((isNx, keyObj, value), lastUsed);
+                    }
+                }
+
+                foreach (KeyValuePair<CacheKey, CachedRecordEntry> kvp in _records)
+                {
+                    ConsiderCandidate(false, kvp.Key, kvp.Value);
+                }
+
+                foreach (KeyValuePair<DomainKey, CachedRecordEntry> kvp in _nxDomains)
+                {
+                    ConsiderCandidate(true, kvp.Key, kvp.Value);
+                }
+
+                if (oldestHeap.Count == 0)
+                {
+                    break;
+                }
+
+                int removedInBatch = 0;
+                while (oldestHeap.TryDequeue(out (bool IsNx, object Key, CachedRecordEntry Value) victim, out _))
+                {
+                    bool deleted = victim.IsNx
+                        ? _nxDomains.TryRemove(new KeyValuePair<DomainKey, CachedRecordEntry>((DomainKey)victim.Key, victim.Value))
+                        : _records.TryRemove(new KeyValuePair<CacheKey, CachedRecordEntry>((CacheKey)victim.Key, victim.Value));
+
+                    if (deleted)
+                    {
+                        removedInBatch++;
+                    }
+                }
+
+                lruRemoved += removedInBatch;
+                if (removedInBatch == 0)
+                {
+                    break;
+                }
+            }
+
+            Log_EvictedCacheOverflowBatch(
+                expiredRemoved + lruRemoved,
+                expiredRemoved,
+                lruRemoved,
+                _records.Count + _nxDomains.Count,
+                limit);
+        }
+        finally
+        {
+            Volatile.Write(ref _recordEvictionInProgress, 0);
+        }
     }
 
     /// <summary>
-    /// Sweeps expired delegation entries or evicts the oldest-expiring 10% slice when delegation capacity is full.
+    /// Sweeps expired delegation entries or evicts up to 1,000 oldest-accessed entries when delegation capacity is full.
     /// </summary>
     /// <param name="now">Current monotonic tick count in milliseconds.</param>
-    private void EvictExpiredOrOldestDelegations(long now)
+    private void EvictExpiredOrLruDelegations(long now)
     {
-        int removed = 0;
-
-        // Remove expired delegation entries first using value-matched TryRemove.
-        foreach (KeyValuePair<string, CachedDelegationEntry> kvp in _delegations)
+        if (Interlocked.CompareExchange(ref _delegationEvictionInProgress, 1, 0) != 0)
         {
-            if (now >= kvp.Value.ExpiresAtTicks && _delegations.TryRemove(kvp))
-            {
-                removed++;
-            }
+            return;
         }
 
-        // Fall back to evicting nearest-to-expiry 10% if no entries were expired.
-        if (removed == 0)
+        try
         {
-            int toEvict = Math.Max(1, _options.MaxDelegationCacheEntries / 10);
-            foreach (KeyValuePair<string, CachedDelegationEntry> kvp in _delegations.OrderBy(k => k.Value.ExpiresAtTicks).Take(toEvict))
+            if (_delegations.Count < _options.MaxDelegationCacheEntries)
             {
-                if (_delegations.TryRemove(kvp)) removed++;
+                return;
             }
-        }
 
-        _logger.LogDebug("Evicted {Count} entries from DelegationCache (Remaining={Remaining}).", removed, _delegations.Count);
+            int expiredRemoved = 0;
+            foreach (KeyValuePair<string, CachedDelegationEntry> kvp in _delegations)
+            {
+                if (now >= kvp.Value.ExpiresAtTicks && _delegations.TryRemove(kvp))
+                {
+                    expiredRemoved++;
+                }
+            }
+
+            int lruRemoved = 0;
+            if (_delegations.Count >= _options.MaxDelegationCacheEntries)
+            {
+                int batchSize = Math.Min(LruEvictionBatchSize, _delegations.Count);
+                var oldestHeap = new PriorityQueue<KeyValuePair<string, CachedDelegationEntry>, long>(
+                    batchSize + 1,
+                    DescendingLongComparer);
+
+                foreach (KeyValuePair<string, CachedDelegationEntry> kvp in _delegations)
+                {
+                    long lastUsed = kvp.Value.LastAccessedTicks;
+                    if (oldestHeap.Count < batchSize)
+                    {
+                        oldestHeap.Enqueue(kvp, lastUsed);
+                    }
+                    else if (oldestHeap.TryPeek(out _, out long newestInBatch) && lastUsed < newestInBatch)
+                    {
+                        oldestHeap.EnqueueDequeue(kvp, lastUsed);
+                    }
+                }
+
+                while (oldestHeap.TryDequeue(out KeyValuePair<string, CachedDelegationEntry> victim, out _))
+                {
+                    if (_delegations.TryRemove(victim))
+                    {
+                        lruRemoved++;
+                    }
+                }
+            }
+
+            Log_EvictedDelegationBatch(expiredRemoved + lruRemoved, _delegations.Count);
+        }
+        finally
+        {
+            Volatile.Write(ref _delegationEvictionInProgress, 0);
+        }
     }
 
     /// <summary>
@@ -823,6 +1104,161 @@ internal sealed class DnsRecordCache : IDnsRecordCache
     /// <param name="rrType">16-bit DNS resource record type code.</param>
     /// <returns><see langword="true"/> if <paramref name="rrType"/> is <c>DS</c>, <c>RRSIG</c>, <c>NSEC</c>, <c>DNSKEY</c>, <c>NSEC3</c>, or <c>NSEC3PARAM</c>.</returns>
     private static bool IsDnssecMetaType(ushort rrType) => rrType is 43 or 46 or 47 or 48 or 50 or 51;
+
+    // -------------------------------------------------------------------------
+    // Source-generated compile-time logging delegates
+    // -------------------------------------------------------------------------
+
+    /// <summary>Logs a domain-wide NXDOMAIN cache hit.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "RecordCache NXDOMAIN hit for ({QName}, Class={QClass}, DO={DO}, Dnssec={Dnssec}, RemainingTtl={Ttl}s).")]
+    private partial void Log_CacheNxDomainHit(string qName, string qClass, bool @do, DnssecStatus dnssec, uint ttl);
+
+    /// <summary>Logs eviction of an expired NXDOMAIN entry discovered on read.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Removed expired NXDOMAIN entry on read for ({QName}, DO={DO}).")]
+    private partial void Log_RemovedExpiredNxDomainOnRead(string qName, bool @do);
+
+    /// <summary>Logs a positive or NODATA record cache hit.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "RecordCache {Kind} hit for ({QName}, {QType}, DO={DO}, Dnssec={Dnssec}, Count={Count}, RemainingTtl={Ttl}s).")]
+    private partial void Log_CacheRecordHit(CachedResultKind kind, string qName, string qType, bool @do, DnssecStatus dnssec, int count, uint ttl);
+
+    /// <summary>Logs removal of an expired positive or NODATA entry discovered on read.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Removed expired {Kind} entry on read for ({QName}, {QType}, DO={DO}).")]
+    private partial void Log_RemovedExpiredRecordOnRead(CachedResultKind kind, string qName, string qType, bool @do);
+
+    /// <summary>Logs a cached CNAME alias hit.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "RecordCache CNAME alias hit for ({QName}, ReqType={QType}, DO={DO}, Dnssec={Dnssec}, RemainingTtl={Ttl}s).")]
+    private partial void Log_CacheCnameAliasHit(string qName, string qType, bool @do, DnssecStatus dnssec, uint ttl);
+
+    /// <summary>Logs removal of an expired CNAME entry discovered on read.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Removed expired CNAME alias entry on read for ({QName}, DO={DO}).")]
+    private partial void Log_RemovedExpiredCnameOnRead(string qName, bool @do);
+
+    /// <summary>Logs refusal to cache a Bogus positive RRSet.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Refused caching Bogus DNSSEC RRSet for ({QName}, {QType}).")]
+    private partial void Log_RefusedCachingBogusPositive(string qName, string qType);
+
+    /// <summary>Logs skipping positive store when effective TTL clamps to 0.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Skipping cache store for ({QName}, {QType}): effective TTL is 0.")]
+    private partial void Log_SkippedZeroTtlPositive(string qName, string qType);
+
+    /// <summary>Logs refusal to overwrite a higher-credibility cached RRSet.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Refused cache overwrite ({NewCred}/{NewSec}) for ({QName}, {QType}); keeping ({ExistingCred}/{ExistingSec}).")]
+    private partial void Log_RefusedLowCredibilityOverwrite(
+        CredibilityRank newCred,
+        DnssecStatus newSec,
+        string qName,
+        string qType,
+        CredibilityRank existingCred,
+        DnssecStatus existingSec);
+
+    /// <summary>Logs positive RRSet storage.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Cached POSITIVE ({QName}, {QType}, DO={DO}, Dnssec={Dnssec}, Count={Count}, TTL={Ttl}s, Cred={Cred}).")]
+    private partial void Log_CachedPositive(
+        string qName,
+        string qType,
+        bool @do,
+        DnssecStatus dnssec,
+        int count,
+        uint ttl,
+        CredibilityRank cred);
+
+    /// <summary>Logs refusal to cache a Bogus negative response.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Refused caching Bogus DNSSEC negative response for '{QName}'.")]
+    private partial void Log_RefusedCachingBogusNegative(string qName);
+
+    /// <summary>Logs skipping negative caching when no valid SOA is present per RFC 2308.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Skipping negative cache store for '{QName}': no valid SOA record present per RFC 2308 §5.")]
+    private partial void Log_SkippedNegativeMissingSoa(string qName);
+
+    /// <summary>Logs skipping negative caching when effective negative TTL is 0.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Skipping negative cache store for '{QName}': effective negative TTL is 0.")]
+    private partial void Log_SkippedNegativeZeroTtl(string qName);
+
+    /// <summary>Logs storage of a domain-wide NXDOMAIN negative proof.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Cached NXDOMAIN ({QName}, DO={DO}, Dnssec={Dnssec}, TTL={Ttl}s, SOA={SoaOwner}).")]
+    private partial void Log_CachedNxDomain(string qName, bool @do, DnssecStatus dnssec, uint ttl, string soaOwner);
+
+    /// <summary>Logs storage of a per-type NODATA negative proof.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Cached NODATA ({QName}, {QType}, DO={DO}, Dnssec={Dnssec}, TTL={Ttl}s, SOA={SoaOwner}).")]
+    private partial void Log_CachedNoData(string qName, string qType, bool @do, DnssecStatus dnssec, uint ttl, string soaOwner);
+
+    /// <summary>Logs removal of an expired delegation entry discovered on read.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Removed expired delegation entry on read for zone '{ZoneCut}'.")]
+    private partial void Log_RemovedExpiredDelegationOnRead(string zoneCut);
+
+    /// <summary>Logs storage of zone cut NS delegation targets.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Cached delegation for zone '{ZoneCut}' ({NsCount} servers, TTL={Ttl}s).")]
+    private partial void Log_CachedDelegation(string zoneCut, int nsCount, uint ttl);
+
+    /// <summary>Logs lifetime domain request ticker increment.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Domain request ticker incremented: Domain={Domain}, LifetimeRequests={Count}.")]
+    private partial void Log_DomainRequestIncremented(string domain, long count);
+
+    /// <summary>Logs promotion of a domain onto the Priority Domain List.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "Promoted domain '{Domain}' to Priority Domain List (LifetimeRequests={Count}, Threshold={Threshold}).")]
+    private partial void Log_PromotedPriorityDomain(string domain, long count, int threshold);
+
+    /// <summary>Logs queueing of a domain for background non-recursive record scraping.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Queued domain '{Domain}' (Class={QClass}, DO={DO}) for background scrubber record scrape.")]
+    private partial void Log_EnqueuedDomainScrape(string domain, string qClass, bool @do);
+
+    /// <summary>Logs dropping a background domain scrape request because the bounded queue is full.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Skipped background scrape enqueue for '{Domain}': bounded scrape queue is currently full.")]
+    private partial void Log_ScrapeQueueFullDropped(string domain);
+
+    /// <summary>Logs record/NXDOMAIN overflow eviction results including LRU batch size and remaining count.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Evicted {TotalEvicted} cache entries (Expired={Expired}, LruBatch={Lru}, Remaining={Remaining}, Limit={Limit}).")]
+    private partial void Log_EvictedCacheOverflowBatch(int totalEvicted, int expired, int lru, int remaining, int limit);
+
+    /// <summary>Logs delegation cache eviction count.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Evicted {Count} entries from DelegationCache (Remaining={Remaining}).")]
+    private partial void Log_EvictedDelegationBatch(int count, int remaining);
 
     /// <summary>
     /// Composite cache lookup key for positive RRSets and per-type NODATA entries.
@@ -857,30 +1293,98 @@ internal sealed class DnsRecordCache : IDnsRecordCache
     private sealed record RefreshCooldownState(long RefreshedForExpiresAtTicks, long LastAttemptTicks);
 
     /// <summary>
-    /// Internal cache value storing records, credibility tier, DNSSEC status, effective TTL, and monotonic expiration timestamp.
+    /// Thread-safe cache value storing records, credibility tier, DNSSEC status, effective TTL, expiration timestamp,
+    /// and atomic monotonic LRU <see cref="LastAccessedTicks"/> timestamp.
     /// </summary>
-    /// <param name="Kind">Positive, NXDOMAIN, or NODATA indicator.</param>
-    /// <param name="IsCnameAlias">Indicates stored CNAME alias indirection.</param>
-    /// <param name="Credibility">RFC 2181 §5.4.1 credibility rank.</param>
-    /// <param name="DnssecStatus">Verified DNSSEC status for this entry.</param>
-    /// <param name="Records">Cached RRSet normalized to uniform TTL.</param>
-    /// <param name="AuthorityRecords">Cached authority SOA/NS proof records.</param>
-    /// <param name="ExpiresAtTicks">Monotonic millisecond expiration instant from <c>Environment.TickCount64</c>.</param>
-    /// <param name="EffectiveTtlMs">Original cached TTL window in milliseconds.</param>
-    private sealed record CachedRecordEntry(
-        CachedResultKind Kind,
-        bool IsCnameAlias,
-        CredibilityRank Credibility,
-        DnssecStatus DnssecStatus,
-        IReadOnlyList<DnsResourceRecord> Records,
-        IReadOnlyList<DnsResourceRecord> AuthorityRecords,
-        long ExpiresAtTicks,
-        long EffectiveTtlMs);
+    private sealed class CachedRecordEntry
+    {
+        private long _lastAccessedTicks;
+
+        /// <summary>Positive, NXDOMAIN, or NODATA indicator.</summary>
+        public CachedResultKind Kind { get; }
+
+        /// <summary>Indicates stored CNAME alias indirection.</summary>
+        public bool IsCnameAlias { get; }
+
+        /// <summary>RFC 2181 §5.4.1 credibility rank.</summary>
+        public CredibilityRank Credibility { get; }
+
+        /// <summary>Verified DNSSEC status for this entry.</summary>
+        public DnssecStatus DnssecStatus { get; }
+
+        /// <summary>Cached RRSet normalized to uniform TTL.</summary>
+        public IReadOnlyList<DnsResourceRecord> Records { get; }
+
+        /// <summary>Cached authority SOA/NS proof records.</summary>
+        public IReadOnlyList<DnsResourceRecord> AuthorityRecords { get; }
+
+        /// <summary>Monotonic millisecond expiration instant from <c>Environment.TickCount64</c>.</summary>
+        public long ExpiresAtTicks { get; }
+
+        /// <summary>Original cached TTL window in milliseconds.</summary>
+        public long EffectiveTtlMs { get; }
+
+        /// <summary>Gets the most recent access timestamp in <c>Environment.TickCount64</c> ticks.</summary>
+        public long LastAccessedTicks => Volatile.Read(ref _lastAccessedTicks);
+
+        /// <summary>
+        /// Initializes a new <see cref="CachedRecordEntry"/> with initial access timestamp <paramref name="createdAtTicks"/>.
+        /// </summary>
+        public CachedRecordEntry(
+            CachedResultKind kind,
+            bool isCnameAlias,
+            CredibilityRank credibility,
+            DnssecStatus dnssecStatus,
+            IReadOnlyList<DnsResourceRecord> records,
+            IReadOnlyList<DnsResourceRecord> authorityRecords,
+            long expiresAtTicks,
+            long effectiveTtlMs,
+            long createdAtTicks)
+        {
+            Kind = kind;
+            IsCnameAlias = isCnameAlias;
+            Credibility = credibility;
+            DnssecStatus = dnssecStatus;
+            Records = records;
+            AuthorityRecords = authorityRecords;
+            ExpiresAtTicks = expiresAtTicks;
+            EffectiveTtlMs = effectiveTtlMs;
+            _lastAccessedTicks = createdAtTicks;
+        }
+
+        /// <summary>Atomically updates <see cref="LastAccessedTicks"/> to <paramref name="nowTicks"/>.</summary>
+        /// <param name="nowTicks">Current monotonic millisecond tick count.</param>
+        public void Touch(long nowTicks) => Volatile.Write(ref _lastAccessedTicks, nowTicks);
+    }
 
     /// <summary>
-    /// Internal cache value storing zone cut nameserver targets and monotonic expiration timestamp.
+    /// Thread-safe cache value storing zone cut nameserver targets, expiration instant, and atomic LRU access ticks.
     /// </summary>
-    /// <param name="Servers">Delegated <see cref="NsTarget"/> entries with glue IP lists.</param>
-    /// <param name="ExpiresAtTicks">Monotonic millisecond expiration instant from <c>Environment.TickCount64</c>.</param>
-    private sealed record CachedDelegationEntry(IReadOnlyList<NsTarget> Servers, long ExpiresAtTicks);
+    private sealed class CachedDelegationEntry
+    {
+        private long _lastAccessedTicks;
+
+        /// <summary>Delegated <see cref="NsTarget"/> entries with glue IP lists.</summary>
+        public IReadOnlyList<NsTarget> Servers { get; }
+
+        /// <summary>Monotonic millisecond expiration instant from <c>Environment.TickCount64</c>.</summary>
+        public long ExpiresAtTicks { get; }
+
+        /// <summary>Gets the most recent access timestamp in <c>Environment.TickCount64</c> ticks.</summary>
+        public long LastAccessedTicks => Volatile.Read(ref _lastAccessedTicks);
+
+        /// <summary>
+        /// Initializes a new <see cref="CachedDelegationEntry"/> with initial access timestamp <paramref name="createdAtTicks"/>.
+        /// </summary>
+        public CachedDelegationEntry(IReadOnlyList<NsTarget> servers, long expiresAtTicks, long createdAtTicks)
+        {
+            Servers = servers;
+            ExpiresAtTicks = expiresAtTicks;
+            _lastAccessedTicks = createdAtTicks;
+        }
+
+        /// <summary>Atomically updates <see cref="LastAccessedTicks"/> to <paramref name="nowTicks"/>.</summary>
+        /// <param name="nowTicks">Current monotonic millisecond tick count.</param>
+        public void Touch(long nowTicks) => Volatile.Write(ref _lastAccessedTicks, nowTicks);
+    }
 }

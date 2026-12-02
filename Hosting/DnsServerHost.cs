@@ -36,7 +36,7 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Hosting;
 /// premature <see cref="ObjectDisposedException"/> races.
 /// </para>
 /// </remarks>
-internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
+internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
 {
     private readonly DnsServerOptions _options;
     private readonly IPAddress _bindIp;
@@ -104,7 +104,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
             ("UdpPort", _options.UdpPort),
             ("TcpPort", _options.TcpPort)));
 
-        _logger.LogInformation("Binding UDP and TCP DNS server listeners...");
+        Log_BindingListeners();
 
         // Bind UDP datagram listener socket with DualMode on IPv6Any and Windows ICMP ConnReset suppression.
         var udpSocket = new Socket(_bindIp.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
@@ -113,23 +113,23 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
             if (_bindIp.Equals(IPAddress.IPv6Any))
             {
                 udpSocket.DualMode = true;
-                _logger.LogDebug("Enabled IPv6 DualMode on UDP socket.");
+                Log_UdpDualModeEnabled();
             }
 
             if (OperatingSystem.IsWindows())
             {
                 const int sioUdpConnReset = -1744830452;
                 udpSocket.IOControl((IOControlCode)sioUdpConnReset, new byte[] { 0 }, null);
-                _logger.LogDebug("Disabled Windows SIO_UDP_CONNRESET on UDP socket.");
+                Log_WindowsUdpConnResetDisabled();
             }
 
             udpSocket.Bind(new IPEndPoint(_bindIp, _options.UdpPort));
             _udpSocket = udpSocket;
-            _logger.LogInformation("UDP DNS listener bound successfully on {EndPoint}.", udpSocket.LocalEndPoint);
+            Log_UdpListenerBound(udpSocket.LocalEndPoint);
         }
         catch (Exception ex)
         {
-            _logger.LogCritical(ex, "Failed to bind UDP DNS socket on {BindIp}:{Port}.", _bindIp, _options.UdpPort);
+            Log_UdpBindFailed(ex, _bindIp, _options.UdpPort);
             udpSocket.Dispose();
             throw;
         }
@@ -141,17 +141,17 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
             if (_bindIp.Equals(IPAddress.IPv6Any))
             {
                 tcpListener.Server.DualMode = true;
-                _logger.LogDebug("Enabled IPv6 DualMode on TCP listener.");
+                Log_TcpDualModeEnabled();
             }
 
             tcpListener.Server.NoDelay = true;
             tcpListener.Start(backlog: 512);
             _tcpListener = tcpListener;
-            _logger.LogInformation("TCP DNS listener bound successfully on {EndPoint} (backlog=512).", tcpListener.LocalEndpoint);
+            Log_TcpListenerBound(tcpListener.LocalEndpoint);
         }
         catch (Exception ex)
         {
-            _logger.LogCritical(ex, "Failed to bind TCP DNS listener on {BindIp}:{Port}.", _bindIp, _options.TcpPort);
+            Log_TcpBindFailed(ex, _bindIp, _options.TcpPort);
             tcpListener.Stop();
             _udpSocket.Dispose();
             _udpSocket = null;
@@ -165,7 +165,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
             _tcpAcceptTask = Task.Run(() => RunTcpAcceptLoopAsync(_serverCts.Token), CancellationToken.None);
         }
 
-        _logger.LogInformation("DNS UDP and TCP accept loops started.");
+        Log_AcceptLoopsStarted();
 
         return Task.CompletedTask;
     }
@@ -188,37 +188,37 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
             ("Service", nameof(DnsServerHost)),
             ("Phase", "Shutdown")));
 
-        _logger.LogInformation("Stopping DNS server listeners and draining {ActiveTaskCount} active tasks...", _activeTasks.Count);
+        Log_StoppingListeners(_activeTasks.Count);
         _serverCts.Cancel();
 
         // Close sockets so pending ReceiveFromAsync / AcceptTcpClientAsync unblock promptly.
-        try { _udpSocket?.Dispose(); } catch (Exception ex) { _logger.LogDebug(ex, "Exception closing UDP socket during shutdown."); }
-        try { _tcpListener?.Stop(); } catch (Exception ex) { _logger.LogDebug(ex, "Exception closing TCP listener during shutdown."); }
+        try { _udpSocket?.Dispose(); } catch (Exception ex) { Log_CloseUdpSocketException(ex); }
+        try { _tcpListener?.Stop(); } catch (Exception ex) { Log_CloseTcpListenerException(ex); }
 
         if (_udpAcceptTask is not null)
         {
-            try { await _udpAcceptTask; } catch (Exception ex) { _logger.LogDebug(ex, "UDP accept loop ended with exception during shutdown."); }
+            try { await _udpAcceptTask; } catch (Exception ex) { Log_UdpAcceptLoopShutdownException(ex); }
         }
         if (_tcpAcceptTask is not null)
         {
-            try { await _tcpAcceptTask; } catch (Exception ex) { _logger.LogDebug(ex, "TCP accept loop ended with exception during shutdown."); }
+            try { await _tcpAcceptTask; } catch (Exception ex) { Log_TcpAcceptLoopShutdownException(ex); }
         }
 
         // Wait up to 5s for tracked background request/connection tasks to complete cleanly.
         Task[] remaining = _activeTasks.Keys.ToArray();
         if (remaining.Length > 0)
         {
-            _logger.LogInformation("Waiting up to 5s for {Count} in-flight DNS handlers to finish...", remaining.Length);
+            Log_WaitingForInFlightHandlers(remaining.Length);
             try
             {
                 using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 drainCts.CancelAfter(TimeSpan.FromSeconds(5));
                 await Task.WhenAll(remaining).WaitAsync(drainCts.Token);
-                _logger.LogInformation("All in-flight DNS handlers completed cleanly.");
+                Log_AllHandlersCompleted();
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Timed out or canceled waiting for {Remaining} handlers during shutdown.", remaining.Count(t => !t.IsCompleted));
+                Log_TimedOutWaitingHandlers(ex, remaining.Count(t => !t.IsCompleted));
             }
         }
     }
@@ -240,7 +240,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
         byte[] recvBuffer = new byte[65535];
         EndPoint anyRemote = new IPEndPoint(_bindIp.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
 
-        _logger.LogDebug("UDP accept loop active on {EndPoint}.", udpSocket.LocalEndPoint);
+        Log_UdpAcceptLoopActive(udpSocket.LocalEndPoint);
 
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -260,11 +260,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
                 long reqId = Interlocked.Increment(ref _nextRequestSeq);
                 if (!IsValidClientSourceEndPoint(clientEndPoint))
                 {
-                    _logger.LogWarning(
-                        "Dropped UDP packet (RequestId={RequestId}, Length={Length} bytes) from invalid/reserved source endpoint {ClientEndPoint}.",
-                        reqId,
-                        result.ReceivedBytes,
-                        clientEndPoint);
+                    Log_DroppedInvalidUdpSource(reqId, result.ReceivedBytes, clientEndPoint);
                     continue;
                 }
 
@@ -287,15 +283,15 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
             }
             catch (SocketException ex)
             {
-                _logger.LogWarning(ex, "UDP socket ReceiveFromAsync error ({SocketErrorCode}): {Message}", ex.SocketErrorCode, ex.Message);
+                Log_UdpReceiveError(ex, ex.SocketErrorCode, ex.Message);
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Unexpected error in UDP accept loop: {Message}", ex.Message);
+                Log_UdpAcceptLoopUnexpectedError(ex, ex.Message);
             }
         }
 
-        _logger.LogDebug("UDP accept loop exited.");
+        Log_UdpAcceptLoopExited();
     }
 
     /// <summary>
@@ -312,7 +308,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
             ("Transport", "TCP")));
 
         TcpListener listener = _tcpListener!;
-        _logger.LogDebug("TCP accept loop active on {EndPoint}.", listener.LocalEndpoint);
+        Log_TcpAcceptLoopActive(listener.LocalEndpoint);
 
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -323,15 +319,14 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
 
                 if (remoteEp is IPEndPoint ipEp && !IsValidClientSourceEndPoint(ipEp))
                 {
-                    _logger.LogWarning("Rejected TCP client from invalid/reserved source endpoint {ClientEndPoint}.", ipEp);
+                    Log_RejectedInvalidTcpSource(ipEp);
                     client.Dispose();
                     continue;
                 }
 
                 if (!_tcpConnectionLimit.Wait(0))
                 {
-                    _logger.LogWarning(
-                        "TCP connection limit ({MaxTcp}) reached; rejecting incoming connection from {ClientEndPoint}.",
+                    Log_TcpConnectionLimitReached(
                         _options.MaxConcurrentTcpConnections,
                         remoteEp?.ToString() ?? "unknown");
                     client.Dispose();
@@ -359,15 +354,15 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
             }
             catch (SocketException ex)
             {
-                _logger.LogWarning(ex, "TCP listener AcceptTcpClientAsync error ({SocketErrorCode}): {Message}", ex.SocketErrorCode, ex.Message);
+                Log_TcpAcceptError(ex, ex.SocketErrorCode, ex.Message);
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Unexpected error in TCP accept loop: {Message}", ex.Message);
+                Log_TcpAcceptLoopUnexpectedError(ex, ex.Message);
             }
         }
 
-        _logger.LogDebug("TCP accept loop exited.");
+        Log_TcpAcceptLoopExited();
     }
 
     /// <summary>
@@ -401,18 +396,14 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
 #if DEBUG
             if (_logger.IsEnabled(LogLevel.Trace))
             {
-                _logger.LogTrace("UDP datagram received: Client={ClientEndPoint}, Length={Length}", clientEndPoint, requestPacket.Length);
+                Log_UdpDatagramReceivedTrace(clientEndPoint, requestPacket.Length);
             }
 #endif
 
             // Enforce bounded concurrent query handlers; respond SERVFAIL when saturated.
             if (!await _clientConcurrencyLimit.WaitAsync(TimeSpan.FromSeconds(1), serverToken))
             {
-                _logger.LogWarning(
-                    "Client handler concurrency saturated ({MaxHandlers}); rejecting UDP request ({Length} bytes) from {ClientEndPoint} with SERVFAIL.",
-                    _options.MaxConcurrentClientHandlers,
-                    requestPacket.Length,
-                    clientEndPoint);
+                Log_UdpConcurrencySaturated(_options.MaxConcurrentClientHandlers, requestPacket.Length, clientEndPoint);
 
                 if (requestPacket.Length >= 12 && (requestPacket[2] & 0x80) == 0)
                 {
@@ -434,8 +425,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
 #if DEBUG
                 if (_logger.IsEnabled(LogLevel.Trace))
                 {
-                    _logger.LogTrace("Sending UDP response ({Length} bytes) to {ClientEndPoint}. Hex={Hex}",
-                        responseBytes.Length, clientEndPoint, Convert.ToHexString(responseBytes));
+                    Log_SendingUdpResponseTrace(responseBytes.Length, clientEndPoint, Convert.ToHexString(responseBytes));
                 }
 #endif
                 await udpSocket.SendToAsync(responseBytes, SocketFlags.None, clientEndPoint, serverToken);
@@ -443,16 +433,15 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
         }
         catch (OperationCanceledException) when (serverToken.IsCancellationRequested)
         {
-            _logger.LogDebug("UDP request handler canceled due to server shutdown.");
+            Log_UdpHandlerCanceled();
         }
         catch (SocketException ex)
         {
-            _logger.LogWarning(ex, "Socket error sending UDP response to {ClientEndPoint} ({SocketErrorCode}): {Message}",
-                clientEndPoint, ex.SocketErrorCode, ex.Message);
+            Log_UdpSendSocketError(clientEndPoint, ex.SocketErrorCode, ex.Message);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Unhandled error processing UDP query from {ClientEndPoint}: {Message}", clientEndPoint, ex.Message);
+            Log_UdpHandlerUnexpectedError(ex, clientEndPoint, ex.Message);
         }
         finally
         {
@@ -508,7 +497,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
                 ("Transport", "TCP"),
                 ("ClientEndPoint", remoteEpText)));
 
-            _logger.LogDebug("Accepted TCP client connection #{ConnectionId} from {ClientEndPoint}.", connId, remoteEp);
+            Log_AcceptedTcpClient(connId, remoteEp);
 
             stream = client.GetStream();
             writeLock = new SemaphoreSlim(1, 1);
@@ -530,14 +519,13 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
                 }
                 catch (OperationCanceledException) when (!serverToken.IsCancellationRequested)
                 {
-                    _logger.LogInformation("Closing idle client TCP connection after {IdleSeconds}s inactivity (QueriesServed={Count}).",
-                        _options.ServerTcpIdleTimeoutSeconds, queriesOnConnection);
+                    Log_ClosingIdleTcpClient(_options.ServerTcpIdleTimeoutSeconds, queriesOnConnection);
                     break;
                 }
 
                 if (!gotFrameHeader)
                 {
-                    _logger.LogDebug("Client sent clean TCP FIN (QueriesServed={Count}).", queriesOnConnection);
+                    Log_ClientSentCleanFin(queriesOnConnection);
                     break;
                 }
 
@@ -554,7 +542,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
                         ("Transport", "TCP"),
                         ("ClientEndPoint", remoteEpText));
 
-                    _logger.LogWarning("Client sent invalid TCP DNS frame length {FrameLength} (< 12 bytes); closing TCP connection.", frameLength);
+                    Log_ClientInvalidTcpFrameLength(frameLength);
                     break;
                 }
 
@@ -577,7 +565,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
                         ("Transport", "TCP"),
                         ("ClientEndPoint", remoteEpText));
 
-                    _logger.LogWarning("Timed out reading {FrameLength}-byte TCP DNS frame payload (slowloris guard); closing connection.", frameLength);
+                    Log_TcpFramePayloadTimeout(frameLength);
                     break;
                 }
 
@@ -594,9 +582,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
                         ("Transport", "TCP"),
                         ("ClientEndPoint", remoteEpText));
 
-                    _logger.LogWarning(
-                        "Per-connection TCP pipeline limit ({Limit}) exceeded; replying SERVFAIL and closing connection.",
-                        _options.MaxInFlightQueriesPerTcpConnection);
+                    Log_TcpPipelineLimitExceeded(_options.MaxInFlightQueriesPerTcpConnection);
                     if ((queryBuffer[2] & 0x80) == 0)
                     {
                         byte[] busyResp = DnsWireProtocol.BuildSimpleErrorResponse(queryBuffer, rcode: 2);
@@ -630,28 +616,28 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
             Task[] remaining = inFlightClientTasks.Values.ToArray();
             if (remaining.Length > 0)
             {
-                _logger.LogDebug("Waiting for {Remaining} pipelined TCP queries to complete before socket close...", remaining.Length);
+                Log_WaitingForPipelinedQueries(remaining.Length);
                 try
                 {
                     await Task.WhenAll(remaining).WaitAsync(TimeSpan.FromSeconds(30), serverToken);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "Waiting for remaining pipelined TCP queries interrupted.");
+                    Log_WaitingForPipelinedQueriesInterrupted(ex);
                 }
             }
         }
         catch (OperationCanceledException) when (serverToken.IsCancellationRequested)
         {
-            _logger.LogDebug("TCP client handler #{ConnectionId} stopped due to server shutdown.", connId);
+            Log_TcpClientHandlerStopped(connId);
         }
         catch (IOException ex)
         {
-            _logger.LogDebug(ex, "TCP client #{ConnectionId} ({ClientEndPoint}) stream closed: {Message}", connId, remoteEp, ex.Message);
+            Log_TcpClientStreamClosed(connId, remoteEp, ex.Message);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "TCP client #{ConnectionId} ({ClientEndPoint}) terminated with error: {Message}", connId, remoteEp, ex.Message);
+            Log_TcpClientTerminatedWithError(connId, remoteEp, ex.GetType().Name, ex.Message);
         }
         finally
         {
@@ -667,12 +653,12 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
                 }
                 catch (TimeoutException)
                 {
-                    _logger.LogDebug("Timed out awaiting final TCP frame participant cleanup on connection #{ConnectionId}; async disposal will complete automatically.", connId);
+                    Log_TcpParticipantCleanupTimeout(connId);
                 }
             }
 
             _tcpConnectionLimit.Release();
-            _logger.LogDebug("TCP client connection #{ConnectionId} ({ClientEndPoint}) released.", connId, remoteEp);
+            Log_TcpClientReleased(connId, remoteEp);
         }
     }
 
@@ -721,9 +707,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
             // Enforce global concurrency cap across UDP and TCP handlers.
             if (!await _clientConcurrencyLimit.WaitAsync(TimeSpan.FromSeconds(1), serverToken))
             {
-                _logger.LogWarning(
-                    "Global concurrency limit ({MaxHandlers}) saturated; replying SERVFAIL to TCP frame.",
-                    _options.MaxConcurrentClientHandlers);
+                Log_GlobalConcurrencySaturated(_options.MaxConcurrentClientHandlers);
 
                 if (queryBuffer.Length >= 12 && (queryBuffer[2] & 0x80) == 0)
                 {
@@ -745,8 +729,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
 #if DEBUG
                 if (_logger.IsEnabled(LogLevel.Trace))
                 {
-                    _logger.LogTrace("Sending TCP framed response ({Length} bytes) to {ClientEndPoint}. Hex={Hex}",
-                        responseBytes.Length, clientEp, Convert.ToHexString(responseBytes));
+                    Log_SendingTcpResponseTrace(responseBytes.Length, clientEp, Convert.ToHexString(responseBytes));
                 }
 #endif
                 await WriteTcpFramedResponseAsync(stream, writeLock, responseBytes, serverToken);
@@ -754,15 +737,15 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
         }
         catch (OperationCanceledException) when (serverToken.IsCancellationRequested)
         {
-            _logger.LogDebug("TCP frame request canceled due to server shutdown.");
+            Log_TcpFrameCanceled();
         }
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
         {
-            _logger.LogDebug(ex, "TCP client {ClientEndPoint} disconnected before response could be written.", clientEp);
+            Log_TcpClientDisconnectedEarly(clientEp);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Unhandled error processing TCP frame from {ClientEndPoint}: {Message}", clientEp, ex.Message);
+            Log_TcpFrameUnexpectedError(ex, clientEp, ex.Message);
         }
         finally
         {
@@ -792,7 +775,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
     {
         if (responseBytes.Length > ushort.MaxValue)
         {
-            _logger.LogError("Cannot send TCP DNS response exceeding 65535 bytes ({Length} bytes).", responseBytes.Length);
+            Log_TcpResponseTooLarge(responseBytes.Length);
             return;
         }
 
@@ -833,8 +816,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
 #if DEBUG
         if (_logger.IsEnabled(LogLevel.Trace))
         {
-            _logger.LogTrace("Raw incoming {Transport} DNS packet ({Length} bytes): {Hex}",
-                transport, rawQuery.Length, Convert.ToHexString(rawQuery));
+            Log_RawIncomingPacketTrace(transport, rawQuery.Length, Convert.ToHexString(rawQuery));
         }
 #endif
 
@@ -849,15 +831,11 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
             if (rawQuery.Length >= 12 && (rawQuery[2] & 0x80) == 0)
             {
                 ushort txId = BinaryPrimitives.ReadUInt16BigEndian(rawQuery.AsSpan(0, 2));
-                _logger.LogWarning(ex,
-                    "Malformed {Transport} DNS query (TxId=0x{TxId:X4}, Bytes={Bytes}) from {ClientEndPoint}: {Reason}. Replying FORMERR.",
-                    transport, txId, rawQuery.Length, clientEndPoint, ex.Message);
+                Log_MalformedDnsQuery(transport, $"0x{txId:X4}", rawQuery.Length, clientEndPoint, ex.Message);
                 return DnsWireProtocol.BuildSimpleErrorResponse(rawQuery, rcode: 1);
             }
 
-            _logger.LogWarning(ex,
-                "Ignored invalid/non-query {Transport} packet (Bytes={Bytes}) from {ClientEndPoint}: {Reason}.",
-                transport, rawQuery.Length, clientEndPoint, ex.Message);
+            Log_IgnoredInvalidPacket(transport, rawQuery.Length, clientEndPoint, ex.Message);
             return Array.Empty<byte>();
         }
 
@@ -880,11 +858,10 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
                 ? Math.Clamp((int)request.Edns.UdpPayloadSize, 512, _options.MaxResponseUdpSize)
                 : 512);
 
-        _logger.LogInformation(
-            "DNS Request: {Transport} {ClientEndPoint} TxId=0x{TxId:X4} Opcode={Opcode} Name={QName} Type={QType} Class={QClass} RD={RD} AD={AD} CD={CD} EDNS={HasEdns} DO={DnssecOk} (ClientUdpMax={UdpMax}, EffectiveMax={EffectiveMax})",
+        Log_DnsRequest(
             transport,
             clientEndPoint,
-            request.Id,
+            $"0x{request.Id:X4}",
             request.Opcode,
             request.Question?.Name ?? "<none>",
             request.Question is not null ? DnsTypes.FormatRecordType(request.Question.QType) : "<none>",
@@ -900,47 +877,43 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
         // Enforce RFC protocol gates: Opcode, EDNS version, RFC 7828 keepalive option, Question validity, and QClass.
         if (request.Opcode != 0)
         {
-            _logger.LogWarning("Unsupported DNS Opcode {Opcode} from {ClientEndPoint}; returning NOTIMP.", request.Opcode, clientEndPoint);
+            Log_UnsupportedOpcode(request.Opcode, clientEndPoint);
             return BuildAndLogErrorResponse(request, rcode: 4, maxResponseBytes, isTcp, clientEndPoint, startTicks);
         }
 
         if (request.Edns is { Version: > 0 })
         {
-            _logger.LogWarning("Unsupported EDNS version {Version} from {ClientEndPoint}; returning BADVERS (16).", request.Edns.Version, clientEndPoint);
+            Log_UnsupportedEdnsVersion(request.Edns.Version, clientEndPoint);
             return BuildAndLogErrorResponse(request, rcode: 16, maxResponseBytes, isTcp, clientEndPoint, startTicks);
         }
 
         if (isTcp && request.Edns is { KeepaliveTimeoutCs: not null })
         {
-            _logger.LogWarning("Client sent non-empty edns-tcp-keepalive timeout ({Cs}cs) over TCP; returning FORMERR per RFC 7828 §3.3.1.",
-                request.Edns.KeepaliveTimeoutCs.Value);
+            Log_InvalidClientTcpKeepaliveTimeout(request.Edns.KeepaliveTimeoutCs.Value);
             return BuildAndLogErrorResponse(request, rcode: 1, maxResponseBytes, isTcp, clientEndPoint, startTicks);
         }
 
         if (request.Question is null)
         {
-            _logger.LogWarning("Standard DNS query missing Question section; returning FORMERR.");
+            Log_MissingQuestionSection();
             return BuildAndLogErrorResponse(request, rcode: 1, maxResponseBytes, isTcp, clientEndPoint, startTicks);
         }
 
         if (request.Question.QType is 0 or 41)
         {
-            _logger.LogWarning("Invalid/meta QTYPE {QType} in question for '{QName}'; returning FORMERR.",
-                DnsTypes.FormatRecordType(request.Question.QType), request.Question.Name);
+            Log_InvalidMetaQType(DnsTypes.FormatRecordType(request.Question.QType), request.Question.Name);
             return BuildAndLogErrorResponse(request, rcode: 1, maxResponseBytes, isTcp, clientEndPoint, startTicks);
         }
 
         if (request.Question.QType is 249 or 250 or 251 or 252 or 253 or 254)
         {
-            _logger.LogWarning("Unsupported zone-transfer/meta QTYPE {QType} for '{QName}'; returning NOTIMP.",
-                DnsTypes.FormatRecordType(request.Question.QType), request.Question.Name);
+            Log_UnsupportedZoneTransferQType(DnsTypes.FormatRecordType(request.Question.QType), request.Question.Name);
             return BuildAndLogErrorResponse(request, rcode: 4, maxResponseBytes, isTcp, clientEndPoint, startTicks);
         }
 
         if (request.Question.QClass is not (1 or 255))
         {
-            _logger.LogWarning("Refusing non-IN QCLASS {QClass} for '{QName}'.",
-                DnsTypes.FormatClass(request.Question.QClass), request.Question.Name);
+            Log_RefusedNonInQClass(DnsTypes.FormatClass(request.Question.QClass), request.Question.Name);
             return BuildAndLogErrorResponse(request, rcode: 5, maxResponseBytes, isTcp, clientEndPoint, startTicks);
         }
 
@@ -960,8 +933,7 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
             {
                 resolvedMessage = _resolver.ResolveNonRecursiveFromCacheOrReferral(spec, clientDnssecOk);
                 fromCache = resolvedMessage.Answers.Count > 0 || resolvedMessage.EffectiveResponseCode == 3;
-                _logger.LogInformation(
-                    "Non-recursive (RD=0) response prepared for {QName} {QType}: RCode={RCode}, Dnssec={Dnssec}, Answers={An}, Authorities={Ns}, Additionals={Ar}",
+                Log_NonRecursiveResponsePrepared(
                     spec.DomainName,
                     DnsTypes.FormatRecordType(spec.QType),
                     DnsTypes.FormatRCode(resolvedMessage.EffectiveResponseCode),
@@ -1003,12 +975,10 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
                               resolvedMessage.IsAuthenticData &&
                               (clientDnssecOk || request.AuthenticData);
 
-            _logger.LogInformation(
-                "DNS Response: {Transport} {ClientEndPoint} TxId=0x{TxId:X4} {QName} {QType} => {RCode} " +
-                "(AD={AD}, Dnssec={Dnssec}, TC={Truncated}, AN={An}, NS={Ns}, AR={Ar}, WireBytes={WireBytes}, FromCache={FromCache}, Coalesced={Coalesced}, UpstreamTcpQueries={NetQueries}, FinalServer={FinalServer}, ElapsedMs={ElapsedMs})",
+            Log_DnsResponse(
                 transport,
                 clientEndPoint,
-                request.Id,
+                $"0x{request.Id:X4}",
                 spec.DomainName,
                 DnsTypes.FormatRecordType(spec.QType),
                 DnsTypes.FormatRCode(resolvedMessage.EffectiveResponseCode),
@@ -1029,19 +999,32 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            _logger.LogDebug("DNS resolution for {QName} {QType} aborted due to server shutdown.",
-                spec.DomainName, DnsTypes.FormatRecordType(spec.QType));
+            Log_DnsResolutionAborted(spec.DomainName, DnsTypes.FormatRecordType(spec.QType));
             throw;
+        }
+        catch (Exception ex) when (ex is TimeoutException or ConnectionBrokenException or InvalidDataException or IOException or SocketException)
+        {
+            long elapsedMs = Math.Max(0, Environment.TickCount64 - startTicks);
+            Log_DnsResolutionExpectedFailure(
+                transport,
+                clientEndPoint,
+                $"0x{request.Id:X4}",
+                spec.DomainName,
+                DnsTypes.FormatRecordType(spec.QType),
+                elapsedMs,
+                ex.GetType().Name,
+                ex.Message);
+
+            return BuildAndLogErrorResponse(request, rcode: 2, maxResponseBytes, isTcp, clientEndPoint, startTicks);
         }
         catch (Exception ex)
         {
             long elapsedMs = Math.Max(0, Environment.TickCount64 - startTicks);
-            _logger.LogError(
+            Log_DnsResolutionUnexpectedFailure(
                 ex,
-                "DNS Resolution Failed -> returning SERVFAIL: {Transport} {ClientEndPoint} TxId=0x{TxId:X4} {QName} {QType} ElapsedMs={ElapsedMs} ErrorType={ErrorType} Message={Message}",
                 transport,
                 clientEndPoint,
-                request.Id,
+                $"0x{request.Id:X4}",
                 spec.DomainName,
                 DnsTypes.FormatRecordType(spec.QType),
                 elapsedMs,
@@ -1081,11 +1064,10 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
             _logger);
 
         long elapsedMs = Math.Max(0, Environment.TickCount64 - startTicks);
-        _logger.LogInformation(
-            "DNS Error Response: {Transport} {ClientEndPoint} TxId=0x{TxId:X4} => {RCode} (TC={Truncated}, WireBytes={WireBytes}, ElapsedMs={ElapsedMs})",
+        Log_DnsErrorResponse(
             isTcp ? "TCP" : "UDP",
             clientEndPoint,
-            request.Id,
+            $"0x{request.Id:X4}",
             DnsTypes.FormatRCode(rcode),
             wirePacket.Truncated,
             wirePacket.Bytes.Length,
@@ -1149,4 +1131,361 @@ internal sealed class DnsServerHost : IHostedService, IAsyncDisposable
         _tcpConnectionLimit.Dispose();
         _serverCts.Dispose();
     }
+
+#if DEBUG
+    /// <summary>Logs receipt of a raw UDP datagram at trace verbosity.</summary>
+    [LoggerMessage(Level = LogLevel.Trace, Message = "UDP datagram received: Client={ClientEndPoint}, Length={Length}")]
+    private partial void Log_UdpDatagramReceivedTrace(IPEndPoint clientEndPoint, int length);
+
+    /// <summary>Logs outbound UDP response hex payload at trace verbosity.</summary>
+    [LoggerMessage(Level = LogLevel.Trace, Message = "Sending UDP response ({Length} bytes) to {ClientEndPoint}. Hex={Hex}")]
+    private partial void Log_SendingUdpResponseTrace(int length, IPEndPoint clientEndPoint, string hex);
+
+    /// <summary>Logs outbound TCP response hex payload at trace verbosity.</summary>
+    [LoggerMessage(Level = LogLevel.Trace, Message = "Sending TCP framed response ({Length} bytes) to {ClientEndPoint}. Hex={Hex}")]
+    private partial void Log_SendingTcpResponseTrace(int length, EndPoint? clientEndPoint, string hex);
+
+    /// <summary>Logs raw inbound DNS query packet hex payload at trace verbosity.</summary>
+    [LoggerMessage(Level = LogLevel.Trace, Message = "Raw incoming {Transport} DNS packet ({Length} bytes): {Hex}")]
+    private partial void Log_RawIncomingPacketTrace(string transport, int length, string hex);
+#endif
+
+    /// <summary>Logs startup initiation of local UDP and TCP listener binding.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Binding UDP and TCP DNS server listeners...")]
+    private partial void Log_BindingListeners();
+
+    /// <summary>Logs enabling DualMode IPv6/IPv4 support on the UDP socket.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Enabled IPv6 DualMode on UDP socket.")]
+    private partial void Log_UdpDualModeEnabled();
+
+    /// <summary>Logs disabling Windows SIO_UDP_CONNRESET ICMP errors on the UDP socket.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Disabled Windows SIO_UDP_CONNRESET on UDP socket.")]
+    private partial void Log_WindowsUdpConnResetDisabled();
+
+    /// <summary>Logs successful UDP listener socket binding.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "UDP DNS listener bound successfully on {EndPoint}.")]
+    private partial void Log_UdpListenerBound(EndPoint? endPoint);
+
+    /// <summary>Logs fatal UDP socket binding failure.</summary>
+    [LoggerMessage(Level = LogLevel.Critical, Message = "Failed to bind UDP DNS socket on {BindIp}:{Port}.")]
+    private partial void Log_UdpBindFailed(Exception ex, IPAddress bindIp, int port);
+
+    /// <summary>Logs enabling DualMode IPv6/IPv4 support on the TCP listener.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Enabled IPv6 DualMode on TCP listener.")]
+    private partial void Log_TcpDualModeEnabled();
+
+    /// <summary>Logs successful TCP listener binding.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "TCP DNS listener bound successfully on {EndPoint} (backlog=512).")]
+    private partial void Log_TcpListenerBound(EndPoint endPoint);
+
+    /// <summary>Logs fatal TCP listener binding failure.</summary>
+    [LoggerMessage(Level = LogLevel.Critical, Message = "Failed to bind TCP DNS listener on {BindIp}:{Port}.")]
+    private partial void Log_TcpBindFailed(Exception ex, IPAddress bindIp, int port);
+
+    /// <summary>Logs that both UDP and TCP accept loops have started.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "DNS UDP and TCP accept loops started.")]
+    private partial void Log_AcceptLoopsStarted();
+
+    /// <summary>Logs initiation of graceful shutdown and in-flight task draining.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Stopping DNS server listeners and draining {ActiveTaskCount} active tasks...")]
+    private partial void Log_StoppingListeners(int activeTaskCount);
+
+    /// <summary>Logs non-fatal UDP socket closure exception during shutdown.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Exception closing UDP socket during shutdown.")]
+    private partial void Log_CloseUdpSocketException(Exception ex);
+
+    /// <summary>Logs non-fatal TCP listener closure exception during shutdown.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Exception closing TCP listener during shutdown.")]
+    private partial void Log_CloseTcpListenerException(Exception ex);
+
+    /// <summary>Logs UDP accept loop shutdown termination exception.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "UDP accept loop ended with exception during shutdown.")]
+    private partial void Log_UdpAcceptLoopShutdownException(Exception ex);
+
+    /// <summary>Logs TCP accept loop shutdown termination exception.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "TCP accept loop ended with exception during shutdown.")]
+    private partial void Log_TcpAcceptLoopShutdownException(Exception ex);
+
+    /// <summary>Logs waiting for active DNS request handlers to finish during shutdown.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Waiting up to 5s for {Count} in-flight DNS handlers to finish...")]
+    private partial void Log_WaitingForInFlightHandlers(int count);
+
+    /// <summary>Logs clean completion of all in-flight DNS handlers during shutdown.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "All in-flight DNS handlers completed cleanly.")]
+    private partial void Log_AllHandlersCompleted();
+
+    /// <summary>Logs shutdown drain timeout expiration with remaining handler count.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Timed out or canceled waiting for {Remaining} handlers during shutdown.")]
+    private partial void Log_TimedOutWaitingHandlers(Exception ex, int remaining);
+
+    /// <summary>Logs activation of the UDP accept loop.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "UDP accept loop active on {EndPoint}.")]
+    private partial void Log_UdpAcceptLoopActive(EndPoint? endPoint);
+
+    /// <summary>Logs dropping a UDP datagram from a reserved, multicast, or port-0 source endpoint.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Dropped UDP packet (RequestId={RequestId}, Length={Length} bytes) from invalid/reserved source endpoint {ClientEndPoint}.")]
+    private partial void Log_DroppedInvalidUdpSource(long requestId, int length, IPEndPoint clientEndPoint);
+
+    /// <summary>Logs a socket error in UDP ReceiveFromAsync.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "UDP socket ReceiveFromAsync error ({SocketErrorCode}): {Message}")]
+    private partial void Log_UdpReceiveError(Exception ex, SocketError socketErrorCode, string message);
+
+    /// <summary>Logs an unexpected exception in the UDP accept loop.</summary>
+    [LoggerMessage(Level = LogLevel.Error, Message = "Unexpected error in UDP accept loop: {Message}")]
+    private partial void Log_UdpAcceptLoopUnexpectedError(Exception ex, string message);
+
+    /// <summary>Logs normal exit of the UDP accept loop.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "UDP accept loop exited.")]
+    private partial void Log_UdpAcceptLoopExited();
+
+    /// <summary>Logs activation of the TCP accept loop.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "TCP accept loop active on {EndPoint}.")]
+    private partial void Log_TcpAcceptLoopActive(EndPoint endPoint);
+
+    /// <summary>Logs rejection of a TCP connection from an invalid or reserved source endpoint.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Rejected TCP client from invalid/reserved source endpoint {ClientEndPoint}.")]
+    private partial void Log_RejectedInvalidTcpSource(IPEndPoint clientEndPoint);
+
+    /// <summary>Logs rejection of an incoming client TCP connection due to global connection limit saturation.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "TCP connection limit ({MaxTcp}) reached; rejecting incoming connection from {ClientEndPoint}.")]
+    private partial void Log_TcpConnectionLimitReached(int maxTcp, string clientEndPoint);
+
+    /// <summary>Logs a socket error in TCP AcceptTcpClientAsync.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "TCP listener AcceptTcpClientAsync error ({SocketErrorCode}): {Message}")]
+    private partial void Log_TcpAcceptError(Exception ex, SocketError socketErrorCode, string message);
+
+    /// <summary>Logs an unexpected exception in the TCP accept loop.</summary>
+    [LoggerMessage(Level = LogLevel.Error, Message = "Unexpected error in TCP accept loop: {Message}")]
+    private partial void Log_TcpAcceptLoopUnexpectedError(Exception ex, string message);
+
+    /// <summary>Logs normal exit of the TCP accept loop.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "TCP accept loop exited.")]
+    private partial void Log_TcpAcceptLoopExited();
+
+    /// <summary>Logs UDP concurrency saturation causing a SERVFAIL response.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Client handler concurrency saturated ({MaxHandlers}); rejecting UDP request ({Length} bytes) from {ClientEndPoint} with SERVFAIL.")]
+    private partial void Log_UdpConcurrencySaturated(int maxHandlers, int length, IPEndPoint clientEndPoint);
+
+    /// <summary>Logs cancellation of an in-flight UDP request handler on shutdown.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "UDP request handler canceled due to server shutdown.")]
+    private partial void Log_UdpHandlerCanceled();
+
+    /// <summary>Logs an external socket error sending a UDP response without stack-trace flooding.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Socket error sending UDP response to {ClientEndPoint} ({SocketErrorCode}): {Message}")]
+    private partial void Log_UdpSendSocketError(IPEndPoint clientEndPoint, SocketError socketErrorCode, string message);
+
+    /// <summary>Logs an unhandled internal exception inside a UDP request handler.</summary>
+    [LoggerMessage(Level = LogLevel.Error, Message = "Unhandled error processing UDP query from {ClientEndPoint}: {Message}")]
+    private partial void Log_UdpHandlerUnexpectedError(Exception ex, IPEndPoint clientEndPoint, string message);
+
+    /// <summary>Logs acceptance of a new inbound client TCP connection.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Accepted TCP client connection #{ConnectionId} from {ClientEndPoint}.")]
+    private partial void Log_AcceptedTcpClient(long connectionId, EndPoint? clientEndPoint);
+
+    /// <summary>Logs closing an idle inbound client TCP connection after inactivity.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Closing idle client TCP connection after {IdleSeconds}s inactivity (QueriesServed={Count}).")]
+    private partial void Log_ClosingIdleTcpClient(int idleSeconds, int count);
+
+    /// <summary>Logs graceful client TCP EOF/FIN closure.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Client sent clean TCP FIN (QueriesServed={Count}).")]
+    private partial void Log_ClientSentCleanFin(int count);
+
+    /// <summary>Logs invalid sub-12-byte client TCP frame length at informational severity.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Client sent invalid TCP DNS frame length {FrameLength} (< 12 bytes); closing TCP connection.")]
+    private partial void Log_ClientInvalidTcpFrameLength(ushort frameLength);
+
+    /// <summary>Logs slowloris payload read timeout on a client TCP connection.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Timed out reading {FrameLength}-byte TCP DNS frame payload (slowloris guard); closing connection.")]
+    private partial void Log_TcpFramePayloadTimeout(ushort frameLength);
+
+    /// <summary>Logs per-connection TCP pipelining limit exhaustion.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Per-connection TCP pipeline limit ({Limit}) exceeded; replying SERVFAIL and closing connection.")]
+    private partial void Log_TcpPipelineLimitExceeded(int limit);
+
+    /// <summary>Logs waiting for active pipelined TCP frames to complete before socket closure.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Waiting for {Remaining} pipelined TCP queries to complete before socket close...")]
+    private partial void Log_WaitingForPipelinedQueries(int remaining);
+
+    /// <summary>Logs interruption while awaiting pipelined TCP queries on connection closure.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Waiting for remaining pipelined TCP queries interrupted.")]
+    private partial void Log_WaitingForPipelinedQueriesInterrupted(Exception ex);
+
+    /// <summary>Logs stopping a client TCP connection loop due to server shutdown.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "TCP client handler #{ConnectionId} stopped due to server shutdown.")]
+    private partial void Log_TcpClientHandlerStopped(long connectionId);
+
+    /// <summary>Logs client TCP stream closure without stack-trace flooding.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "TCP client #{ConnectionId} ({ClientEndPoint}) stream closed: {Message}")]
+    private partial void Log_TcpClientStreamClosed(long connectionId, EndPoint? clientEndPoint, string message);
+
+    /// <summary>Logs client TCP session termination caused by external peer error at informational severity.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "TCP client #{ConnectionId} ({ClientEndPoint}) terminated ({ErrorType}): {Message}")]
+    private partial void Log_TcpClientTerminatedWithError(long connectionId, EndPoint? clientEndPoint, string errorType, string message);
+
+    /// <summary>Logs timeout waiting for final reference-counted TCP participant cleanup.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Timed out awaiting final TCP frame participant cleanup on connection #{ConnectionId}; async disposal will complete automatically.")]
+    private partial void Log_TcpParticipantCleanupTimeout(long connectionId);
+
+    /// <summary>Logs release of a client TCP connection concurrency permit.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "TCP client connection #{ConnectionId} ({ClientEndPoint}) released.")]
+    private partial void Log_TcpClientReleased(long connectionId, EndPoint? clientEndPoint);
+
+    /// <summary>Logs global client concurrency saturation causing SERVFAIL on a TCP frame.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Global concurrency limit ({MaxHandlers}) saturated; replying SERVFAIL to TCP frame.")]
+    private partial void Log_GlobalConcurrencySaturated(int maxHandlers);
+
+    /// <summary>Logs cancellation of an in-flight TCP frame handler due to server shutdown.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "TCP frame request canceled due to server shutdown.")]
+    private partial void Log_TcpFrameCanceled();
+
+    /// <summary>Logs early client TCP disconnection prior to response write.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "TCP client {ClientEndPoint} disconnected before response could be written.")]
+    private partial void Log_TcpClientDisconnectedEarly(EndPoint? clientEndPoint);
+
+    /// <summary>Logs an unhandled internal error while processing a client TCP DNS frame.</summary>
+    [LoggerMessage(Level = LogLevel.Error, Message = "Unhandled error processing TCP frame from {ClientEndPoint}: {Message}")]
+    private partial void Log_TcpFrameUnexpectedError(Exception ex, EndPoint? clientEndPoint, string message);
+
+    /// <summary>Logs an oversized DNS wire response that exceeds the 65535-byte TCP length prefix.</summary>
+    [LoggerMessage(Level = LogLevel.Error, Message = "Cannot send TCP DNS response exceeding 65535 bytes ({Length} bytes).")]
+    private partial void Log_TcpResponseTooLarge(int length);
+
+    /// <summary>Logs receipt of a malformed client DNS query triggering FORMERR.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Malformed {Transport} DNS query (TxId={TxId}, Bytes={Bytes}) from {ClientEndPoint}: {Reason}. Replying FORMERR.")]
+    private partial void Log_MalformedDnsQuery(string transport, string txId, int bytes, EndPoint? clientEndPoint, string reason);
+
+    /// <summary>Logs ignoring an invalid or non-query packet from a client endpoint.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Ignored invalid/non-query {Transport} packet (Bytes={Bytes}) from {ClientEndPoint}: {Reason}.")]
+    private partial void Log_IgnoredInvalidPacket(string transport, int bytes, EndPoint? clientEndPoint, string reason);
+
+    /// <summary>Logs incoming validated client DNS request attributes.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "DNS Request: {Transport} {ClientEndPoint} TxId={TxId} Opcode={Opcode} Name={QName} Type={QType} Class={QClass} RD={RD} AD={AD} CD={CD} EDNS={HasEdns} DO={DnssecOk} (ClientUdpMax={UdpMax}, EffectiveMax={EffectiveMax})")]
+    private partial void Log_DnsRequest(
+        string transport,
+        EndPoint? clientEndPoint,
+        string txId,
+        byte opcode,
+        string qName,
+        string qType,
+        string qClass,
+        bool rd,
+        bool ad,
+        bool cd,
+        bool hasEdns,
+        bool dnssecOk,
+        ushort udpMax,
+        int effectiveMax);
+
+    /// <summary>Logs unsupported client DNS Opcode triggering NOTIMP.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Unsupported DNS Opcode {Opcode} from {ClientEndPoint}; returning NOTIMP.")]
+    private partial void Log_UnsupportedOpcode(byte opcode, EndPoint? clientEndPoint);
+
+    /// <summary>Logs unsupported client EDNS version triggering BADVERS.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Unsupported EDNS version {Version} from {ClientEndPoint}; returning BADVERS (16).")]
+    private partial void Log_UnsupportedEdnsVersion(byte version, EndPoint? clientEndPoint);
+
+    /// <summary>Logs invalid client RFC 7828 keepalive timeout value triggering FORMERR.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Client sent non-empty edns-tcp-keepalive timeout ({Cs}cs) over TCP; returning FORMERR per RFC 7828 §3.3.1.")]
+    private partial void Log_InvalidClientTcpKeepaliveTimeout(ushort cs);
+
+    /// <summary>Logs missing Question section in a standard client query.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Standard DNS query missing Question section; returning FORMERR.")]
+    private partial void Log_MissingQuestionSection();
+
+    /// <summary>Logs invalid or meta QTYPE in a client query triggering FORMERR.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Invalid/meta QTYPE {QType} in question for '{QName}'; returning FORMERR.")]
+    private partial void Log_InvalidMetaQType(string qType, string qName);
+
+    /// <summary>Logs unsupported zone-transfer or meta QTYPE triggering NOTIMP.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Unsupported zone-transfer/meta QTYPE {QType} for '{QName}'; returning NOTIMP.")]
+    private partial void Log_UnsupportedZoneTransferQType(string qType, string qName);
+
+    /// <summary>Logs refusal of a non-IN DNS query class.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Refusing non-IN QCLASS {QClass} for '{QName}'.")]
+    private partial void Log_RefusedNonInQClass(string qClass, string qName);
+
+    /// <summary>Logs non-recursive (RD=0) response synthesis from cache or delegation referral.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "Non-recursive (RD=0) response prepared for {QName} {QType}: RCode={RCode}, Dnssec={Dnssec}, Answers={An}, Authorities={Ns}, Additionals={Ar}")]
+    private partial void Log_NonRecursiveResponsePrepared(
+        string qName,
+        string qType,
+        string rCode,
+        Dnssec.DnssecStatus dnssec,
+        int an,
+        int ns,
+        int ar);
+
+    /// <summary>Logs completion and metrics of a client DNS response.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "DNS Response: {Transport} {ClientEndPoint} TxId={TxId} {QName} {QType} => {RCode} (AD={AD}, Dnssec={Dnssec}, TC={Truncated}, AN={An}, NS={Ns}, AR={Ar}, WireBytes={WireBytes}, FromCache={FromCache}, Coalesced={Coalesced}, UpstreamTcpQueries={NetQueries}, FinalServer={FinalServer}, ElapsedMs={ElapsedMs})")]
+    private partial void Log_DnsResponse(
+        string transport,
+        EndPoint? clientEndPoint,
+        string txId,
+        string qName,
+        string qType,
+        string rCode,
+        bool ad,
+        Dnssec.DnssecStatus dnssec,
+        bool truncated,
+        ushort an,
+        ushort ns,
+        ushort ar,
+        int wireBytes,
+        bool fromCache,
+        bool coalesced,
+        int netQueries,
+        string finalServer,
+        long elapsedMs);
+
+    /// <summary>Logs aborting an in-flight DNS resolution due to host shutdown.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "DNS resolution for {QName} {QType} aborted due to server shutdown.")]
+    private partial void Log_DnsResolutionAborted(string qName, string qType);
+
+    /// <summary>Logs an expected upstream timeout, connection reset, or DNSSEC failure returning SERVFAIL without stack trace.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "DNS Resolution Failed -> returning SERVFAIL: {Transport} {ClientEndPoint} TxId={TxId} {QName} {QType} ElapsedMs={ElapsedMs} ErrorType={ErrorType} Message={Message}")]
+    private partial void Log_DnsResolutionExpectedFailure(
+        string transport,
+        EndPoint? clientEndPoint,
+        string txId,
+        string qName,
+        string qType,
+        long elapsedMs,
+        string errorType,
+        string message);
+
+    /// <summary>Logs an unexpected internal exception during DNS resolution returning SERVFAIL.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Error,
+        Message = "DNS Resolution Failed (Internal Error) -> returning SERVFAIL: {Transport} {ClientEndPoint} TxId={TxId} {QName} {QType} ElapsedMs={ElapsedMs} ErrorType={ErrorType} Message={Message}")]
+    private partial void Log_DnsResolutionUnexpectedFailure(
+        Exception ex,
+        string transport,
+        EndPoint? clientEndPoint,
+        string txId,
+        string qName,
+        string qType,
+        long elapsedMs,
+        string errorType,
+        string message);
+
+    /// <summary>Logs transmission of a serialized DNS error response packet.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "DNS Error Response: {Transport} {ClientEndPoint} TxId={TxId} => {RCode} (TC={Truncated}, WireBytes={WireBytes}, ElapsedMs={ElapsedMs})")]
+    private partial void Log_DnsErrorResponse(
+        string transport,
+        EndPoint? clientEndPoint,
+        string txId,
+        string rCode,
+        bool truncated,
+        int wireBytes,
+        long elapsedMs);
 }

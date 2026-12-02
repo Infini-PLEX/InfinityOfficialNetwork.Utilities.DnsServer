@@ -39,7 +39,7 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
 /// and shares live work via <see cref="SingleFlightEntry"/> coalescing without corrupting per-request log scopes.
 /// </para>
 /// </remarks>
-internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
+internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 {
     private const int MaxCnameDepth = 16;
     private const int MaxDelegationHops = 24;
@@ -97,6 +97,232 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         _predefinedUpstreamEndPoints = predefined.Distinct().ToList();
     }
 
+    /// <summary>Logs non-recursive (RD=0) local response served for a special-use domain.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "RD=0 special-use local response returned for {QName} {QType}.")]
+    private partial void LogRd0SpecialUse(string qname, string qtype);
+
+    /// <summary>Logs non-recursive (RD=0) positive answer hit served directly from cache.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "RD=0 positive cache hit for {QName} {QType} (Dnssec={Dnssec}).")]
+    private partial void LogRd0PositiveHit(string qname, string qtype, DnssecStatus dnssec);
+
+    /// <summary>Logs non-recursive (RD=0) NXDOMAIN hit served directly from cache.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "RD=0 NXDOMAIN cache hit for {QName} (Dnssec={Dnssec}).")]
+    private partial void LogRd0NxDomainHit(string qname, DnssecStatus dnssec);
+
+    /// <summary>Logs non-recursive (RD=0) NODATA hit served directly from cache.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "RD=0 NODATA cache hit for {QName} {QType} (Dnssec={Dnssec}).")]
+    private partial void LogRd0NoDataHit(string qname, string qtype, DnssecStatus dnssec);
+
+    /// <summary>Logs non-recursive (RD=0) cache miss falling back to root referral in predefined upstream mode.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "RD=0 cache miss in PredefinedUpstream mode for {QName}; returning root referral without querying upstream.")]
+    private partial void LogRd0PredefinedMiss(string qname);
+
+    /// <summary>Logs non-recursive (RD=0) cached delegation referral synthesized for a client.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "RD=0 returning referral for {QName} at zone cut '{ZoneCut}' ({NsCount} NS, {GlueCount} Glue).")]
+    private partial void LogRd0Referral(string qname, string zoneCut, int nsCount, int glueCount);
+
+    /// <summary>Logs local resolution of an RFC 6761/7686 special-use domain.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Resolved special-use domain '{QName}' ({QType}) locally per RFC 6761/7686.")]
+    private partial void LogSpecialUseResolved(string qname, string qtype);
+
+    /// <summary>Logs rejection of a DNSSEC-Bogus response returning SERVFAIL when CD=0.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Returning SERVFAIL for '{QName}' {QType}: DNSSEC validation failed (Bogus) and CD=0.")]
+    private partial void LogDnssecBogusServfail(string qname, string qtype);
+
+    /// <summary>Logs pass-through of a DNSSEC-Bogus response with AD=0 per client CD=1.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Allowing Bogus DNSSEC data for '{QName}' {QType} with AD=0 because client set CD=1.")]
+    private partial void LogDnssecBogusAllowedCd(string qname, string qtype);
+
+    /// <summary>Logs client resolution budget timeout.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "DNS resolution timed out after {BudgetSeconds}s for {QName} {QType}.")]
+    private partial void LogResolutionTimedOut(double budgetSeconds, string qname, string qtype);
+
+    /// <summary>Logs completion of a background priority pre-expiry record refresh.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Priority background refresh completed for ({QName}, {QType}): RCode={RCode}, Dnssec={Dnssec}, Queries={Queries}, Server={Server}.")]
+    private partial void LogPriorityRefreshCompleted(string qname, string qtype, string rcode, DnssecStatus dnssec, int queries, string server);
+
+    /// <summary>Logs initiation of a non-recursive background all-type domain scrape.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Starting background non-recursive scrape of {Count} uncached RR types for exact domain '{Domain}' (BudgetMs={BudgetMs}ms).")]
+    private partial void LogDomainScrapeStarting(int count, string domain, long budgetMs);
+
+    /// <summary>Logs early termination of a background domain scrape after confirming domain-wide NXDOMAIN.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Background domain scrape short-circuited for '{Domain}' after confirming NXDOMAIN.")]
+    private partial void LogDomainScrapeNxDomainStop(string domain);
+
+    /// <summary>Logs completion summary for a background non-recursive domain scrape.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Completed background domain scrape for '{Domain}': Scraped={Scraped}, Queries={Queries}, ElapsedMs={ElapsedMs}ms.")]
+    private partial void LogDomainScrapeCompleted(string domain, int scraped, int queries, long elapsedMs);
+
+    /// <summary>Logs a non-fatal upstream failure for an individual RR type during background domain scraping.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Background scrape query skipped/failed for ({Domain}, {QType}): {ErrorType} - {Message}")]
+    private partial void LogDomainScrapeTypeFailed(string domain, string qtype, string errorType, string message);
+
+    /// <summary>Logs detection of a CNAME/DNAME alias cycle during iterative chase.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "CNAME/DNAME alias loop detected at '{Target}' while resolving '{InitialQName}'.")]
+    private partial void LogAliasLoopDetected(string target, string initialQName);
+
+    /// <summary>Logs terminal in-bailiwick NXDOMAIN following an inline CNAME chain.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Confirmed in-bailiwick terminal NXDOMAIN at '{TerminalTarget}' after CNAME chain.")]
+    private partial void LogInlineTerminalNxDomain(string? terminalTarget);
+
+    /// <summary>Logs continuing an out-of-bailiwick CNAME chase after a parent returned NXDOMAIN on the target.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Continuing CNAME chase after out-of-bailiwick NXDOMAIN to '{NextTarget}'.")]
+    private partial void LogContinuingOutOfBailiwickCname(string nextTarget);
+
+    /// <summary>Logs advancing to the next CNAME hop during resolution.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Following CNAME hop #{Hop}: '{Source}' -> '{Target}'.")]
+    private partial void LogFollowingCnameHop(int hop, string source, string target);
+
+    /// <summary>Logs RFC 6672 DNAME query target synthesis during resolution.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Applying RFC 6672 DNAME '{Owner}' -> '{Target}': rewriting '{QName}' -> '{SynthesizedTarget}'.")]
+    private partial void LogApplyingDnameSynthesis(string owner, string target, string qname, string synthesizedTarget);
+
+    /// <summary>Logs aborting alias chasing after reaching the maximum hop ceiling.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Exceeded maximum CNAME/DNAME hop depth ({MaxDepth}) resolving '{QName}'.")]
+    private partial void LogExceededCnameDepth(int maxDepth, string qname);
+
+    /// <summary>Logs a cache hit consumed during lookup resolution.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Cache HIT for ({QName}, {QType}, {QClass}, DO={DoFlag}, Dnssec={Dnssec}) -> {Kind}.")]
+    private partial void LogCacheHit(string qname, string qtype, string qclass, bool doFlag, DnssecStatus dnssec, string kind);
+
+#if DEBUG
+    /// <summary>Logs a cache miss triggering upstream resolution (DEBUG builds only).</summary>
+    [LoggerMessage(Level = LogLevel.Trace, Message = "Cache MISS for ({QName}, {QType}, {QClass}, DO={DoFlag}) at nsDepth={NsDepth}.")]
+    private partial void LogCacheMiss(string qname, string qtype, string qclass, bool doFlag, int nsDepth);
+#endif
+
+    /// <summary>Logs nested lookup execution bypassing SingleFlight coalescing to avoid self-deadlocks.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Executing direct upstream lookup (bypassing SingleFlight) for ({QName}, {QType}, nsDepth={NsDepth}).")]
+    private partial void LogDirectLookupBypassSingleFlight(string qname, string qtype, int nsDepth);
+
+    /// <summary>Logs coalescing a concurrent lookup onto an existing in-flight SingleFlight leader.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "SingleFlight FOLLOWER coalesced onto active flight initiated by RequestId={LeaderRequestId} for ({QName}, {QType}, DO={DoFlag}).")]
+    private partial void LogSingleFlightFollower(object? leaderRequestId, string qname, string qtype, bool doFlag);
+
+    /// <summary>Logs starting a new in-flight SingleFlight leader lookup.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "SingleFlight LEADER initiated for ({QName}, {QType}, DO={DoFlag}).")]
+    private partial void LogSingleFlightLeader(string qname, string qtype, bool doFlag);
+
+    /// <summary>Logs failure when all configured predefined upstream servers fail to answer a query.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "All {Count} predefined upstream DNS servers failed resolving '{QName}': {Reason}")]
+    private partial void LogAllPredefinedUpstreamsFailed(int count, string qname, string reason);
+
+    /// <summary>Logs successful response receipt from a predefined upstream resolver.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Predefined upstream {Server} answered '{QName}' {QType}: RCode={RCode}, AN={An}, NS={Ns}, AR={Ar}")]
+    private partial void LogPredefinedUpstreamAnswered(IPEndPoint server, string qname, string qtype, string rcode, int an, int ns, int ar);
+
+    /// <summary>Logs rejection of DNSSEC-Bogus response from a predefined upstream resolver before cache storage.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC validation returned Bogus for predefined upstream answer ({QName}, {QType}); skipping cache store.")]
+    private partial void LogPredefinedDnssecBogus(string qname, string qtype);
+
+    /// <summary>Logs entry into iterative resolution starting from the deepest cached zone cut.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Starting iterative resolution for '{QName}' {QType} from closest zone cut '{ZoneCut}' ({NsCount} servers, nsDepth={NsDepth}).")]
+    private partial void LogIterativeStarting(string qname, string qtype, string zoneCut, int nsCount, int nsDepth);
+
+    /// <summary>Logs absence of usable or permitted nameserver IP addresses for a zone cut.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "No usable/reachable nameserver IPs for zone '{ZoneCut}' while resolving '{QName}'.")]
+    private partial void LogNoReachableZoneIps(string zoneCut, string qname);
+
+    /// <summary>Logs fallback to resolving uncached glueless NS hostnames after initial candidate failures.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "All {Count} initial endpoints failed for zone '{ZoneCut}'; resolving remaining glueless NS hostnames...")]
+    private partial void LogFallingBackToGluelessNs(int count, string zoneCut);
+
+    /// <summary>Logs exhaustive failure of all candidate nameservers for a zone cut.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "All candidate nameservers for zone '{ZoneCut}' failed resolving '{QName}': {Reason}")]
+    private partial void LogAllZoneServersFailed(string zoneCut, string qname, string reason);
+
+    /// <summary>Logs acceptance of a valid answer or referral from an iterative nameserver.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Accepted response from {Server} (Zone='{ZoneCut}'): RCode={RCode}, AA={AA}, AN={An}, NS={Ns}, AR={Ar}")]
+    private partial void LogIterativeResponseAccepted(IPEndPoint server, string zoneCut, string rcode, bool aa, int an, int ns, int ar);
+
+    /// <summary>Logs descending a zone delegation referral hop during iterative resolution.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Referral followed: '{OldCut}' -> '{NewCut}' ({NsCount} servers).")]
+    private partial void LogReferralFollowed(string oldCut, string? newCut, int nsCount);
+
+    /// <summary>Logs DNSSEC-Bogus outcome for an authoritative answer prior to cache omission.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC validation returned Bogus for authoritative response ({QName}, {QType}, Zone='{ZoneCut}'); skipping cache store.")]
+    private partial void LogIterativeDnssecBogus(string qname, string qtype, string zoneCut);
+
+    /// <summary>Logs exceeding the iterative delegation hop cap.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Exceeded maximum delegation hops ({MaxHops}) resolving '{QName}'.")]
+    private partial void LogExceededDelegationHops(int maxHops, string qname);
+
+    /// <summary>Logs fallback acceptance of a non-AA negative SOA response after authoritative attempts.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Accepting last-resort non-AA SOA response from {UpstreamEndPoint} for '{QName}'.")]
+    private partial void LogAcceptedLastResortNonAaSoa(IPEndPoint upstreamEndPoint, string qname);
+
+    /// <summary>Logs launching a hedged secondary upstream TCP query after primary delay expiry.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream {PrimaryEp} exceeded {HedgeDelayMs}ms for '{QName}' (Zone='{ZoneCut}'); hedging to {HedgeEp}.")]
+    private partial void LogHedgingTriggered(IPEndPoint primaryEp, int hedgeDelayMs, string qname, string zoneCut, IPEndPoint hedgeEp);
+
+    /// <summary>Logs dispatching an upstream DNS-over-TCP query to a specific endpoint.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Querying {UpstreamEndPoint} (Zone='{ZoneCut}') for '{QName}' {QType} (RD={RD}, EDNS={Edns}, DO={DoFlag}, CD={CD}).")]
+    private partial void LogQueryingEndpoint(IPEndPoint upstreamEndPoint, string zoneCut, string qname, string qtype, bool rd, bool edns, bool doFlag, bool cd);
+
+    /// <summary>Logs rejection of an unsuitable or failed upstream nameserver response during candidate iteration.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Nameserver {UpstreamEndPoint} (Zone='{ZoneCut}') response rejected for '{QName}': {Reason}")]
+    private partial void LogUpstreamResponseRejected(IPEndPoint upstreamEndPoint, string zoneCut, string qname, string reason);
+
+    /// <summary>Logs rejection of an out-of-bailiwick SOA record inside a negative response.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Rejected out-of-bailiwick SOA in negative response for '{QName}' from zone '{ZoneCut}'.")]
+    private partial void LogRejectedOutOfBailiwickSoa(string qname, string zoneCut);
+
+    /// <summary>Logs early stop of RFC 9156 ancestor prewarming on NXDOMAIN.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "RFC 9156 prewarm stopped at '{Ancestor}' due to NXDOMAIN.")]
+    private partial void LogPrewarmStoppedNxDomain(string ancestor);
+
+    /// <summary>Logs reaching an authoritative zone boundary during RFC 9156 ancestor prewarming.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "RFC 9156 prewarm reached authoritative zone boundary at '{Ancestor}' (NODATA).")]
+    private partial void LogPrewarmReachedBoundary(string ancestor);
+
+    /// <summary>Logs non-fatal fallback when an ancestor prewarm step fails.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Non-fatal ancestor prewarm failure for '{Ancestor}'; continuing full QNAME resolution: {Message}")]
+    private partial void LogPrewarmNonFatalFailure(string ancestor, string message);
+
+    /// <summary>Logs resolving glueless nameserver hostnames for a zone cut.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Resolving glueless NS hostnames for zone '{ZoneCut}' (nsDepth={NsDepth}, UncachedCount={Count}, Force={Force}).")]
+    private partial void LogResolvingGluelessNs(string zoneCut, int nsDepth, int count, bool force);
+
+    /// <summary>Logs skipping cyclic glueless nameserver recursion.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Skipping cyclic NS resolution for '{NsHost}'.")]
+    private partial void LogSkippingCyclicNs(string nsHost);
+
+    /// <summary>Logs non-fatal failure resolving a glueless nameserver hostname.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Failed resolving glueless nameserver '{NsHost}' for zone '{ZoneCut}': {ErrorType} - {Message}")]
+    private partial void LogGluelessNsFailed(string nsHost, string zoneCut, string errorType, string message);
+
+    /// <summary>Logs SSRF rejection of an unspecified or broadcast nameserver IP address.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Rejected unspecified/broadcast nameserver IP {Ip}.")]
+    private partial void LogRejectedUnspecifiedNsIp(IPAddress ip);
+
+    /// <summary>Logs self-loop rejection targeting the server's own listener endpoint.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Rejected self-referential nameserver endpoint {Ip}:{Port}.")]
+    private partial void LogRejectedSelfNsEndpoint(IPAddress ip, int port);
+
+    /// <summary>Logs SSRF rejection of a loopback nameserver glue address.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Rejected loopback nameserver glue IP {Ip}.")]
+    private partial void LogRejectedLoopbackNsIp(IPAddress ip);
+
+    /// <summary>Logs SSRF rejection of non-routable or multicast IPv4 nameserver glue.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Rejected non-routable/multicast IPv4 nameserver IP {Ip}.")]
+    private partial void LogRejectedNonRoutableIpv4Ns(IPAddress ip);
+
+    /// <summary>Logs SSRF rejection of private RFC 1918 or CGNAT IPv4 nameserver glue.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Rejected private RFC1918/CGNAT nameserver IP {Ip}.")]
+    private partial void LogRejectedPrivateIpv4Ns(IPAddress ip);
+
+    /// <summary>Logs SSRF rejection of multicast or link-local IPv6 nameserver glue.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Rejected multicast/link-local IPv6 nameserver IP {Ip}.")]
+    private partial void LogRejectedMulticastLinkLocalIpv6Ns(IPAddress ip);
+
+    /// <summary>Logs SSRF rejection of IPv6 Unique Local Address nameserver glue.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Rejected IPv6 ULA nameserver IP {Ip}.")]
+    private partial void LogRejectedIpv6UlaNs(IPAddress ip);
+
+    /// <summary>Logs applying temporary reachability backoff penalty to an upstream endpoint.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Marking nameserver {EndPoint} unreachable for {BackoffSeconds}s due to {ErrorType}: {Message}")]
+    private partial void LogMarkedEndpointUnreachable(IPEndPoint endPoint, double backoffSeconds, string errorType, string message);
+
     /// <summary>
     /// Counts active unreachable-endpoint backoff entries while pruning any expired backoffs atomically.
     /// </summary>
@@ -132,7 +358,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         if (_options.EnableSpecialUseLocalDomains &&
             TryResolveSpecialUseDomain(spec, normalized, out DnsMessage? specialMsg))
         {
-            _logger.LogDebug("RD=0 special-use local response returned for {QName} {QType}.", normalized, DnsTypes.FormatRecordType(spec.QType));
+            LogRd0SpecialUse(normalized, DnsTypes.FormatRecordType(spec.QType));
             return specialMsg!;
         }
 
@@ -141,8 +367,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         {
             if (cached!.Kind == CachedResultKind.Positive && !cached.IsCnameAlias)
             {
-                _logger.LogDebug("RD=0 positive cache hit for {QName} {QType} (Dnssec={Dnssec}).",
-                    normalized, DnsTypes.FormatRecordType(spec.QType), cached.DnssecStatus);
+                LogRd0PositiveHit(normalized, DnsTypes.FormatRecordType(spec.QType), cached.DnssecStatus);
 
                 DnsMessage baseMsg = FilterMessageToClientDo(
                     BuildSyntheticMessage(spec, cached.Records, cached.AuthorityRecords, 0, dnssecStatus: cached.DnssecStatus),
@@ -156,7 +381,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
             if (cached.Kind == CachedResultKind.NxDomain)
             {
-                _logger.LogDebug("RD=0 NXDOMAIN cache hit for {QName} (Dnssec={Dnssec}).", normalized, cached.DnssecStatus);
+                LogRd0NxDomainHit(normalized, cached.DnssecStatus);
                 return FilterMessageToClientDo(
                     BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), cached.AuthorityRecords, 3, dnssecStatus: cached.DnssecStatus),
                     spec.QType,
@@ -165,8 +390,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
             if (cached.Kind == CachedResultKind.NoData)
             {
-                _logger.LogDebug("RD=0 NODATA cache hit for {QName} {QType} (Dnssec={Dnssec}).",
-                    normalized, DnsTypes.FormatRecordType(spec.QType), cached.DnssecStatus);
+                LogRd0NoDataHit(normalized, DnsTypes.FormatRecordType(spec.QType), cached.DnssecStatus);
                 return FilterMessageToClientDo(
                     BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), cached.AuthorityRecords, 0, dnssecStatus: cached.DnssecStatus),
                     spec.QType,
@@ -176,7 +400,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
         if (_options.ResolutionMode == DnsResolutionMode.PredefinedUpstream)
         {
-            _logger.LogDebug("RD=0 cache miss in PredefinedUpstream mode for {QName}; returning root referral without querying upstream.", normalized);
+            LogRd0PredefinedMiss(normalized);
         }
 
         // Fall back to the closest cached delegation (starting at parent for DS queries per RFC 4035 §3.1.4.1).
@@ -214,8 +438,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             }
         }
 
-        _logger.LogDebug("RD=0 returning referral for {QName} at zone cut '{ZoneCut}' ({NsCount} NS, {GlueCount} Glue).",
-            normalized, zoneCut, authorityNs.Count, additionals.Count);
+        LogRd0Referral(normalized, zoneCut, authorityNs.Count, additionals.Count);
 
         return BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), authorityNs, rcode: 0, additionals);
     }
@@ -223,7 +446,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <summary>
     /// Resolves a client DNS query asynchronously within <paramref name="totalBudget"/>, recording domain request tickers,
     /// enforcing DNSSEC chain validation (<c>SERVFAIL</c> on <c>Bogus</c> unless <c>CD=1</c>), chasing CNAME/DNAME chains,
-    /// and harvesting/stuffing namespace records into the cache and response.
+    /// enriching the reply from already-cached namespace records, and enqueuing background domain scraping via <see cref="_cache"/>.
     /// </summary>
     /// <param name="spec">Query question specification.</param>
     /// <param name="useEdns">Whether to advertise EDNS0 upstream.</param>
@@ -270,8 +493,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             if (_options.EnableSpecialUseLocalDomains &&
                 TryResolveSpecialUseDomain(spec, normalized, out DnsMessage? specialMsg))
             {
-                _logger.LogInformation("Resolved special-use domain '{QName}' ({QType}) locally per RFC 6761/7686.",
-                    normalized, DnsTypes.FormatRecordType(spec.QType));
+                LogSpecialUseResolved(normalized, DnsTypes.FormatRecordType(spec.QType));
 
                 return new RecursiveResolutionResult(
                     specialMsg!,
@@ -300,9 +522,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             {
                 if (!checkingDisabled)
                 {
-                    _logger.LogWarning(
-                        "Returning SERVFAIL for '{QName}' {QType}: DNSSEC validation failed (Bogus) and CD=0.",
-                        normalized, DnsTypes.FormatRecordType(spec.QType));
+                    LogDnssecBogusServfail(normalized, DnsTypes.FormatRecordType(spec.QType));
 
                     var question = new DnsQuestion(normalized, spec.QType, spec.QClass);
                     DnsMessage bogusError = DnsMessage.CreateError(question, rcode: 2, DnssecStatus.Bogus);
@@ -317,30 +537,22 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                         metrics.TraceSteps);
                 }
 
-                _logger.LogWarning(
-                    "Allowing Bogus DNSSEC data for '{QName}' {QType} with AD=0 because client set CD=1.",
-                    normalized, DnsTypes.FormatRecordType(spec.QType));
+                LogDnssecBogusAllowedCd(normalized, DnsTypes.FormatRecordType(spec.QType));
             }
 
-            // Maximize cache coverage and returned response records across the queried domain namespace.
+            // Enrich response immediately from already-cached records and enqueue non-blocking background scrape
+            // so the client's first query finishes fast while the cache scrubber harvests all RR types asynchronously.
             if (_options.MaximizeNamespaceResponses &&
                 message.EffectiveResponseCode == 0 &&
                 message.DnssecStatus != DnssecStatus.Bogus &&
                 spec.QType != 255)
             {
-                message = await MaximizeNamespaceCacheAndResponseAsync(
-                    normalized,
-                    spec,
-                    message,
-                    useEdns,
-                    effectiveDnssecOk,
-                    clientDnssecOk: dnssecOk,
-                    checkingDisabled,
-                    perExchangeTimeout,
-                    startTicks,
-                    totalBudget,
-                    metrics,
-                    budgetCts.Token);
+                message = EnrichMessageWithNamespaceRecords(normalized, spec, message, clientDnssecOk: dnssecOk);
+                if (normalized != ".")
+                {
+                    ushort scrapeClass = spec.QClass == 255 ? (ushort)1 : spec.QClass;
+                    _cache.EnqueueDomainScrape(normalized, scrapeClass, effectiveDnssecOk);
+                }
             }
 
             return new RecursiveResolutionResult(
@@ -356,8 +568,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         {
             var timeoutEx = new TimeoutException(
                 $"Resolution for {spec.DomainName} ({DnsTypes.FormatRecordType(spec.QType)}) exceeded {totalBudget.TotalSeconds:0.#}s budget.");
-            _logger.LogError(timeoutEx, "DNS resolution timed out after {BudgetSeconds}s for {QName} {QType}.",
-                totalBudget.TotalSeconds, spec.DomainName, DnsTypes.FormatRecordType(spec.QType));
+            LogResolutionTimedOut(Math.Round(totalBudget.TotalSeconds, 1), spec.DomainName, DnsTypes.FormatRecordType(spec.QType));
             throw timeoutEx;
         }
     }
@@ -415,14 +626,182 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             skipCacheStore: false,
             allowPrewarm: true);
 
-        _logger.LogDebug(
-            "Priority background refresh completed for ({QName}, {QType}): RCode={RCode}, Dnssec={Dnssec}, Queries={Queries}, Server={Server}.",
+        LogPriorityRefreshCompleted(
             normalized,
             DnsTypes.FormatRecordType(qtype),
             DnsTypes.FormatRCode(refreshed.Message.EffectiveResponseCode),
             refreshed.Message.DnssecStatus,
             refreshed.NetworkQueries,
             refreshed.LastResponder?.ToString() ?? "none");
+    }
+
+    /// <summary>
+    /// Scrapes every configured uncached RR type for a single exact domain over TCP-only in the background
+    /// without recursing to subdomains or following alias/nameserver target hostnames, caching positive
+    /// and negative answers with proper clamped TTLs and full DNSSEC validation.
+    /// </summary>
+    /// <param name="domainName">Target exact domain name to scrape.</param>
+    /// <param name="qclass">16-bit DNS class code.</param>
+    /// <param name="dnssecOk">Effective DNSSEC partition flag.</param>
+    /// <param name="cancellationToken">Scrubber shutdown cancellation token.</param>
+    /// <returns>A task completing when the non-recursive scrape finishes or hits its configured timeout.</returns>
+    public async Task ScrapeDomainAllTypesAsync(
+        string domainName,
+        ushort qclass,
+        bool dnssecOk,
+        CancellationToken cancellationToken)
+    {
+        string normalized = DnsNameUtil.NormalizeFqdn(domainName);
+        if (normalized == ".")
+        {
+            return;
+        }
+
+        if (_options.EnableSpecialUseLocalDomains &&
+            TryResolveSpecialUseDomain(new DnsQuerySpec(normalized, 1, qclass), normalized, out _))
+        {
+            return;
+        }
+
+        bool effectiveDnssecOk = _options.EnableDnssecValidation || dnssecOk;
+
+        // Collect all unique configured queryable RR types not already cached for this exact domain.
+        var typesToScrape = new List<ushort>();
+        var seenTypes = new HashSet<ushort>();
+        foreach (string typeText in _options.NamespaceHarvestTypes)
+        {
+            if (!DnsTypes.TryParseRecordType(typeText, out ushort rrType))
+            {
+                continue;
+            }
+
+            if (rrType is 0 or 41 or 46 or 47 or 50 or 253 or 254 or 255 || !seenTypes.Add(rrType))
+            {
+                continue;
+            }
+
+            if (_cache.TryGetEntry(normalized, rrType, qclass, effectiveDnssecOk, out CachedRecordResult? cached))
+            {
+                // If domain-wide NXDOMAIN is already cached on any type, abort scraping immediately.
+                if (cached!.Kind == CachedResultKind.NxDomain)
+                {
+                    LogDomainScrapeNxDomainStop(normalized);
+                    return;
+                }
+                continue;
+            }
+
+            typesToScrape.Add(rrType);
+        }
+
+        if (typesToScrape.Count == 0)
+        {
+            return;
+        }
+
+        long resId = Interlocked.Increment(ref _nextResolutionSeq);
+        using IDisposable scope = DnsRequestContextAccessor.Push(
+            _logger,
+            ("ResolutionId", resId),
+            ("ResolutionMode", _options.ResolutionMode),
+            ("ResolveTarget", normalized),
+            ("ResolveType", "SCRAPE"));
+
+        long startTicks = Environment.TickCount64;
+        long timeoutMs = Math.Max(1000L, (long)_options.NamespaceHarvestTimeout.TotalMilliseconds);
+        using var scrapeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        scrapeCts.CancelAfter(TimeSpan.FromMilliseconds(timeoutMs));
+
+        LogDomainScrapeStarting(typesToScrape.Count, normalized, timeoutMs);
+
+        using var concurrencyGate = new SemaphoreSlim(4, 4);
+        int scrapedCount = 0;
+        int totalQueries = 0;
+        int observedNxDomain = 0;
+
+        // Query each RR type on the exact target domain with bounded concurrency (strictly non-recursive; no CNAME/NS/subdomain chaining).
+        Task[] tasks = typesToScrape.Select(async hType =>
+        {
+            bool acquired = false;
+            try
+            {
+                if (Volatile.Read(ref observedNxDomain) != 0 || scrapeCts.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                await concurrencyGate.WaitAsync(scrapeCts.Token);
+                acquired = true;
+
+                if (Volatile.Read(ref observedNxDomain) != 0 || scrapeCts.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                // Re-check cache right before issuing network query in case a concurrent scrape/query filled it.
+                if (_cache.TryGetEntry(normalized, hType, qclass, effectiveDnssecOk, out _))
+                {
+                    return;
+                }
+
+                SingleFlightResult step = await ExecuteModeLookupAsync(
+                    normalized,
+                    hType,
+                    qclass,
+                    nsDepth: 0,
+                    useEdns: true,
+                    dnssecOk: effectiveDnssecOk,
+                    _options.UpstreamQueryTimeout,
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                    scrapeCts.Token,
+                    checkingDisabled: false,
+                    skipDnssecValidation: false,
+                    skipCacheStore: false,
+                    allowPrewarm: false);
+
+                Interlocked.Add(ref totalQueries, step.NetworkQueries);
+                Interlocked.Increment(ref scrapedCount);
+
+                // Short-circuit remaining RR types if domain-wide NXDOMAIN is observed without CNAME/DNAME answers.
+                if (step.Message.EffectiveResponseCode == 3 &&
+                    step.Message.Answers.Count == 0 &&
+                    step.Message.DnssecStatus != DnssecStatus.Bogus)
+                {
+                    if (Interlocked.Exchange(ref observedNxDomain, 1) == 0)
+                    {
+                        LogDomainScrapeNxDomainStop(normalized);
+                        scrapeCts.Cancel();
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Bounded scrape timeout, shutdown cancellation, or NXDOMAIN short-circuit.
+            }
+            catch (Exception ex)
+            {
+                LogDomainScrapeTypeFailed(normalized, DnsTypes.FormatRecordType(hType), ex.GetType().Name, ex.Message);
+            }
+            finally
+            {
+                if (acquired)
+                {
+                    concurrencyGate.Release();
+                }
+            }
+        }).ToArray();
+
+        try
+        {
+            await Task.WhenAll(tasks);
+        }
+        catch
+        {
+            // Per-type task exceptions are already observed cleanly above.
+        }
+
+        long elapsedMs = Math.Max(0L, Environment.TickCount64 - startTicks);
+        LogDomainScrapeCompleted(normalized, Volatile.Read(ref scrapedCount), Volatile.Read(ref totalQueries), elapsedMs);
     }
 
     /// <summary>
@@ -513,8 +892,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         {
             if (!visitedTargets.Add(currentQName))
             {
-                _logger.LogWarning("CNAME/DNAME alias loop detected at '{Target}' while resolving '{InitialQName}'.",
-                    currentQName, initialSpec.DomainName);
+                LogAliasLoopDetected(currentQName, initialSpec.DomainName);
                 throw new InvalidDataException($"CNAME/DNAME loop detected at '{currentQName}'.");
             }
 
@@ -564,7 +942,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
                     if (TryCheckInlineTerminalNxDomain(msg, inlineNext, answeringCut, clientDnssecOk, accumulatedCnames, visitedTargets, out string? nextHopTarget))
                     {
-                        _logger.LogDebug("Confirmed in-bailiwick terminal NXDOMAIN at '{TerminalTarget}' after CNAME chain.", nextHopTarget);
+                        LogInlineTerminalNxDomain(nextHopTarget);
                         return FilterMessageToClientDo(
                             BuildSyntheticMessage(initialSpec, accumulatedCnames, msg.Authorities, rcode: 3, dnssecStatus: aggregateDnssecStatus),
                             qType,
@@ -572,7 +950,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                     }
 
                     currentQName = nextHopTarget!;
-                    _logger.LogDebug("Continuing CNAME chase after out-of-bailiwick NXDOMAIN to '{NextTarget}'.", currentQName);
+                    LogContinuingOutOfBailiwickCname(currentQName);
                     continue;
                 }
 
@@ -626,7 +1004,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             if (cnameRec is not null)
             {
                 string nextTarget = DnsNameUtil.NormalizeFqdn(((DomainTargetRecordData)cnameRec.ParsedData!).TargetDomain);
-                _logger.LogDebug("Following CNAME hop #{Hop}: '{Source}' -> '{Target}'.", cnameHop + 1, currentQName, nextTarget);
+                LogFollowingCnameHop(cnameHop + 1, currentQName, nextTarget);
                 accumulatedCnames.Add(cnameRec);
 
                 if (clientDnssecOk)
@@ -686,8 +1064,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 string target = DnsNameUtil.NormalizeFqdn(((DomainTargetRecordData)dnameRec.ParsedData!).TargetDomain);
                 string synthesizedTarget = DnsNameUtil.SubstituteDname(currentQName, owner, target);
 
-                _logger.LogDebug("Applying RFC 6672 DNAME '{Owner}' -> '{Target}': rewriting '{QName}' -> '{SynthesizedTarget}'.",
-                    owner, target, currentQName, synthesizedTarget);
+                LogApplyingDnameSynthesis(owner, target, currentQName, synthesizedTarget);
 
                 accumulatedCnames.Add(dnameRec);
                 if (clientDnssecOk)
@@ -723,7 +1100,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 clientDnssecOk);
         }
 
-        _logger.LogWarning("Exceeded maximum CNAME/DNAME hop depth ({MaxDepth}) resolving '{QName}'.", MaxCnameDepth, initialSpec.DomainName);
+        LogExceededCnameDepth(MaxCnameDepth, initialSpec.DomainName);
         throw new InvalidDataException($"Exceeded maximum CNAME/DNAME depth ({MaxCnameDepth}) resolving '{initialSpec.DomainName}'.");
     }
 
@@ -743,229 +1120,10 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     }
 
     /// <summary>
-    /// Maximizes cached knowledge and response payloads for a top-level query namespace by harvesting uncached
-    /// configured RR types (<c>A</c>, <c>AAAA</c>, <c>NS</c>, <c>MX</c>, <c>TXT</c>, <c>SOA</c>, <c>CAA</c>, <c>HTTPS</c>)
-    /// plus in-namespace subdomain targets within <see cref="DnsServerOptions.NamespaceHarvestTimeout"/> and stuffing
-    /// all live cached namespace records into <see cref="DnsMessage.Additionals"/>.
-    /// </summary>
-    /// <param name="rootDomain">Normalized top-level queried domain name.</param>
-    /// <param name="initialSpec">Client query specification.</param>
-    /// <param name="baseMessage">Primary validated <see cref="DnsMessage"/> returned by CNAME/direct lookup.</param>
-    /// <param name="useEdns">Whether EDNS0 is enabled.</param>
-    /// <param name="effectiveDnssecOk">Internal DNSSEC query/cache flag.</param>
-    /// <param name="clientDnssecOk">Whether the client requested DNSSEC records (<c>DO=1</c>).</param>
-    /// <param name="checkingDisabled">Whether <c>CD=1</c> is set.</param>
-    /// <param name="perExchangeTimeout">Per-exchange TCP timeout.</param>
-    /// <param name="requestStartTicks">Request start monotonic timestamp for budget clamping.</param>
-    /// <param name="totalBudget">Total client resolution budget.</param>
-    /// <param name="metrics">Resolution metrics accumulator.</param>
-    /// <param name="cancellationToken">Budget/shutdown cancellation token.</param>
-    /// <returns>Enriched <see cref="DnsMessage"/> carrying full cached namespace context.</returns>
-    private async Task<DnsMessage> MaximizeNamespaceCacheAndResponseAsync(
-        string rootDomain,
-        DnsQuerySpec initialSpec,
-        DnsMessage baseMessage,
-        bool useEdns,
-        bool effectiveDnssecOk,
-        bool clientDnssecOk,
-        bool checkingDisabled,
-        TimeSpan perExchangeTimeout,
-        long requestStartTicks,
-        TimeSpan totalBudget,
-        ResolutionMetrics metrics,
-        CancellationToken cancellationToken)
-    {
-        // Determine how much time remains before the overall client budget expires and cap harvest by NamespaceHarvestTimeout.
-        long elapsedMs = Math.Max(0, Environment.TickCount64 - requestStartTicks);
-        long remainingBudgetMs = Math.Max(0, (long)totalBudget.TotalMilliseconds - elapsedMs);
-        long harvestCapMs = Math.Min((long)_options.NamespaceHarvestTimeout.TotalMilliseconds, remainingBudgetMs / 2);
-
-        if (harvestCapMs >= 100 && rootDomain != ".")
-        {
-            var typesToHarvest = new List<ushort>();
-            foreach (string typeText in _options.NamespaceHarvestTypes)
-            {
-                if (!DnsTypes.TryParseRecordType(typeText, out ushort harvestType)) continue;
-                if (harvestType == initialSpec.QType || harvestType is 0 or 41 or 255) continue;
-
-                if (!_cache.TryGetEntry(rootDomain, harvestType, initialSpec.QClass, effectiveDnssecOk, out _))
-                {
-                    typesToHarvest.Add(harvestType);
-                }
-            }
-
-            if (typesToHarvest.Count > 0)
-            {
-                using var harvestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                harvestCts.CancelAfter(TimeSpan.FromMilliseconds(harvestCapMs));
-                using var gate = new SemaphoreSlim(4, 4);
-
-                _logger.LogDebug("Harvesting {Count} uncached RR types for namespace '{Domain}' within {BudgetMs}ms.",
-                    typesToHarvest.Count, rootDomain, harvestCapMs);
-
-                Task[] tasks = typesToHarvest.Select(async hType =>
-                {
-                    await gate.WaitAsync(harvestCts.Token);
-                    try
-                    {
-                        var localMetrics = new ResolutionMetrics();
-                        await ResolveSingleStepCoalescedAsync(
-                            rootDomain,
-                            hType,
-                            initialSpec.QClass,
-                            nsDepth: 0,
-                            useEdns,
-                            effectiveDnssecOk,
-                            checkingDisabled,
-                            perExchangeTimeout,
-                            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-                            localMetrics,
-                            harvestCts.Token);
-
-                        Interlocked.Add(ref metrics.HarvestNetworkQueries, localMetrics.NetworkQueries);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        // Harvest timeout/cancellation never fails the client's primary query.
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogDebug(ex, "Non-fatal namespace harvest error for ({Domain}, {QType}).",
-                            rootDomain, DnsTypes.FormatRecordType(hType));
-                    }
-                    finally
-                    {
-                        gate.Release();
-                    }
-                }).ToArray();
-
-                try
-                {
-                    await Task.WhenAll(tasks);
-                }
-                catch
-                {
-                    // Handled per task cleanly.
-                }
-
-                // Opportunistically harvest A/AAAA for any newly discovered in-namespace subdomains (e.g., ns1/mail under rootDomain).
-                if (!harvestCts.IsCancellationRequested)
-                {
-                    await HarvestDiscoveredSubdomainAddressesAsync(
-                        rootDomain,
-                        initialSpec.QClass,
-                        useEdns,
-                        effectiveDnssecOk,
-                        checkingDisabled,
-                        perExchangeTimeout,
-                        metrics,
-                        harvestCts.Token);
-                }
-            }
-        }
-
-        metrics.FlushHarvestQueries();
-        return EnrichMessageWithNamespaceRecords(rootDomain, initialSpec, baseMessage, clientDnssecOk);
-    }
-
-    /// <summary>
-    /// Discovers in-namespace subdomain hosts (such as <c>NS</c>/<c>MX</c> targets inside <paramref name="rootDomain"/>)
-    /// already cached for <paramref name="rootDomain"/> and harvests missing <c>A</c>/<c>AAAA</c> records for them.
-    /// </summary>
-    /// <param name="rootDomain">Normalized parent domain namespace.</param>
-    /// <param name="qclass">DNS class code.</param>
-    /// <param name="useEdns">Whether EDNS0 is enabled.</param>
-    /// <param name="effectiveDnssecOk">Internal DNSSEC query/cache flag.</param>
-    /// <param name="checkingDisabled">Whether <c>CD=1</c> is set.</param>
-    /// <param name="perExchangeTimeout">Per-exchange TCP timeout.</param>
-    /// <param name="metrics">Metrics accumulator.</param>
-    /// <param name="harvestToken">Sub-budget cancellation token.</param>
-    private async Task HarvestDiscoveredSubdomainAddressesAsync(
-        string rootDomain,
-        ushort qclass,
-        bool useEdns,
-        bool effectiveDnssecOk,
-        bool checkingDisabled,
-        TimeSpan perExchangeTimeout,
-        ResolutionMetrics metrics,
-        CancellationToken harvestToken)
-    {
-        List<DnsResourceRecord> cachedNamespace = _cache.GetNamespaceRecords(rootDomain, qclass, effectiveDnssecOk);
-        var subTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (DnsResourceRecord rr in cachedNamespace)
-        {
-            string? candidate = rr.ParsedData switch
-            {
-                DomainTargetRecordData dt => DnsNameUtil.NormalizeFqdn(dt.TargetDomain),
-                PrefDomainRecordData mx => DnsNameUtil.NormalizeFqdn(mx.TargetDomain),
-                SrvRecordData srv => DnsNameUtil.NormalizeFqdn(srv.Target),
-                _ => null
-            };
-
-            if (candidate is not null &&
-                DnsNameUtil.IsStrictSubdomain(candidate, rootDomain))
-            {
-                subTargets.Add(candidate);
-            }
-        }
-
-        if (subTargets.Count == 0) return;
-
-        var missingSubQueries = new List<(string Host, ushort Type)>();
-        foreach (string sub in subTargets.Take(4))
-        {
-            if (!_cache.TryGetEntry(sub, 1, qclass, effectiveDnssecOk, out _))
-            {
-                missingSubQueries.Add((sub, 1));
-            }
-            if (!_cache.TryGetEntry(sub, 28, qclass, effectiveDnssecOk, out _))
-            {
-                missingSubQueries.Add((sub, 28));
-            }
-        }
-
-        if (missingSubQueries.Count == 0) return;
-
-        using var gate = new SemaphoreSlim(4, 4);
-        Task[] tasks = missingSubQueries.Select(async item =>
-        {
-            await gate.WaitAsync(harvestToken);
-            try
-            {
-                var localMetrics = new ResolutionMetrics();
-                await ResolveSingleStepCoalescedAsync(
-                    item.Host,
-                    item.Type,
-                    qclass,
-                    nsDepth: 0,
-                    useEdns,
-                    effectiveDnssecOk,
-                    checkingDisabled,
-                    perExchangeTimeout,
-                    new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-                    localMetrics,
-                    harvestToken);
-                Interlocked.Add(ref metrics.HarvestNetworkQueries, localMetrics.NetworkQueries);
-            }
-            catch
-            {
-                // Best-effort subdomain harvest.
-            }
-            finally
-            {
-                gate.Release();
-            }
-        }).ToArray();
-
-        try { await Task.WhenAll(tasks); } catch { /* ignore */ }
-    }
-
-    /// <summary>
     /// Populates <see cref="DnsMessage.Authorities"/> (zone <c>NS</c> when appropriate) and <see cref="DnsMessage.Additionals"/>
-    /// with every unique live record cached inside the <paramref name="rootDomain"/> namespace.
+    /// with every unique live record already cached directly for <paramref name="rootDomain"/>.
     /// </summary>
-    /// <param name="rootDomain">Normalized queried namespace root domain.</param>
+    /// <param name="rootDomain">Normalized queried domain name.</param>
     /// <param name="initialSpec">Original client question specification.</param>
     /// <param name="msg">Validated primary response message.</param>
     /// <param name="clientDnssecOk">Whether DNSSEC records (<c>RRSIG</c>, etc.) should be included in the client response.</param>
@@ -1111,8 +1269,11 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         if (qtype != 255 && TryLookupCacheWithDname(qname, qtype, qclass, dnssecOk, out SingleFlightResult? cachedStep))
         {
             metrics.CacheHits++;
-            _logger.LogDebug("Cache HIT for ({QName}, {QType}, {QClass}, DO={DO}, Dnssec={Dnssec}) -> {Kind}.",
-                qname, DnsTypes.FormatRecordType(qtype), DnsTypes.FormatClass(qclass), dnssecOk,
+            LogCacheHit(
+                qname,
+                DnsTypes.FormatRecordType(qtype),
+                DnsTypes.FormatClass(qclass),
+                dnssecOk,
                 cachedStep!.Message.DnssecStatus,
                 cachedStep.Message.EffectiveResponseCode == 3 ? "NXDOMAIN" :
                 cachedStep.Message.Answers.Count > 0 ? "POSITIVE" : "NODATA");
@@ -1120,15 +1281,13 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         }
 
 #if DEBUG
-        _logger.LogTrace("Cache MISS for ({QName}, {QType}, {QClass}, DO={DO}) at nsDepth={NsDepth}.",
-            qname, DnsTypes.FormatRecordType(qtype), DnsTypes.FormatClass(qclass), dnssecOk, nsDepth);
+        LogCacheMiss(qname, DnsTypes.FormatRecordType(qtype), DnsTypes.FormatClass(qclass), dnssecOk, nsDepth);
 #endif
 
         // Bypass SingleFlight for ANY queries or nested NS lookups to avoid self-deadlock on cyclic NS dependencies.
         if (qtype == 255 || nsDepth > 0)
         {
-            _logger.LogDebug("Executing direct upstream lookup (bypassing SingleFlight) for ({QName}, {QType}, nsDepth={NsDepth}).",
-                qname, DnsTypes.FormatRecordType(qtype), nsDepth);
+            LogDirectLookupBypassSingleFlight(qname, DnsTypes.FormatRecordType(qtype), nsDepth);
 
             SingleFlightResult directResult = await ExecuteModeLookupAsync(
                 qname, qtype, qclass, nsDepth, useEdns, dnssecOk, perExchangeTimeout, activeNsResolutions, callerToken,
@@ -1157,13 +1316,11 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         if (!createdNew)
         {
             metrics.AnyCoalesced = true;
-            _logger.LogDebug("SingleFlight FOLLOWER coalesced onto active flight initiated by RequestId={LeaderRequestId} for ({QName}, {QType}, DO={DO}).",
-                entry.InitiatorRequestId, qname, DnsTypes.FormatRecordType(qtype), dnssecOk);
+            LogSingleFlightFollower(entry.InitiatorRequestId, qname, DnsTypes.FormatRecordType(qtype), dnssecOk);
         }
         else
         {
-            _logger.LogDebug("SingleFlight LEADER initiated for ({QName}, {QType}, DO={DO}).",
-                qname, DnsTypes.FormatRecordType(qtype), dnssecOk);
+            LogSingleFlightLeader(qname, DnsTypes.FormatRecordType(qtype), dnssecOk);
         }
 
         SingleFlightResult sharedResult = await entry.LazyTask.Value.WaitAsync(callerToken);
@@ -1431,15 +1588,19 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
         if (acceptedResponse is null || respondingServer is null)
         {
-            _logger.LogError(lastErr, "All {Count} predefined upstream DNS servers failed resolving '{QName}'.",
-                orderedUpstreams.Count, qname);
+            LogAllPredefinedUpstreamsFailed(orderedUpstreams.Count, qname, lastErr?.Message ?? "no response");
             throw lastErr ?? new IOException($"All predefined upstream DNS servers failed resolving '{qname}'.");
         }
 
         uint finalRcode = acceptedResponse.EffectiveResponseCode;
-        _logger.LogDebug("Predefined upstream {Server} answered '{QName}' {QType}: RCode={RCode}, AN={An}, NS={Ns}, AR={Ar}",
-            respondingServer, qname, DnsTypes.FormatRecordType(qtype), DnsTypes.FormatRCode(finalRcode),
-            acceptedResponse.Answers.Count, acceptedResponse.Authorities.Count, acceptedResponse.Additionals.Count);
+        LogPredefinedUpstreamAnswered(
+            respondingServer,
+            qname,
+            DnsTypes.FormatRecordType(qtype),
+            DnsTypes.FormatRCode(finalRcode),
+            acceptedResponse.Answers.Count,
+            acceptedResponse.Authorities.Count,
+            acceptedResponse.Additionals.Count);
 
         // Validate DNSSEC chain anchored at IANA Root KSKs when enabled and not bypassed.
         DnssecStatus dnssecStatus = DnssecStatus.Indeterminate;
@@ -1455,8 +1616,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
             if (dnssecStatus == DnssecStatus.Bogus)
             {
-                _logger.LogWarning("DNSSEC validation returned Bogus for predefined upstream answer ({QName}, {QType}); skipping cache store.",
-                    qname, DnsTypes.FormatRecordType(qtype));
+                LogPredefinedDnssecBogus(qname, DnsTypes.FormatRecordType(qtype));
                 return new SingleFlightResult(acceptedResponse, networkQueries, respondingServer, ".");
             }
         }
@@ -1622,8 +1782,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
         // RFC 4035 §3.1.4.1: DS records reside in the parent zone, so start from parent cut when qtype == 43.
         (string zoneCut, List<NsTarget> zoneServers) = FindClosestDelegation(qname, qtype);
-        _logger.LogDebug("Starting iterative resolution for '{QName}' {QType} from closest zone cut '{ZoneCut}' ({NsCount} servers, nsDepth={NsDepth}).",
-            qname, DnsTypes.FormatRecordType(qtype), zoneCut, zoneServers.Count, nsDepth);
+        LogIterativeStarting(qname, DnsTypes.FormatRecordType(qtype), zoneCut, zoneServers.Count, nsDepth);
 
         for (int hop = 0; hop < MaxDelegationHops; hop++)
         {
@@ -1641,7 +1800,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
             if (candidateEndPoints.Count == 0)
             {
-                _logger.LogError("No usable/reachable nameserver IPs for zone '{ZoneCut}' while resolving '{QName}'.", zoneCut, qname);
+                LogNoReachableZoneIps(zoneCut, qname);
                 throw new IOException($"No reachable nameserver IPs for zone '{zoneCut}' while resolving '{qname}'.");
             }
 
@@ -1663,8 +1822,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             // Fall back to resolving previously skipped glueless NS hostnames if all initial IPs failed.
             if (acceptedResponse is null && hasUncachedNsNames && nsDepth < MaxNsResolutionDepth)
             {
-                _logger.LogWarning("All {Count} initial endpoints failed for zone '{ZoneCut}'; resolving remaining glueless NS hostnames...",
-                    candidateEndPoints.Count, zoneCut);
+                LogFallingBackToGluelessNs(candidateEndPoints.Count, zoneCut);
 
                 (List<IPEndPoint> fallbackEndPoints, _) = await ResolveZoneEndPointsAsync(
                     zoneCut,
@@ -1697,16 +1855,16 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
             if (acceptedResponse is null || respondingServer is null)
             {
-                _logger.LogError(lastErr, "All candidate nameservers for zone '{ZoneCut}' failed resolving '{QName}'.",
-                    zoneCut, qname);
+                LogAllZoneServersFailed(zoneCut, qname, lastErr?.Message ?? "no response");
                 throw lastErr ?? new IOException($"All nameservers for zone '{zoneCut}' failed resolving '{qname}'.");
             }
 
             uint finalRcode = acceptedResponse.EffectiveResponseCode;
 
-            _logger.LogDebug(
-                "Accepted response from {Server} (Zone='{ZoneCut}'): RCode={RCode}, AA={AA}, AN={An}, NS={Ns}, AR={Ar}",
-                respondingServer, zoneCut, DnsTypes.FormatRCode(finalRcode),
+            LogIterativeResponseAccepted(
+                respondingServer,
+                zoneCut,
+                DnsTypes.FormatRCode(finalRcode),
                 acceptedResponse.Header.AuthoritativeAnswer,
                 acceptedResponse.Answers.Count,
                 acceptedResponse.Authorities.Count,
@@ -1721,8 +1879,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 !hasAuthoritativeSoa &&
                 TryExtractReferral(acceptedResponse, zoneCut, qname, qtype, out string? nextZoneCut, out List<NsTarget>? nextServers))
             {
-                _logger.LogDebug("Referral followed: '{OldCut}' -> '{NewCut}' ({NsCount} servers).",
-                    zoneCut, nextZoneCut, nextServers!.Count);
+                LogReferralFollowed(zoneCut, nextZoneCut, nextServers!.Count);
 
                 _cache.StoreDelegation(nextZoneCut!, nextServers);
                 zoneCut = nextZoneCut!;
@@ -1744,8 +1901,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
                 if (dnssecStatus == DnssecStatus.Bogus)
                 {
-                    _logger.LogWarning("DNSSEC validation returned Bogus for authoritative response ({QName}, {QType}, Zone='{ZoneCut}'); skipping cache store.",
-                        qname, DnsTypes.FormatRecordType(qtype), zoneCut);
+                    LogIterativeDnssecBogus(qname, DnsTypes.FormatRecordType(qtype), zoneCut);
                     return new SingleFlightResult(acceptedResponse, totalNetworkQueries, respondingServer, zoneCut);
                 }
             }
@@ -1797,7 +1953,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             return new SingleFlightResult(acceptedResponse, totalNetworkQueries, respondingServer, zoneCut);
         }
 
-        _logger.LogError("Exceeded maximum delegation hops ({MaxHops}) resolving '{QName}'.", MaxDelegationHops, qname);
+        LogExceededDelegationHops(MaxDelegationHops, qname);
         throw new InvalidDataException($"Exceeded maximum delegation hops ({MaxDelegationHops}) resolving '{qname}'.");
     }
 
@@ -1927,9 +2083,18 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                     qr.Message.Answers.Count == 0 &&
                     !hasReferral)
                 {
+                    // Accept non-AA empty-answer DS responses carrying parent-zone DNSSEC denial proofs (NSEC/NSEC3/NS)
+                    // rather than rejecting them as lame when TryExtractReferral blocked descending into child QNAME.
+                    bool hasDsAuthorityProof = wireSpec.QType == 43 &&
+                                               qr.Message.Authorities.Any(a => a.Type is 43 or 47 or 50 or 2);
+                    if (hasDsAuthorityProof)
+                    {
+                        return (true, null);
+                    }
+
                     if (hasSoa && isLast)
                     {
-                        _logger.LogWarning("Accepting last-resort non-AA SOA response from {UpstreamEndPoint} for '{QName}'.", ep, wireSpec.DomainName);
+                        LogAcceptedLastResortNonAaSoa(ep, wireSpec.DomainName);
                         return (true, null);
                     }
 
@@ -2041,8 +2206,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
-            _logger.LogDebug("Upstream {PrimaryEp} exceeded {HedgeDelayMs}ms for '{QName}' (Zone='{ZoneCut}'); hedging to {HedgeEp}.",
-                primaryEp, (int)_options.UpstreamHedgingDelay.TotalMilliseconds, wireSpec.DomainName, zoneCutLabel, hedgeEp);
+            LogHedgingTriggered(primaryEp, (int)_options.UpstreamHedgingDelay.TotalMilliseconds, wireSpec.DomainName, zoneCutLabel, hedgeEp);
 
             Task<EndpointAttemptResult> hedgeTask = QueryOneEndpointAsync(
                 hedgeEp, zoneCutLabel, wireSpec, recursionDesired, useEdns, dnssecOk, checkingDisabled,
@@ -2139,8 +2303,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         long startTicks = Environment.TickCount64;
         try
         {
-            _logger.LogDebug("Querying {UpstreamEndPoint} (Zone='{ZoneCut}') for '{QName}' {QType} (RD={RD}, EDNS={Edns}, DO={DO}, CD={CD}).",
-                ep, zoneCutLabel, wireSpec.DomainName, DnsTypes.FormatRecordType(wireSpec.QType), recursionDesired, useEdns, dnssecOk, checkingDisabled);
+            LogQueryingEndpoint(ep, zoneCutLabel, wireSpec.DomainName, DnsTypes.FormatRecordType(wireSpec.QType), recursionDesired, useEdns, dnssecOk, checkingDisabled);
 
             onSent();
 
@@ -2157,8 +2320,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             (bool valid, Exception? validationErr) = validateResponse(queryResult, ep, isLastCandidate);
             if (!valid)
             {
-                _logger.LogWarning("Nameserver {UpstreamEndPoint} (Zone='{ZoneCut}') response rejected for '{QName}': {Reason}",
-                    ep, zoneCutLabel, wireSpec.DomainName, validationErr?.Message ?? "invalid");
+                LogUpstreamResponseRejected(ep, zoneCutLabel, wireSpec.DomainName, validationErr?.Message ?? "invalid");
                 return new EndpointAttemptResult(null, ep, validationErr);
             }
 
@@ -2300,8 +2462,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         {
             if (authorities.Any(a => a.Type == 6))
             {
-                _logger.LogWarning("Rejected out-of-bailiwick SOA in negative response for '{QName}' from zone '{ZoneCut}'.",
-                    qname, answeringZoneCut);
+                LogRejectedOutOfBailiwickSoa(qname, answeringZoneCut);
             }
             return;
         }
@@ -2379,7 +2540,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
                 if (res.Message.EffectiveResponseCode == 3)
                 {
-                    _logger.LogDebug("RFC 9156 prewarm stopped at '{Ancestor}' due to NXDOMAIN.", ancestor);
+                    LogPrewarmStoppedNxDomain(ancestor);
                     break;
                 }
 
@@ -2388,7 +2549,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                     res.Message.Answers.Count == 0 &&
                     res.Message.Authorities.Any(a => a.Type == 6))
                 {
-                    _logger.LogDebug("RFC 9156 prewarm reached authoritative zone boundary at '{Ancestor}' (NODATA).", ancestor);
+                    LogPrewarmReachedBoundary(ancestor);
                     break;
                 }
             }
@@ -2398,7 +2559,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "Non-fatal ancestor prewarm failure for '{Ancestor}'; continuing full QNAME resolution.", ancestor);
+                LogPrewarmNonFatalFailure(ancestor, ex.Message);
                 break;
             }
             finally
@@ -2807,15 +2968,14 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
         if (needMoreAddresses && uncachedNsNames.Count > 0 && nsDepth < MaxNsResolutionDepth)
         {
-            _logger.LogDebug("Resolving glueless NS hostnames for zone '{ZoneCut}' (nsDepth={NsDepth}, UncachedCount={Count}, Force={Force}).",
-                zoneCut, nsDepth, uncachedNsNames.Count, forceResolveUncached);
+            LogResolvingGluelessNs(zoneCut, nsDepth, uncachedNsNames.Count, forceResolveUncached);
 
             int newlyAddedIps = 0;
             foreach (string nsHost in uncachedNsNames.Take(6))
             {
                 if (!activeNsResolutions.Add(nsHost))
                 {
-                    _logger.LogDebug("Skipping cyclic NS resolution for '{NsHost}'.", nsHost);
+                    LogSkippingCyclicNs(nsHost);
                     continue;
                 }
 
@@ -2869,8 +3029,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 }
                 catch (Exception ex) when (ex is TimeoutException or IOException or SocketException or InvalidDataException)
                 {
-                    _logger.LogWarning(ex, "Failed resolving glueless nameserver '{NsHost}' for zone '{ZoneCut}': {Message}",
-                        nsHost, zoneCut, ex.Message);
+                    LogGluelessNsFailed(nsHost, zoneCut, ex.GetType().Name, ex.Message);
                 }
                 finally
                 {
@@ -2906,7 +3065,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         if (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) ||
             ip.Equals(IPAddress.Broadcast) || ip.Equals(IPAddress.IPv6None))
         {
-            _logger.LogWarning("Rejected unspecified/broadcast nameserver IP {Ip}.", rawIp);
+            LogRejectedUnspecifiedNsIp(rawIp);
             return false;
         }
 
@@ -2914,13 +3073,13 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             (ip.Equals(_selfBindIp) ||
              ((_selfBindIp.Equals(IPAddress.Any) || _selfBindIp.Equals(IPAddress.IPv6Any)) && IPAddress.IsLoopback(ip))))
         {
-            _logger.LogWarning("Rejected self-referential nameserver endpoint {Ip}:{Port}.", rawIp, port);
+            LogRejectedSelfNsEndpoint(rawIp, port);
             return false;
         }
 
         if (IPAddress.IsLoopback(ip) && !_options.AllowLoopbackNameserverIps)
         {
-            _logger.LogWarning("Rejected loopback nameserver glue IP {Ip}.", rawIp);
+            LogRejectedLoopbackNsIp(rawIp);
             return false;
         }
 
@@ -2929,7 +3088,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
             byte[] b = ip.GetAddressBytes();
             if (b[0] == 0 || (b[0] == 169 && b[1] == 254) || b[0] >= 224)
             {
-                _logger.LogWarning("Rejected non-routable/multicast IPv4 nameserver IP {Ip}.", rawIp);
+                LogRejectedNonRoutableIpv4Ns(rawIp);
                 return false;
             }
 
@@ -2941,7 +3100,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                                  (b[0] == 100 && b[1] >= 64 && b[1] <= 127);
                 if (isPrivate)
                 {
-                    _logger.LogWarning("Rejected private RFC1918/CGNAT nameserver IP {Ip}.", rawIp);
+                    LogRejectedPrivateIpv4Ns(rawIp);
                     return false;
                 }
             }
@@ -2950,7 +3109,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         {
             if (ip.IsIPv6Multicast || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal)
             {
-                _logger.LogWarning("Rejected multicast/link-local IPv6 nameserver IP {Ip}.", rawIp);
+                LogRejectedMulticastLinkLocalIpv6Ns(rawIp);
                 return false;
             }
 
@@ -2959,7 +3118,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
                 byte first = ip.GetAddressBytes()[0];
                 if ((first & 0xFE) == 0xFC)
                 {
-                    _logger.LogWarning("Rejected IPv6 ULA nameserver IP {Ip}.", rawIp);
+                    LogRejectedIpv6UlaNs(rawIp);
                     return false;
                 }
             }
@@ -2978,8 +3137,7 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
     {
         _unreachableBackoffUntil[ep] = Environment.TickCount64 + (long)_options.EndpointBackoffDuration.TotalMilliseconds;
         _endpointRttMs[ep] = 5000.0;
-        _logger.LogWarning(ex, "Marking nameserver {EndPoint} unreachable for {BackoffSeconds}s due to {ErrorType}: {Message}",
-            ep, _options.EndpointBackoffDuration.TotalSeconds, ex.GetType().Name, ex.Message);
+        LogMarkedEndpointUnreachable(ep, Math.Round(_options.EndpointBackoffDuration.TotalSeconds, 1), ex.GetType().Name, ex.Message);
     }
 
     /// <summary>
@@ -3244,9 +3402,6 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
         /// <summary>Cumulative upstream TCP queries triggered for this resolution.</summary>
         public int NetworkQueries;
 
-        /// <summary>Accumulated upstream TCP queries triggered during parallel namespace harvesting.</summary>
-        public int HarvestNetworkQueries;
-
         /// <summary>Count of cache hits consumed across chase hops.</summary>
         public int CacheHits;
 
@@ -3258,12 +3413,5 @@ internal sealed class DnsRecursiveResolver : IDnsRecursiveResolver
 
         /// <summary>Optional diagnostic step trace list.</summary>
         public List<string> TraceSteps { get; } = new();
-
-        /// <summary>Fold accumulated parallel namespace harvest query counts into <see cref="NetworkQueries"/>.</summary>
-        public void FlushHarvestQueries()
-        {
-            int harvested = Interlocked.Exchange(ref HarvestNetworkQueries, 0);
-            NetworkQueries += harvested;
-        }
     }
 }

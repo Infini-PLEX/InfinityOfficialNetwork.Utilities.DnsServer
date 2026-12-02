@@ -65,6 +65,21 @@ internal interface IDnsRecursiveResolver
         CancellationToken cancellationToken);
 
     /// <summary>
+    /// Scrapes all uncached configured queryable RR types for a single exact domain over TCP-only without recursing
+    /// into subdomains or chasing alias/nameserver targets, populating the cache with proper TTLs and DNSSEC status.
+    /// </summary>
+    /// <param name="domainName">Normalized target domain name to scrape.</param>
+    /// <param name="qclass">16-bit DNS class code (typically <c>1</c> = IN).</param>
+    /// <param name="dnssecOk">Effective DNSSEC partition flag.</param>
+    /// <param name="cancellationToken">Scrubber shutdown cancellation token.</param>
+    /// <returns>A task representing completion of the non-recursive domain scrape.</returns>
+    Task ScrapeDomainAllTypesAsync(
+        string domainName,
+        ushort qclass,
+        bool dnssecOk,
+        CancellationToken cancellationToken);
+
+    /// <summary>
     /// Returns the number of upstream nameserver IP endpoints currently penalized in active unreachable backoff.
     /// </summary>
     /// <returns>Count of active backed-off endpoints after pruning expired backoff entries.</returns>

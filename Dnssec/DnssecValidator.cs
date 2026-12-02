@@ -14,7 +14,8 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Dnssec;
 
 /// <summary>
 /// Full top-down DNSSEC validator verifying <c>DS</c>/<c>DNSKEY</c> chains anchored at IANA Root KSKs,
-/// <c>RRSIG</c> signatures (including wildcard synthesis), and <c>NSEC</c>/<c>NSEC3</c> authenticated denial of existence.
+/// <c>RRSIG</c> signatures (including wildcard synthesis and RFC 4035 wildcard non-existence proofs),
+/// and <c>NSEC</c>/<c>NSEC3</c> authenticated denial of existence.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -22,11 +23,12 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Dnssec;
 /// using built-in .NET 10 cryptography without OS certificate installation.
 /// </para>
 /// <para>
-/// <b>Contract:</b> Thread-safe with SingleFlight-coalesced zone-trust caching and atomic compare-and-remove expiry.
-/// Emits structured validation diagnostics under the active request or internal scrubber log scope.
+/// <b>Contract:</b> Thread-safe with SingleFlight-coalesced zone-trust caching, deadlock-free <c>DS</c> denial
+/// validation against parent zone keys, and atomic compare-and-remove expiry. Emits compile-time source-generated
+/// structured diagnostics via <see cref="LoggerMessageAttribute"/> under the active request or internal scope.
 /// </para>
 /// </remarks>
-internal sealed class DnssecValidator : IDnssecValidator
+internal sealed partial class DnssecValidator : IDnssecValidator
 {
     private const ushort MaxNsec3Iterations = 150; // RFC 9276 / operational CPU-DoS ceiling
 
@@ -46,6 +48,110 @@ internal sealed class DnssecValidator : IDnssecValidator
         _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
+
+    /// <summary>Logs DNSSEC validation failure caused by a missing RRSIG in a signed zone.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC validation failed (Bogus): missing RRSIG for ({Owner}, {RecordType}) under {Status} zone '{Zone}'.")]
+    private partial void LogMissingRrsig(string owner, string recordType, DnssecStatus status, string zone);
+
+    /// <summary>Logs successful verification of a wildcard-synthesized RRSet signature and its non-existence proof.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Verified wildcard-synthesized RRSet signature for '{Owner}' (RRSIG.Labels={Labels}, WildcardSource='{WildcardSource}').")]
+    private partial void LogWildcardSignatureVerified(string owner, byte labels, string wildcardSource);
+
+    /// <summary>Logs DNSSEC failure when a wildcard-synthesized answer lacks a valid NSEC/NSEC3 non-existence proof.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC validation failed (Bogus): wildcard synthesis NSEC/NSEC3 proof missing or invalid for '{Owner}' under zone '{Zone}'.")]
+    private partial void LogWildcardProofFailed(string owner, string zone);
+
+    /// <summary>Logs completion of DNSSEC validation for a positive response.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "DNSSEC positive validation completed for '{QName}' {QType} => {Status}.")]
+    private partial void LogPositiveValidationCompleted(string qname, string qtype, DnssecStatus status);
+
+    /// <summary>Logs negative validation failure when zone chain trust failed.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC negative validation failed (Bogus): chain trust for zone '{Zone}' is {Status}.")]
+    private partial void LogNegativeChainTrustFailed(string zone, DnssecStatus status);
+
+    /// <summary>Logs negative validation failure when SOA RRSIG verification failed.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for '{Zone}'.")]
+    private partial void LogNegativeSoaSigFailed(string zone);
+
+    /// <summary>Logs negative validation failure when neither NSEC nor NSEC3 records were provided in a signed zone.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC negative validation failed (Bogus): no NSEC or NSEC3 proof present for signed zone '{Zone}'.")]
+    private partial void LogNegativeNoProofPresent(string zone);
+
+    /// <summary>Logs RRSIG verification failure on an Authority NSEC RRSet.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC NSEC signature verification failed for '{Owner}' in zone '{Zone}'.")]
+    private partial void LogNsecSigFailed(string owner, string zone);
+
+    /// <summary>Logs failure when signed NSEC records fail to prove NXDOMAIN or NODATA.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC NSEC denial proof did not cover ({QName}, {QType}, NxDomain={IsNxDomain}) in zone '{Zone}'.")]
+    private partial void LogNsecCoverageFailed(string qname, string qtype, bool isNxDomain, string zone);
+
+    /// <summary>Logs RRSIG verification failure on an Authority NSEC3 RRSet.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC NSEC3 signature verification failed for '{Owner}' in zone '{Zone}'.")]
+    private partial void LogNsec3SigFailed(string owner, string zone);
+
+    /// <summary>Logs failure when signed NSEC3 records fail to prove NXDOMAIN or NODATA.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC NSEC3 denial proof failed for ({QName}, {QType}, NxDomain={IsNxDomain}) in zone '{Zone}'.")]
+    private partial void LogNsec3CoverageFailed(string qname, string qtype, bool isNxDomain, string zone);
+
+    /// <summary>Logs rejection of an RRSIG whose Signer field is not an ancestor of the RRSet owner.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Rejected RRSIG for '{Owner}' with non-ancestor Signer '{Signer}'.")]
+    private partial void LogNonAncestorSigner(string owner, string signer);
+
+    /// <summary>Logs failure when no candidate RRSIG cryptographically verifies an RRSet.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC verification failed (Bogus): no valid RRSIG verified for ({Owner}, {RecordType}).")]
+    private partial void LogNoValidRrsig(string owner, string recordType);
+
+    /// <summary>Logs root trust anchor bootstrap failure when root DNSKEYs or RRSIGs are missing.</summary>
+    [LoggerMessage(Level = LogLevel.Error, Message = "DNSSEC root DNSKEY bootstrap failed: root returned Keys={KeyCount}, RRSIGs={SigCount}.")]
+    private partial void LogRootBootstrapEmpty(int keyCount, int sigCount);
+
+    /// <summary>Logs root trust anchor bootstrap failure when no root DNSKEY matches hardcoded IANA KSK DS hashes.</summary>
+    [LoggerMessage(Level = LogLevel.Error, Message = "DNSSEC root DNSKEY bootstrap failed: no root DNSKEY matched IANA KSK trust anchors (20326/38696).")]
+    private partial void LogRootAnchorMismatch();
+
+    /// <summary>Logs root trust anchor bootstrap failure when self-signing root DNSKEY RRSIG verification fails.</summary>
+    [LoggerMessage(Level = LogLevel.Error, Message = "DNSSEC root DNSKEY RRSet failed cryptographic RRSIG verification.")]
+    private partial void LogRootDnskeyRrsigFailed();
+
+    /// <summary>Logs successful root zone DNSKEY validation and caching against hardcoded IANA trust anchors.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Validated IANA Root Zone DNSKEY trust chain ({KeyCount} keys, TTL={Ttl}s).")]
+    private partial void LogRootTrustValidated(int keyCount, uint ttl);
+
+    /// <summary>Logs RRSIG verification failure on a child zone DS RRSet.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC DS RRSIG verification failed for child zone '{ChildZone}' under '{ParentZone}'.")]
+    private partial void LogChildDsSigFailed(string childZone, string parentZone);
+
+    /// <summary>Logs missing child DNSKEY/RRSIG when parent publishes DS records.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC child zone '{ChildZone}' has DS in parent but missing DNSKEY/RRSIG.")]
+    private partial void LogChildMissingDnskey(string childZone);
+
+    /// <summary>Logs failure when no child DNSKEY digest matches any parent DS record.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC DS digest mismatch for child zone '{ChildZone}' (none of {KeyCount} DNSKEYs matched {DsCount} DS).")]
+    private partial void LogChildDsDigestMismatch(string childZone, int keyCount, int dsCount);
+
+    /// <summary>Logs failure when child DNSKEY RRSet RRSIG verification fails against SEP keys.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC child DNSKEY RRSet RRSIG verification failed for zone '{ChildZone}'.")]
+    private partial void LogChildDnskeySigFailed(string childZone);
+
+    /// <summary>Logs successful child DS-to-DNSKEY chain verification.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "DNSSEC DS->DNSKEY trust verified for zone '{ChildZone}' ({KeyCount} keys, TTL={Ttl}s).")]
+    private partial void LogChildTrustVerified(string childZone, int keyCount, uint ttl);
+
+    /// <summary>Logs verified transition to Insecure at an unsigned delegation boundary.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "DNSSEC verified unsigned delegation (Insecure) at '{ChildZone}' via parent '{ParentZone}'.")]
+    private partial void LogUnsignedDelegationVerified(string childZone, string parentZone);
+
+    /// <summary>Logs verified intra-zone CNAME/DNAME alias on a DS check inside a signed parent zone.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "DNSSEC verified intra-zone CNAME/DNAME alias at '{ChildName}' under signed parent '{ParentZone}'.")]
+    private partial void LogIntraZoneAliasVerified(string childName, string parentZone);
+
+    /// <summary>Logs failure when neither DS, intra-zone alias, nor valid denial-of-existence verified for a child zone.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC DS denial proof failed for '{ChildZone}' under signed parent '{ParentZone}'.")]
+    private partial void LogChildDsDenialFailed(string childZone, string parentZone);
+
+    /// <summary>Logs rejection of an RRSIG outside its inception/expiration validity window.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "RRSIG expired or not yet valid (KeyTag={KeyTag}, Signer={Signer}).")]
+    private partial void LogRrsigTimestampInvalid(ushort keyTag, string signer);
 
     /// <summary>
     /// Removes expired zone trust states from the internal validator cache using atomic compare-and-remove.
@@ -69,7 +175,8 @@ internal sealed class DnssecValidator : IDnssecValidator
     }
 
     /// <summary>
-    /// Validates all answer/authority RRSets or negative denial proofs in <paramref name="message"/> from root trust anchors.
+    /// Validates all answer/authority RRSets (including wildcard non-existence proofs) or negative denial proofs
+    /// in <paramref name="message"/> starting from IANA Root Zone trust anchors.
     /// </summary>
     /// <param name="originalSpec">Original client question specification.</param>
     /// <param name="message">Resolved DNS message to validate.</param>
@@ -136,33 +243,50 @@ internal sealed class DnssecValidator : IDnssecValidator
                         continue;
                     }
 
-                    _logger.LogWarning("DNSSEC validation failed (Bogus): missing RRSIG for ({Owner}, {Type}) under {Status} zone '{Zone}'.",
-                        owner, DnsTypes.FormatRecordType(rrType), chainTrust.Status, chainTrust.ZoneName);
+                    LogMissingRrsig(owner, DnsTypes.FormatRecordType(rrType), chainTrust.Status, chainTrust.ZoneName);
                     return DnssecStatus.Bogus;
                 }
 
                 // Verify at least one covering RRSIG against its Signer zone's trusted DNSKEYs.
-                (DnssecStatus sigStatus, bool validatedWithSupportedAlg) = await VerifyRrSetWithSigsAsync(
-                    rrSet,
-                    matchingSigs,
-                    nowUnix,
-                    fetchRecordAsync,
-                    cancellationToken);
+                (DnssecStatus sigStatus, bool validatedWithSupportedAlg, string? verifiedSigner, RrsigRecordData? verifiedSig) =
+                    await VerifyRrSetWithSigsAsync(
+                        rrSet,
+                        matchingSigs,
+                        nowUnix,
+                        fetchRecordAsync,
+                        cancellationToken);
 
                 if (sigStatus == DnssecStatus.Bogus)
                 {
                     return DnssecStatus.Bogus;
                 }
 
-                if (sigStatus == DnssecStatus.Secure && validatedWithSupportedAlg)
+                if (sigStatus == DnssecStatus.Secure && validatedWithSupportedAlg && verifiedSig is not null && verifiedSigner is not null)
                 {
-                    // Also check wildcard non-existence NSEC/NSEC3 proof when RRSIG indicates wildcard synthesis.
-                    byte firstLabels = ((RrsigRecordData)matchingSigs[0].ParsedData!).Header18[3];
+                    // When RRSIG.Labels < owner wire label count, verify wildcard non-existence proof per RFC 4035 §5.3.4 / §5.4.
+                    byte sigLabels = verifiedSig.Header18[3];
                     byte[][] ownerWireLabels = DnsNameUtil.ParseWireLabels(owner);
-                    if (firstLabels < ownerWireLabels.Length)
+                    if (sigLabels < ownerWireLabels.Length)
                     {
-                        _logger.LogDebug("Verified wildcard-synthesized RRSet signature for '{Owner}' (RRSIG.Labels={Labels}).",
-                            owner, firstLabels);
+                        DnssecStatus wcStatus = await VerifyWildcardNonExistenceProofAsync(
+                            owner,
+                            verifiedSigner,
+                            sigLabels,
+                            ownerWireLabels.Length,
+                            message.Authorities,
+                            nowUnix,
+                            fetchRecordAsync,
+                            cancellationToken);
+
+                        if (wcStatus == DnssecStatus.Bogus)
+                        {
+                            return DnssecStatus.Bogus;
+                        }
+                        if (wcStatus == DnssecStatus.Insecure)
+                        {
+                            anyInsecure = true;
+                            continue;
+                        }
                     }
 
                     anySecure = true;
@@ -199,8 +323,7 @@ internal sealed class DnssecValidator : IDnssecValidator
                 }
             }
 
-            _logger.LogDebug("DNSSEC positive validation completed for '{QName}' {QType} => {Status}.",
-                qname, DnsTypes.FormatRecordType(originalSpec.QType), finalPositiveStatus);
+            LogPositiveValidationCompleted(qname, DnsTypes.FormatRecordType(originalSpec.QType), finalPositiveStatus);
             return finalPositiveStatus;
         }
 
@@ -213,6 +336,178 @@ internal sealed class DnssecValidator : IDnssecValidator
             nowUnix,
             fetchRecordAsync,
             cancellationToken);
+    }
+
+    /// <summary>
+    /// Verifies that a wildcard-synthesized RRSet (<c>RRSIG.Labels &lt; ownerLabels</c>) is backed by valid signed
+    /// <c>NSEC</c> or <c>NSEC3</c> records proving that neither <paramref name="owner"/> nor any closer match than
+    /// the wildcard source exists (RFC 4035 §5.3.4, RFC 5155 §7.2.6).
+    /// </summary>
+    /// <param name="owner">Expanded owner FQDN of the signed RRSet.</param>
+    /// <param name="signerZone">Trusted signer zone apex.</param>
+    /// <param name="sigLabels">Label count recorded in <c>RRSIG.Header18[3]</c>.</param>
+    /// <param name="ownerLabelCount">Wire label count of <paramref name="owner"/>.</param>
+    /// <param name="authorities">Authority section containing NSEC/NSEC3 records.</param>
+    /// <param name="nowUnix">Current UTC Unix timestamp in seconds.</param>
+    /// <param name="fetchRecordAsync">Non-validating zone-trust fetcher.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns><see cref="DnssecStatus.Secure"/> if verified; <see cref="DnssecStatus.Insecure"/> if signer is insecure; <see cref="DnssecStatus.Bogus"/> otherwise.</returns>
+    private async Task<DnssecStatus> VerifyWildcardNonExistenceProofAsync(
+        string owner,
+        string signerZone,
+        byte sigLabels,
+        int ownerLabelCount,
+        IReadOnlyList<DnsResourceRecord> authorities,
+        long nowUnix,
+        DnssecRecordFetchAsync fetchRecordAsync,
+        CancellationToken cancellationToken)
+    {
+        // Reconstruct the wildcard parent by walking (ownerLabelCount - sigLabels) labels upward.
+        string? wildcardParent = owner;
+        int steps = ownerLabelCount - sigLabels;
+        for (int i = 0; i < steps && wildcardParent is not null; i++)
+        {
+            wildcardParent = DnsNameUtil.GetParentDomain(wildcardParent);
+        }
+
+        wildcardParent ??= ".";
+        string wildcardSource = wildcardParent == "." ? "*" : $"*.{wildcardParent}";
+
+        // If the query literally targeted the wildcard domain name itself (e.g. "*.example.com"), no expansion occurred.
+        if (string.Equals(owner, wildcardSource, StringComparison.Ordinal))
+        {
+            return DnssecStatus.Secure;
+        }
+
+        ZoneTrustEntry signerTrust = await EstablishChainTrustForZoneCutAsync(signerZone, fetchRecordAsync, cancellationToken);
+        if (signerTrust.Status == DnssecStatus.Insecure)
+        {
+            return DnssecStatus.Insecure;
+        }
+        if (signerTrust.Status != DnssecStatus.Secure)
+        {
+            LogWildcardProofFailed(owner, signerZone);
+            return DnssecStatus.Bogus;
+        }
+
+        List<DnsResourceRecord> nsecRecords = authorities.Where(a => a.Type == 47 && a.ParsedData is NsecRecordData).ToList();
+        List<DnsResourceRecord> nsec3Records = authorities.Where(a => a.Type == 50 && a.ParsedData is Nsec3RecordData).ToList();
+
+        if (nsecRecords.Count > 0)
+        {
+            foreach (var group in nsecRecords.GroupBy(r => DnsNameUtil.NormalizeFqdn(r.Name)))
+            {
+                List<DnsResourceRecord> nsecSigs = authorities
+                    .Where(r => r.Type == 46 &&
+                                DnsNameUtil.NormalizeFqdn(r.Name) == group.Key &&
+                                r.ParsedData is RrsigRecordData sig &&
+                                BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == 47)
+                    .ToList();
+
+                if (!VerifyRrSetWithTrustedKeys(group.ToList(), nsecSigs, signerTrust.ZoneName, signerTrust.Dnskeys, nowUnix))
+                {
+                    LogNsecSigFailed(group.Key, signerTrust.ZoneName);
+                    return DnssecStatus.Bogus;
+                }
+            }
+
+            // Prove owner itself does not exist and no closer ENT exists strictly below wildcardParent.
+            bool ownerCovered = false;
+            foreach (DnsResourceRecord rr in nsecRecords)
+            {
+                if (DnsNameUtil.NormalizeFqdn(rr.Name) == owner)
+                {
+                    LogWildcardProofFailed(owner, signerTrust.ZoneName);
+                    return DnssecStatus.Bogus;
+                }
+
+                var nsec = (NsecRecordData)rr.ParsedData!;
+                if (DnssecCanonicalizer.NsecCoversName(rr.Name, nsec.NextDomain, owner))
+                {
+                    ownerCovered = true;
+                }
+
+                // Ensure no NSEC record proves an intermediate empty-non-terminal strictly between owner and wildcardParent.
+                string? intermediate = DnsNameUtil.GetParentDomain(owner);
+                while (intermediate is not null && DnsNameUtil.IsStrictSubdomain(intermediate, wildcardParent))
+                {
+                    if (DnsNameUtil.NormalizeFqdn(rr.Name) == intermediate ||
+                        (DnssecCanonicalizer.NsecCoversName(rr.Name, nsec.NextDomain, intermediate) &&
+                         DnsNameUtil.IsStrictSubdomain(nsec.NextDomain, intermediate)))
+                    {
+                        LogWildcardProofFailed(owner, signerTrust.ZoneName);
+                        return DnssecStatus.Bogus;
+                    }
+
+                    intermediate = DnsNameUtil.GetParentDomain(intermediate);
+                }
+            }
+
+            if (ownerCovered)
+            {
+                LogWildcardSignatureVerified(owner, sigLabels, wildcardSource);
+                return DnssecStatus.Secure;
+            }
+        }
+        else if (nsec3Records.Count > 0)
+        {
+            foreach (var group in nsec3Records.GroupBy(r => DnsNameUtil.NormalizeFqdn(r.Name)))
+            {
+                List<DnsResourceRecord> nsec3Sigs = authorities
+                    .Where(r => r.Type == 46 &&
+                                DnsNameUtil.NormalizeFqdn(r.Name) == group.Key &&
+                                r.ParsedData is RrsigRecordData sig &&
+                                BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == 50)
+                    .ToList();
+
+                if (!VerifyRrSetWithTrustedKeys(group.ToList(), nsec3Sigs, signerTrust.ZoneName, signerTrust.Dnskeys, nowUnix))
+                {
+                    LogNsec3SigFailed(group.Key, signerTrust.ZoneName);
+                    return DnssecStatus.Bogus;
+                }
+            }
+
+            // Compute next-closer name immediately below wildcardParent along the path to owner (RFC 5155 §7.2.6).
+            string nextCloser = owner;
+            while (DnsNameUtil.GetParentDomain(nextCloser) is string p &&
+                   !string.Equals(p, wildcardParent, StringComparison.Ordinal))
+            {
+                nextCloser = p;
+            }
+
+            foreach (var paramGroup in ParseConsistentNsec3Groups(signerTrust.ZoneName, nsec3Records))
+            {
+                Nsec3RecordData paramRef = paramGroup[0].Data;
+                byte[] ownerHash = DnssecCanonicalizer.ComputeNsec3Sha1Hash(owner, paramRef.Salt, paramRef.Iterations);
+                byte[] ncHash = DnssecCanonicalizer.ComputeNsec3Sha1Hash(nextCloser, paramRef.Salt, paramRef.Iterations);
+
+                bool exactConflict = paramGroup.Any(e =>
+                    e.OwnerHash.AsSpan().SequenceEqual(ownerHash) ||
+                    e.OwnerHash.AsSpan().SequenceEqual(ncHash));
+                if (exactConflict)
+                {
+                    continue;
+                }
+
+                (byte[] OwnerHash, Nsec3RecordData Data) coveringNc = paramGroup.FirstOrDefault(e =>
+                    DnssecCanonicalizer.Nsec3CoversHash(e.OwnerHash, e.Data.NextHashedOwnerName, ncHash));
+
+                if (coveringNc.Data is not null)
+                {
+                    // RFC 5155 §7.2.6: an Opt-Out covering span means an unsigned delegation may shadow the wildcard -> Insecure.
+                    if ((coveringNc.Data.Flags & 0x01) != 0)
+                    {
+                        return DnssecStatus.Insecure;
+                    }
+
+                    LogWildcardSignatureVerified(owner, sigLabels, wildcardSource);
+                    return DnssecStatus.Secure;
+                }
+            }
+        }
+
+        LogWildcardProofFailed(owner, signerTrust.ZoneName);
+        return DnssecStatus.Bogus;
     }
 
     /// <summary>
@@ -260,7 +555,8 @@ internal sealed class DnssecValidator : IDnssecValidator
     }
 
     /// <summary>
-    /// Validates a negative response (<c>NXDOMAIN</c> or <c>NODATA</c>) against signed <c>SOA</c> and <c>NSEC</c>/<c>NSEC3</c> proofs.
+    /// Validates a negative response (<c>NXDOMAIN</c> or <c>NODATA</c>) by establishing trust for the signer zone
+    /// and validating signed <c>SOA</c> and <c>NSEC</c>/<c>NSEC3</c> proofs via <see cref="ValidateNegativeProofWithZoneTrust"/>.
     /// </summary>
     /// <param name="qname">Normalized queried domain name.</param>
     /// <param name="qtype">Queried RR type code.</param>
@@ -289,14 +585,47 @@ internal sealed class DnssecValidator : IDnssecValidator
         }
         if (zoneTrust.Status != DnssecStatus.Secure)
         {
-            _logger.LogWarning("DNSSEC negative validation failed (Bogus): chain trust for zone '{Zone}' is {Status}.",
-                candidateZone, zoneTrust.Status);
+            LogNegativeChainTrustFailed(candidateZone, zoneTrust.Status);
             return DnssecStatus.Bogus;
         }
 
+        return ValidateNegativeProofWithZoneTrust(
+            qname,
+            qtype,
+            isNxDomain,
+            authorities,
+            zoneTrust,
+            nowUnix,
+            out _);
+    }
+
+    /// <summary>
+    /// Validates signed <c>SOA</c> and <c>NSEC</c>/<c>NSEC3</c> denial-of-existence proofs directly against an
+    /// already-validated <see cref="ZoneTrustEntry"/> without re-entering <see cref="EstablishChainTrustForNameAsync"/>,
+    /// eliminating self-deadlock on <c>DS</c> denial checks in <see cref="ComputeAndCacheChildStepAsync"/>.
+    /// </summary>
+    /// <param name="qname">Normalized queried domain name.</param>
+    /// <param name="qtype">Queried RR type code.</param>
+    /// <param name="isNxDomain"><see langword="true"/> for NXDOMAIN; <see langword="false"/> for NODATA.</param>
+    /// <param name="authorities">Authority section records.</param>
+    /// <param name="zoneTrust">Already-validated zone trust entry holding the authoritative zone apex and keys.</param>
+    /// <param name="nowUnix">Current UTC Unix timestamp in seconds.</param>
+    /// <param name="isOptOutInsecure">Receives <see langword="true"/> when an NSEC3 Opt-Out proof confirms an unsigned delegation.</param>
+    /// <returns><see cref="DnssecStatus.Secure"/>, <see cref="DnssecStatus.Insecure"/> (Opt-Out), or <see cref="DnssecStatus.Bogus"/>.</returns>
+    private DnssecStatus ValidateNegativeProofWithZoneTrust(
+        string qname,
+        ushort qtype,
+        bool isNxDomain,
+        IReadOnlyList<DnsResourceRecord> authorities,
+        ZoneTrustEntry zoneTrust,
+        long nowUnix,
+        out bool isOptOutInsecure)
+    {
+        isOptOutInsecure = false;
         string trustedSigner = zoneTrust.ZoneName;
 
         // Verify SOA signature if SOA is present in the negative response.
+        DnsResourceRecord? soa = authorities.FirstOrDefault(a => a.Type == 6 && DnsNameUtil.IsSubdomainOrEqual(qname, a.Name));
         if (soa is not null)
         {
             List<DnsResourceRecord> soaSigs = authorities
@@ -308,7 +637,7 @@ internal sealed class DnssecValidator : IDnssecValidator
 
             if (!VerifyRrSetWithTrustedKeys(new[] { soa }, soaSigs, trustedSigner, zoneTrust.Dnskeys, nowUnix))
             {
-                _logger.LogWarning("DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for '{Zone}'.", trustedSigner);
+                LogNegativeSoaSigFailed(trustedSigner);
                 return DnssecStatus.Bogus;
             }
         }
@@ -319,7 +648,7 @@ internal sealed class DnssecValidator : IDnssecValidator
 
         if (nsecRecords.Count == 0 && nsec3Records.Count == 0)
         {
-            _logger.LogWarning("DNSSEC negative validation failed (Bogus): no NSEC or NSEC3 proof present for signed zone '{Zone}'.", trustedSigner);
+            LogNegativeNoProofPresent(trustedSigner);
             return DnssecStatus.Bogus;
         }
 
@@ -336,7 +665,7 @@ internal sealed class DnssecValidator : IDnssecValidator
 
                 if (!VerifyRrSetWithTrustedKeys(group.ToList(), nsecSigs, trustedSigner, zoneTrust.Dnskeys, nowUnix))
                 {
-                    _logger.LogWarning("DNSSEC NSEC signature verification failed for '{Owner}' in zone '{Zone}'.", group.Key, trustedSigner);
+                    LogNsecSigFailed(group.Key, trustedSigner);
                     return DnssecStatus.Bogus;
                 }
             }
@@ -346,8 +675,7 @@ internal sealed class DnssecValidator : IDnssecValidator
                 return DnssecStatus.Secure;
             }
 
-            _logger.LogWarning("DNSSEC NSEC denial proof did not cover ({QName}, {QType}, NxDomain={Nx}) in zone '{Zone}'.",
-                qname, DnsTypes.FormatRecordType(qtype), isNxDomain, trustedSigner);
+            LogNsecCoverageFailed(qname, DnsTypes.FormatRecordType(qtype), isNxDomain, trustedSigner);
             return DnssecStatus.Bogus;
         }
 
@@ -362,18 +690,17 @@ internal sealed class DnssecValidator : IDnssecValidator
 
             if (!VerifyRrSetWithTrustedKeys(group.ToList(), nsec3Sigs, trustedSigner, zoneTrust.Dnskeys, nowUnix))
             {
-                _logger.LogWarning("DNSSEC NSEC3 signature verification failed for '{Owner}' in zone '{Zone}'.", group.Key, trustedSigner);
+                LogNsec3SigFailed(group.Key, trustedSigner);
                 return DnssecStatus.Bogus;
             }
         }
 
-        if (TryVerifyNsec3DenialProof(qname, qtype, isNxDomain, trustedSigner, nsec3Records, out bool isOptOutInsecure))
+        if (TryVerifyNsec3DenialProof(qname, qtype, isNxDomain, trustedSigner, nsec3Records, out isOptOutInsecure))
         {
             return isOptOutInsecure ? DnssecStatus.Insecure : DnssecStatus.Secure;
         }
 
-        _logger.LogWarning("DNSSEC NSEC3 denial proof failed for ({QName}, {QType}, NxDomain={Nx}) in zone '{Zone}'.",
-            qname, DnsTypes.FormatRecordType(qtype), isNxDomain, trustedSigner);
+        LogNsec3CoverageFailed(qname, DnsTypes.FormatRecordType(qtype), isNxDomain, trustedSigner);
         return DnssecStatus.Bogus;
     }
 
@@ -386,8 +713,8 @@ internal sealed class DnssecValidator : IDnssecValidator
     /// <param name="nowUnix">Current UTC epoch timestamp in seconds.</param>
     /// <param name="fetchRecordAsync">Chain record fetcher callback.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>Tuple of <see cref="DnssecStatus"/> and whether verification succeeded with a supported algorithm.</returns>
-    private async Task<(DnssecStatus Status, bool ValidatedWithSupportedAlg)> VerifyRrSetWithSigsAsync(
+    /// <returns>Tuple of status, supported-algorithm flag, verified signer zone apex, and verified RRSIG payload.</returns>
+    private async Task<(DnssecStatus Status, bool ValidatedWithSupportedAlg, string? VerifiedSignerZone, RrsigRecordData? VerifiedSig)> VerifyRrSetWithSigsAsync(
         IReadOnlyList<DnsResourceRecord> rrSet,
         IReadOnlyList<DnsResourceRecord> matchingSigs,
         long nowUnix,
@@ -405,14 +732,14 @@ internal sealed class DnssecValidator : IDnssecValidator
             string signerZone = DnsNameUtil.NormalizeFqdn(sigData.Signer);
             if (!DnsNameUtil.IsSubdomainOrEqual(owner, signerZone))
             {
-                _logger.LogWarning("Rejected RRSIG for '{Owner}' with non-ancestor Signer '{Signer}'.", owner, signerZone);
+                LogNonAncestorSigner(owner, signerZone);
                 continue;
             }
 
             ZoneTrustEntry signerTrust = await EstablishChainTrustForZoneCutAsync(signerZone, fetchRecordAsync, cancellationToken);
             if (signerTrust.Status == DnssecStatus.Insecure)
             {
-                return (DnssecStatus.Insecure, false);
+                return (DnssecStatus.Insecure, false, signerZone, null);
             }
             if (signerTrust.Status != DnssecStatus.Secure)
             {
@@ -428,19 +755,18 @@ internal sealed class DnssecValidator : IDnssecValidator
 
             if (VerifySingleRrsig(rrSet, sigData, signerTrust.Dnskeys, nowUnix))
             {
-                return (DnssecStatus.Secure, true);
+                return (DnssecStatus.Secure, true, signerTrust.ZoneName, sigData);
             }
         }
 
         if (!sawAnySupportedSig && matchingSigs.Count > 0)
         {
             // All RRSIG algorithms were unsupported per RFC 6840 §5.11; treat gracefully only if zone trust wasn't broken.
-            return (DnssecStatus.Insecure, false);
+            return (DnssecStatus.Insecure, false, null, null);
         }
 
-        _logger.LogWarning("DNSSEC verification failed (Bogus): no valid RRSIG verified for ({Owner}, {Type}).",
-            owner, DnsTypes.FormatRecordType(rrSet[0].Type));
-        return (DnssecStatus.Bogus, true);
+        LogNoValidRrsig(owner, DnsTypes.FormatRecordType(rrSet[0].Type));
+        return (DnssecStatus.Bogus, true, null, null);
     }
 
     /// <summary>
@@ -477,23 +803,22 @@ internal sealed class DnssecValidator : IDnssecValidator
                 }
                 if (cached.Status == DnssecStatus.Secure)
                 {
-                    current = cached;
+                    if (cached.Dnskeys.Count > 0)
+                    {
+                        current = cached;
+                    }
                     continue;
                 }
                 return cached;
             }
 
             ZoneTrustEntry step = await ValidateChildStepAsync(childName, current, fetchRecordAsync, cancellationToken);
-            if (step.Status == DnssecStatus.Insecure)
-            {
-                return step;
-            }
-            if (step.Status == DnssecStatus.Bogus)
+            if (step.Status is DnssecStatus.Insecure or DnssecStatus.Bogus)
             {
                 return step;
             }
 
-            // If step returned a child zone cut's keys, advance current zone; if non-cut subdomain, keep parent zone keys.
+            // If step returned zone keys (cut keys or inherited parent keys), maintain current signed zone anchor.
             if (step.Status == DnssecStatus.Secure && step.Dnskeys.Count > 0)
             {
                 current = step;
@@ -517,7 +842,8 @@ internal sealed class DnssecValidator : IDnssecValidator
     {
         string normalized = DnsNameUtil.NormalizeFqdn(zoneCut);
         if (_zoneTrustCache.TryGetValue(normalized, out ZoneTrustEntry? cached) &&
-            Environment.TickCount64 < cached.ExpiresAtTicks)
+            Environment.TickCount64 < cached.ExpiresAtTicks &&
+            (cached.Status != DnssecStatus.Secure || cached.Dnskeys.Count > 0))
         {
             return Task.FromResult(cached);
         }
@@ -577,7 +903,7 @@ internal sealed class DnssecValidator : IDnssecValidator
 
             if (keys.Count == 0 || keySigs.Count == 0)
             {
-                _logger.LogError("DNSSEC root DNSKEY bootstrap failed: root returned Keys={KeyCount}, RRSIGs={SigCount}.", keys.Count, keySigs.Count);
+                LogRootBootstrapEmpty(keys.Count, keySigs.Count);
                 return new ZoneTrustEntry(".", DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
             }
 
@@ -598,7 +924,7 @@ internal sealed class DnssecValidator : IDnssecValidator
 
             if (anchorMatchedKeys.Count == 0)
             {
-                _logger.LogError("DNSSEC root DNSKEY bootstrap failed: no root DNSKEY matched IANA KSK trust anchors (20326/38696).");
+                LogRootAnchorMismatch();
                 return new ZoneTrustEntry(".", DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
             }
 
@@ -606,7 +932,7 @@ internal sealed class DnssecValidator : IDnssecValidator
             long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             if (!VerifyRrSetWithTrustedKeys(keys, keySigs, ".", anchorMatchedKeys, nowUnix))
             {
-                _logger.LogError("DNSSEC root DNSKEY RRSet failed cryptographic RRSIG verification.");
+                LogRootDnskeyRrsigFailed();
                 return new ZoneTrustEntry(".", DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
             }
 
@@ -615,7 +941,7 @@ internal sealed class DnssecValidator : IDnssecValidator
             var entry = new ZoneTrustEntry(".", DnssecStatus.Secure, allRootKeys, Environment.TickCount64 + (minTtl * 1000L));
             _zoneTrustCache["."] = entry;
 
-            _logger.LogInformation("Validated IANA Root Zone DNSKEY trust chain ({KeyCount} keys, TTL={Ttl}s).", allRootKeys.Count, minTtl);
+            LogRootTrustValidated(allRootKeys.Count, minTtl);
             return entry;
         }
         finally
@@ -649,8 +975,9 @@ internal sealed class DnssecValidator : IDnssecValidator
     }
 
     /// <summary>
-    /// Queries <c>DS</c> (43) for <paramref name="childName"/> under <paramref name="parentTrust"/>; validates either
-    /// positive <c>DS -&gt; DNSKEY</c> chain continuation or signed <c>NSEC</c>/<c>NSEC3</c> denial (<c>Insecure</c> delegation vs intra-zone node).
+    /// Queries <c>DS</c> (43) for <paramref name="childName"/> under <paramref name="parentTrust"/>; validates positive
+    /// <c>DS -&gt; DNSKEY</c> chain continuation, signed parent <c>CNAME</c>/<c>DNAME</c> aliasing, or signed
+    /// <c>NSEC</c>/<c>NSEC3</c> denial directly under <paramref name="parentTrust"/> without self-deadlock.
     /// </summary>
     /// <param name="childName">Normalized child domain name.</param>
     /// <param name="parentTrust">Validated enclosing parent zone trust entry.</param>
@@ -690,8 +1017,7 @@ internal sealed class DnssecValidator : IDnssecValidator
 
                 if (!VerifyRrSetWithTrustedKeys(dsRecords, dsSigs, parentTrust.ZoneName, parentTrust.Dnskeys, nowUnix))
                 {
-                    _logger.LogWarning("DNSSEC DS RRSIG verification failed for child zone '{ChildZone}' under '{ParentZone}'.",
-                        childName, parentTrust.ZoneName);
+                    LogChildDsSigFailed(childName, parentTrust.ZoneName);
                     return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), now + 10_000);
                 }
 
@@ -725,7 +1051,7 @@ internal sealed class DnssecValidator : IDnssecValidator
 
                 if (childKeys.Count == 0 || childKeySigs.Count == 0)
                 {
-                    _logger.LogWarning("DNSSEC child zone '{ChildZone}' has DS in parent but missing DNSKEY/RRSIG.", childName);
+                    LogChildMissingDnskey(childName);
                     return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
                 }
 
@@ -745,14 +1071,13 @@ internal sealed class DnssecValidator : IDnssecValidator
 
                 if (matchedSepKeys.Count == 0)
                 {
-                    _logger.LogWarning("DNSSEC DS digest mismatch for child zone '{ChildZone}' (none of {KeyCount} DNSKEYs matched {DsCount} DS).",
-                        childName, childKeys.Count, supportedDs.Count);
+                    LogChildDsDigestMismatch(childName, childKeys.Count, supportedDs.Count);
                     return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
                 }
 
                 if (!VerifyRrSetWithTrustedKeys(childKeys, childKeySigs, childName, matchedSepKeys, nowUnix))
                 {
-                    _logger.LogWarning("DNSSEC child DNSKEY RRSet RRSIG verification failed for zone '{ChildZone}'.", childName);
+                    LogChildDnskeySigFailed(childName);
                     return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
                 }
 
@@ -761,47 +1086,126 @@ internal sealed class DnssecValidator : IDnssecValidator
                 var secureEntry = new ZoneTrustEntry(childName, DnssecStatus.Secure, allChildKeys, Environment.TickCount64 + (ttl * 1000L));
                 _zoneTrustCache[childName] = secureEntry;
 
-                _logger.LogDebug("DNSSEC DS->DNSKEY trust verified for zone '{ChildZone}' ({KeyCount} keys, TTL={Ttl}s).",
-                    childName, allChildKeys.Count, ttl);
+                LogChildTrustVerified(childName, allChildKeys.Count, ttl);
                 return secureEntry;
             }
 
-            // Subcase B: No DS records at childName. Verify parent's signed NSEC/NSEC3 proof of non-existence of DS.
-            DnssecStatus dsDenialStatus = await ValidateNegativeResponseAsync(
+            // Subcase B1: Parent returned a signed intra-zone CNAME/DNAME alias on DS query (node lives in parent zone).
+            if (TryVerifyIntraZoneAliasOnDsResponse(childName, dsMsg.Answers, parentTrust, nowUnix, out uint aliasTtl))
+            {
+                long aliasExp = Math.Min(parentTrust.ExpiresAtTicks, Environment.TickCount64 + (Math.Clamp(aliasTtl, 60u, _options.MaxPositiveTtlSeconds) * 1000L));
+                var intraAliasEntry = new ZoneTrustEntry(parentTrust.ZoneName, DnssecStatus.Secure, parentTrust.Dnskeys, aliasExp);
+                _zoneTrustCache[childName] = intraAliasEntry;
+                LogIntraZoneAliasVerified(childName, parentTrust.ZoneName);
+                return intraAliasEntry;
+            }
+
+            // Subcase B2: No DS records at childName. Verify signed NSEC/NSEC3 proof directly under parentTrust (deadlock-free).
+            DnssecStatus dsDenialStatus = ValidateNegativeProofWithZoneTrust(
                 childName,
                 43,
                 isNxDomain: dsMsg.EffectiveResponseCode == 3,
                 dsMsg.Authorities,
+                parentTrust,
                 nowUnix,
-                fetchRecordAsync,
-                cancellationToken);
+                out bool isOptOutInsecure);
 
             if (dsDenialStatus is DnssecStatus.Secure or DnssecStatus.Insecure)
             {
-                // Determine whether childName is an unsigned delegated zone cut (NS without DS, or NSEC3 opt-out) or intra-zone node.
-                bool isUnsignedDelegation = IsUnsignedDelegationProof(childName, dsMsg.Authorities);
-                if (isUnsignedDelegation)
+                uint negTtl = Math.Clamp(ExtractSoaOrDefaultTtl(dsMsg.Authorities, _options.MaxNegativeTtlSeconds), 60u, _options.MaxNegativeTtlSeconds);
+                long negExpiry = Environment.TickCount64 + (negTtl * 1000L);
+
+                // Unsigned delegation cut (signed NS without DS, or NSEC3 Opt-Out covering childName).
+                if (isOptOutInsecure || IsUnsignedDelegationProof(childName, parentTrust.ZoneName, dsMsg.Authorities))
                 {
-                    uint negTtl = Math.Clamp(ExtractSoaOrDefaultTtl(dsMsg.Authorities, _options.MaxNegativeTtlSeconds), 60u, _options.MaxNegativeTtlSeconds);
-                    var insecureEntry = new ZoneTrustEntry(childName, DnssecStatus.Insecure, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + (negTtl * 1000L));
+                    var insecureEntry = new ZoneTrustEntry(childName, DnssecStatus.Insecure, Array.Empty<DnskeyWithRaw>(), negExpiry);
                     _zoneTrustCache[childName] = insecureEntry;
-                    _logger.LogDebug("DNSSEC verified unsigned delegation (Insecure) at '{ChildZone}' via parent '{ParentZone}'.",
-                        childName, parentTrust.ZoneName);
+                    LogUnsignedDelegationVerified(childName, parentTrust.ZoneName);
                     return insecureEntry;
                 }
 
-                // Intra-zone non-cut node (e.g. "www.google.com" inside "google.com"): continue using parent zone's trust.
-                return new ZoneTrustEntry(parentTrust.ZoneName, DnssecStatus.Secure, Array.Empty<DnskeyWithRaw>(), parentTrust.ExpiresAtTicks);
+                // Intra-zone non-cut node (e.g. "www.signedzone.org"): cache inherited parent zone keys to avoid repeat DS probes.
+                var intraZoneEntry = new ZoneTrustEntry(parentTrust.ZoneName, DnssecStatus.Secure, parentTrust.Dnskeys, Math.Min(parentTrust.ExpiresAtTicks, negExpiry));
+                _zoneTrustCache[childName] = intraZoneEntry;
+                return intraZoneEntry;
             }
 
-            _logger.LogWarning("DNSSEC DS denial proof failed for '{ChildZone}' under signed parent '{ParentZone}'.",
-                childName, parentTrust.ZoneName);
+            LogChildDsDenialFailed(childName, parentTrust.ZoneName);
             return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
         }
         finally
         {
             _inFlightZoneChecks.TryRemove(childName, out _);
         }
+    }
+
+    /// <summary>
+    /// Verifies whether a <c>DS</c> lookup response returned a valid <c>parentTrust</c>-signed <c>CNAME</c> or <c>DNAME</c>
+    /// alias inside the parent zone, proving <paramref name="childName"/> is an intra-zone alias rather than a delegation cut.
+    /// </summary>
+    /// <param name="childName">Child name queried for <c>DS</c>.</param>
+    /// <param name="answers">Answer section records from the <c>DS</c> response.</param>
+    /// <param name="parentTrust">Validated parent zone trust entry.</param>
+    /// <param name="nowUnix">Current UTC Unix timestamp in seconds.</param>
+    /// <param name="ttl">Receives the alias RRSet TTL on verified match.</param>
+    /// <returns><see langword="true"/> if an in-zone <c>CNAME</c> or covering <c>DNAME</c> verified under <paramref name="parentTrust"/>.</returns>
+    private bool TryVerifyIntraZoneAliasOnDsResponse(
+        string childName,
+        IReadOnlyList<DnsResourceRecord> answers,
+        ZoneTrustEntry parentTrust,
+        long nowUnix,
+        out uint ttl)
+    {
+        ttl = 0;
+        if (answers.Count == 0 || parentTrust.Dnskeys.Count == 0)
+        {
+            return false;
+        }
+
+        // Check verified CNAME at childName signed by parentTrust.
+        List<DnsResourceRecord> cnames = answers
+            .Where(r => r.Type == 5 && DnsNameUtil.NormalizeFqdn(r.Name) == childName && r.ParsedData is DomainTargetRecordData)
+            .ToList();
+        if (cnames.Count > 0)
+        {
+            List<DnsResourceRecord> cnameSigs = answers
+                .Where(r => r.Type == 46 &&
+                            DnsNameUtil.NormalizeFqdn(r.Name) == childName &&
+                            r.ParsedData is RrsigRecordData sig &&
+                            BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == 5)
+                .ToList();
+
+            if (VerifyRrSetWithTrustedKeys(cnames, cnameSigs, parentTrust.ZoneName, parentTrust.Dnskeys, nowUnix))
+            {
+                ttl = cnames.Min(c => c.Ttl);
+                return true;
+            }
+        }
+
+        // Check verified DNAME at an ancestor inside parentTrust.ZoneName covering childName.
+        foreach (var dnameGroup in answers
+            .Where(r => r.Type == 39 &&
+                        r.ParsedData is DomainTargetRecordData &&
+                        DnsNameUtil.IsSubdomainOrEqual(r.Name, parentTrust.ZoneName) &&
+                        DnsNameUtil.IsStrictSubdomain(childName, DnsNameUtil.NormalizeFqdn(r.Name)))
+            .GroupBy(r => DnsNameUtil.NormalizeFqdn(r.Name)))
+        {
+            List<DnsResourceRecord> dnames = dnameGroup.ToList();
+            List<DnsResourceRecord> dnameSigs = answers
+                .Where(r => r.Type == 46 &&
+                            DnsNameUtil.NormalizeFqdn(r.Name) == dnameGroup.Key &&
+                            r.ParsedData is RrsigRecordData sig &&
+                            BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == 39)
+                .ToList();
+
+            if (VerifyRrSetWithTrustedKeys(dnames, dnameSigs, parentTrust.ZoneName, parentTrust.Dnskeys, nowUnix))
+            {
+                ttl = dnames.Min(d => d.Ttl);
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -860,8 +1264,7 @@ internal sealed class DnssecValidator : IDnssecValidator
     {
         if (!DnssecCanonicalizer.IsWithinValidityWindow(sigData, nowUnix, _options.DnssecClockSkewSeconds))
         {
-            _logger.LogDebug("RRSIG expired or not yet valid (KeyTag={KeyTag}, Signer={Signer}).",
-                BinaryPrimitives.ReadUInt16BigEndian(sigData.Header18.AsSpan(16, 2)), sigData.Signer);
+            LogRrsigTimestampInvalid(BinaryPrimitives.ReadUInt16BigEndian(sigData.Header18.AsSpan(16, 2)), sigData.Signer);
             return false;
         }
 
@@ -886,7 +1289,8 @@ internal sealed class DnssecValidator : IDnssecValidator
     }
 
     /// <summary>
-    /// Verifies RFC 4035 §5.4 <c>NSEC</c> coverage for <c>NXDOMAIN</c> or <c>NODATA</c>.
+    /// Verifies RFC 4035 §5.4 <c>NSEC</c> coverage for <c>NXDOMAIN</c> or <c>NODATA</c>, including parent-zone
+    /// <c>CNAME</c> vs delegation cut disambiguation when <paramref name="qtype"/> is <c>DS</c> (43).
     /// </summary>
     /// <param name="qname">Queried domain name.</param>
     /// <param name="qtype">Queried RR type code.</param>
@@ -903,16 +1307,17 @@ internal sealed class DnssecValidator : IDnssecValidator
     {
         if (!isNxDomain)
         {
-            // NODATA Case 1: exact NSEC match at qname proving QTYPE and CNAME are both absent.
+            // NODATA Case 1: exact NSEC match at qname proving QTYPE and CNAME are both absent (or DS at intra-zone CNAME without NS).
             foreach (DnsResourceRecord rr in nsecRecords)
             {
                 var nsec = (NsecRecordData)rr.ParsedData!;
                 if (DnsNameUtil.NormalizeFqdn(rr.Name) == qname)
                 {
+                    bool allowCnameOnDs = qtype == 43 && !DnssecCanonicalizer.TypeBitmapContains(nsec.TypeBitMaps, 2);
                     if (!DnssecCanonicalizer.TypeBitmapContains(nsec.TypeBitMaps, qtype) &&
-                        !DnssecCanonicalizer.TypeBitmapContains(nsec.TypeBitMaps, 5))
+                        (allowCnameOnDs || !DnssecCanonicalizer.TypeBitmapContains(nsec.TypeBitMaps, 5)))
                     {
-                        // Also forbid accepting parent zone's NS referral NSEC if SOA/DS mismatch exists for non-DS query.
+                        // Also forbid accepting parent zone's NS referral NSEC when SOA/DS mismatch exists for non-DS query.
                         if (qtype != 43 &&
                             qname != zoneApex &&
                             DnssecCanonicalizer.TypeBitmapContains(nsec.TypeBitMaps, 2) &&
@@ -927,13 +1332,41 @@ internal sealed class DnssecValidator : IDnssecValidator
             }
 
             // NODATA Case 2: Empty Non-Terminal (ENT) where an NSEC spans qname and its NextDomain is a strict subdomain of qname.
+            bool coversQNameForNodata = false;
             foreach (DnsResourceRecord rr in nsecRecords)
             {
                 var nsec = (NsecRecordData)rr.ParsedData!;
-                if (DnssecCanonicalizer.NsecCoversName(rr.Name, nsec.NextDomain, qname) &&
-                    DnsNameUtil.IsStrictSubdomain(nsec.NextDomain, qname))
+                if (DnssecCanonicalizer.NsecCoversName(rr.Name, nsec.NextDomain, qname))
                 {
-                    return true;
+                    coversQNameForNodata = true;
+                    if (DnsNameUtil.IsStrictSubdomain(nsec.NextDomain, qname))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            // NODATA Case 3: Wildcard NODATA (RFC 4035 §5.4 / RFC 4592) — NSEC covers qname AND *.closestEncloser omits QTYPE and CNAME.
+            if (coversQNameForNodata)
+            {
+                string? nodataCe = FindClosestNsecEncloser(qname, zoneApex, nsecRecords);
+                if (nodataCe is not null)
+                {
+                    string wcNodataName = nodataCe == "." ? "*" : $"*.{nodataCe}";
+                    foreach (DnsResourceRecord rr in nsecRecords)
+                    {
+                        var nsec = (NsecRecordData)rr.ParsedData!;
+                        if (DnsNameUtil.NormalizeFqdn(rr.Name) == wcNodataName)
+                        {
+                            bool allowCnameOnDs = qtype == 43 && !DnssecCanonicalizer.TypeBitmapContains(nsec.TypeBitMaps, 2);
+                            if (!DnssecCanonicalizer.TypeBitmapContains(nsec.TypeBitMaps, qtype) &&
+                                (allowCnameOnDs || !DnssecCanonicalizer.TypeBitmapContains(nsec.TypeBitMaps, 5)))
+                            {
+                                return true;
+                            }
+                            return false;
+                        }
+                    }
                 }
             }
 
@@ -976,7 +1409,9 @@ internal sealed class DnssecValidator : IDnssecValidator
     }
 
     /// <summary>
-    /// Verifies RFC 5155 §8 <c>NSEC3</c> proofs for <c>NXDOMAIN</c> or <c>NODATA</c>, including RFC 5155 Opt-Out handling.
+    /// Verifies RFC 5155 §8 <c>NSEC3</c> proofs for <c>NXDOMAIN</c> or <c>NODATA</c>, enforcing strict
+    /// zone-suffix scoping, parameter-consistent chain grouping, parent-delegation exclusion, wildcard NODATA,
+    /// and RFC 5155 Opt-Out handling.
     /// </summary>
     /// <param name="qname">Queried domain name.</param>
     /// <param name="qtype">Queried RR type.</param>
@@ -984,7 +1419,7 @@ internal sealed class DnssecValidator : IDnssecValidator
     /// <param name="zoneApex">Signed zone apex name.</param>
     /// <param name="nsec3Records">Verified NSEC3 records from Authority section.</param>
     /// <param name="isOptOutInsecure">Receives <see langword="true"/> when Opt-Out covers an unsigned delegation (RFC 5155 §9.2).</param>
-    /// <returns><see langword="true"/> when the NSEC3 proof holds.</returns>
+    /// <returns><see langword="true"/> when at least one parameter-consistent NSEC3 chain proves the negative outcome.</returns>
     private static bool TryVerifyNsec3DenialProof(
         string qname,
         ushort qtype,
@@ -995,17 +1430,163 @@ internal sealed class DnssecValidator : IDnssecValidator
     {
         isOptOutInsecure = false;
 
-        // Parse owner hashes and reject unsupported hash algorithms or excessive iteration counts (RFC 9276 DoS guard).
-        var parsedEntries = new List<(byte[] OwnerHash, Nsec3RecordData Data)>();
+        foreach (List<(byte[] OwnerHash, Nsec3RecordData Data)> parsedEntries in ParseConsistentNsec3Groups(zoneApex, nsec3Records))
+        {
+            Nsec3RecordData paramRef = parsedEntries[0].Data;
+            byte[] qnameHash = DnssecCanonicalizer.ComputeNsec3Sha1Hash(qname, paramRef.Salt, paramRef.Iterations);
+
+            if (!isNxDomain)
+            {
+                // NODATA Case 1: exact NSEC3 hash match at qname without QTYPE and without CNAME (allowing CNAME on DS when !NS).
+                foreach ((byte[] ownerHash, Nsec3RecordData data) in parsedEntries)
+                {
+                    if (ownerHash.AsSpan().SequenceEqual(qnameHash))
+                    {
+                        bool allowCnameOnDs = qtype == 43 && !DnssecCanonicalizer.TypeBitmapContains(data.TypeBitMaps, 2);
+                        if (!DnssecCanonicalizer.TypeBitmapContains(data.TypeBitMaps, qtype) &&
+                            (allowCnameOnDs || !DnssecCanonicalizer.TypeBitmapContains(data.TypeBitMaps, 5)))
+                        {
+                            // Reject parent-side NS referral NSEC3 when querying a non-DS record inside a child delegation.
+                            if (qtype != 43 &&
+                                qname != zoneApex &&
+                                DnssecCanonicalizer.TypeBitmapContains(data.TypeBitMaps, 2) &&
+                                !DnssecCanonicalizer.TypeBitmapContains(data.TypeBitMaps, 6))
+                            {
+                                return false;
+                            }
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+
+                // NODATA Case 2: closest encloser + next-closer proof (ENT, wildcard NODATA per RFC 5155 §7.2.4, or Opt-Out DS).
+                if (TryFindNsec3ClosestEncloser(qname, zoneApex, parsedEntries, out string? ce, out string? nextCloser))
+                {
+                    byte[] ncHash = DnssecCanonicalizer.ComputeNsec3Sha1Hash(nextCloser!, paramRef.Salt, paramRef.Iterations);
+                    foreach ((byte[] ownerHash, Nsec3RecordData data) in parsedEntries)
+                    {
+                        if (!DnssecCanonicalizer.Nsec3CoversHash(ownerHash, data.NextHashedOwnerName, ncHash))
+                        {
+                            continue;
+                        }
+
+                        // Check wildcard NODATA (RFC 5155 §7.2.4) first: exact match at *.closestEncloser proving type absence.
+                        string wcName = ce == "." ? "*" : $"*.{ce}";
+                        byte[] wcHash = DnssecCanonicalizer.ComputeNsec3Sha1Hash(wcName, paramRef.Salt, paramRef.Iterations);
+                        foreach ((byte[] wcOwner, Nsec3RecordData wcData) in parsedEntries)
+                        {
+                            if (wcOwner.AsSpan().SequenceEqual(wcHash))
+                            {
+                                bool allowCnameOnDs = qtype == 43 && !DnssecCanonicalizer.TypeBitmapContains(wcData.TypeBitMaps, 2);
+                                if (!DnssecCanonicalizer.TypeBitmapContains(wcData.TypeBitMaps, qtype) &&
+                                    (allowCnameOnDs || !DnssecCanonicalizer.TypeBitmapContains(wcData.TypeBitMaps, 5)))
+                                {
+                                    isOptOutInsecure = false;
+                                    return true;
+                                }
+                                return false;
+                            }
+                        }
+
+                        // Unsigned DS delegation requires RFC 5155 Opt-Out bit; ENT NODATA applies when qtype != 43.
+                        if (qtype == 43)
+                        {
+                            if ((data.Flags & 0x01) != 0)
+                            {
+                                isOptOutInsecure = true;
+                                return true;
+                            }
+                            return false;
+                        }
+
+                        isOptOutInsecure = false;
+                        return true;
+                    }
+                }
+
+                continue;
+            }
+
+            // NXDOMAIN Case: no exact NSEC3 at qname, closest encloser exists, next-closer covered, and wildcard *.CE covered.
+            if (parsedEntries.Any(e => e.OwnerHash.AsSpan().SequenceEqual(qnameHash)))
+            {
+                return false;
+            }
+
+            if (!TryFindNsec3ClosestEncloser(qname, zoneApex, parsedEntries, out string? closestEncloser, out string? nxNextCloser))
+            {
+                continue;
+            }
+
+            byte[] nextCloserHash = DnssecCanonicalizer.ComputeNsec3Sha1Hash(nxNextCloser!, paramRef.Salt, paramRef.Iterations);
+            bool nextCloserCovered = false;
+
+            foreach ((byte[] ownerHash, Nsec3RecordData data) in parsedEntries)
+            {
+                if (DnssecCanonicalizer.Nsec3CoversHash(ownerHash, data.NextHashedOwnerName, nextCloserHash))
+                {
+                    nextCloserCovered = true;
+                    break;
+                }
+            }
+
+            if (!nextCloserCovered)
+            {
+                continue;
+            }
+
+            string wildcard = closestEncloser == "." ? "*" : $"*.{closestEncloser}";
+            byte[] wildcardHash = DnssecCanonicalizer.ComputeNsec3Sha1Hash(wildcard, paramRef.Salt, paramRef.Iterations);
+
+            // Reject NXDOMAIN if an NSEC3 record literally exists at *.closestEncloser.
+            if (parsedEntries.Any(e => e.OwnerHash.AsSpan().SequenceEqual(wildcardHash)))
+            {
+                continue;
+            }
+
+            // RFC 5155 §7.2.2 strictly requires an NSEC3 covering *.closestEncloser even in Opt-Out zones.
+            foreach ((byte[] ownerHash, Nsec3RecordData data) in parsedEntries)
+            {
+                if (DnssecCanonicalizer.Nsec3CoversHash(ownerHash, data.NextHashedOwnerName, wildcardHash))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Filters and groups valid <c>NSEC3</c> records owned directly beneath <paramref name="zoneApex"/>
+    /// by consistent <c>(HashAlgorithm, Iterations, Salt)</c> parameters per RFC 5155 / RFC 9276.
+    /// </summary>
+    /// <param name="zoneApex">Expected NSEC3 signer zone apex.</param>
+    /// <param name="nsec3Records">Candidate verified NSEC3 records.</param>
+    /// <returns>Parameter-consistent groups of decoded owner-hash + NSEC3 RDATA pairs.</returns>
+    private static List<List<(byte[] OwnerHash, Nsec3RecordData Data)>> ParseConsistentNsec3Groups(
+        string zoneApex,
+        IReadOnlyList<DnsResourceRecord> nsec3Records)
+    {
+        var groups = new Dictionary<(byte Alg, ushort Iterations, string SaltHex), List<(byte[] OwnerHash, Nsec3RecordData Data)>>();
+
         foreach (DnsResourceRecord rr in nsec3Records)
         {
             var data = (Nsec3RecordData)rr.ParsedData!;
             if (data.HashAlgorithm != 1 || data.Iterations > MaxNsec3Iterations)
             {
-                return false;
+                continue;
             }
 
+            // Enforce NSEC3 owner format: "<base32hex>.<zoneApex>" (RFC 5155 §3.1.2).
             string ownerNorm = DnsNameUtil.NormalizeFqdn(rr.Name);
+            string? ownerParent = DnsNameUtil.GetParentDomain(ownerNorm);
+            if (!string.Equals(ownerParent, zoneApex, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
             int dot = ownerNorm.IndexOf('.');
             string hashLabel = dot > 0 ? ownerNorm[..dot] : ownerNorm;
             if (!DnssecCanonicalizer.TryDecodeBase32Hex(hashLabel, out byte[] ownerHash) || ownerHash.Length != 20)
@@ -1013,115 +1594,49 @@ internal sealed class DnssecValidator : IDnssecValidator
                 continue;
             }
 
-            parsedEntries.Add((ownerHash, data));
-        }
-
-        if (parsedEntries.Count == 0)
-        {
-            return false;
-        }
-
-        Nsec3RecordData paramRef = parsedEntries[0].Data;
-        byte[] qnameHash = DnssecCanonicalizer.ComputeNsec3Sha1Hash(qname, paramRef.Salt, paramRef.Iterations);
-
-        if (!isNxDomain)
-        {
-            // NODATA Case 1: exact NSEC3 hash match at qname without QTYPE and without CNAME.
-            foreach ((byte[] ownerHash, Nsec3RecordData data) in parsedEntries)
+            var key = (data.HashAlgorithm, data.Iterations, Convert.ToHexString(data.Salt));
+            if (!groups.TryGetValue(key, out List<(byte[] OwnerHash, Nsec3RecordData Data)>? list))
             {
-                if (ownerHash.AsSpan().SequenceEqual(qnameHash))
-                {
-                    if (!DnssecCanonicalizer.TypeBitmapContains(data.TypeBitMaps, qtype) &&
-                        !DnssecCanonicalizer.TypeBitmapContains(data.TypeBitMaps, 5))
-                    {
-                        return true;
-                    }
-                    return false;
-                }
+                list = new List<(byte[], Nsec3RecordData)>();
+                groups[key] = list;
             }
-
-            // NODATA Case 2: closest encloser + next-closer Opt-Out cover (unsigned DS delegation / ENT).
-            if (TryFindNsec3ClosestEncloser(qname, zoneApex, parsedEntries, out string? ce, out string? nextCloser))
-            {
-                byte[] ncHash = DnssecCanonicalizer.ComputeNsec3Sha1Hash(nextCloser!, paramRef.Salt, paramRef.Iterations);
-                foreach ((byte[] ownerHash, Nsec3RecordData data) in parsedEntries)
-                {
-                    if (DnssecCanonicalizer.Nsec3CoversHash(ownerHash, data.NextHashedOwnerName, ncHash))
-                    {
-                        if ((data.Flags & 0x01) != 0)
-                        {
-                            isOptOutInsecure = qtype == 43;
-                            return true;
-                        }
-                        return qtype != 43;
-                    }
-                }
-            }
-
-            return false;
+            list.Add((ownerHash, data));
         }
 
-        // NXDOMAIN Case: locate closest encloser (matching NSEC3), cover next closer, and cover wildcard *.CE (unless opt-out).
-        if (!TryFindNsec3ClosestEncloser(qname, zoneApex, parsedEntries, out string? closestEncloser, out string? nxNextCloser))
-        {
-            return false;
-        }
-
-        byte[] nextCloserHash = DnssecCanonicalizer.ComputeNsec3Sha1Hash(nxNextCloser!, paramRef.Salt, paramRef.Iterations);
-        bool nextCloserCovered = false;
-        bool optOutFlag = false;
-
-        foreach ((byte[] ownerHash, Nsec3RecordData data) in parsedEntries)
-        {
-            if (DnssecCanonicalizer.Nsec3CoversHash(ownerHash, data.NextHashedOwnerName, nextCloserHash))
-            {
-                nextCloserCovered = true;
-                optOutFlag = (data.Flags & 0x01) != 0;
-                break;
-            }
-        }
-
-        if (!nextCloserCovered)
-        {
-            return false;
-        }
-
-        string wildcard = closestEncloser == "." ? "*" : $"*.{closestEncloser}";
-        byte[] wildcardHash = DnssecCanonicalizer.ComputeNsec3Sha1Hash(wildcard, paramRef.Salt, paramRef.Iterations);
-        foreach ((byte[] ownerHash, Nsec3RecordData data) in parsedEntries)
-        {
-            if (DnssecCanonicalizer.Nsec3CoversHash(ownerHash, data.NextHashedOwnerName, wildcardHash))
-            {
-                return true;
-            }
-        }
-
-        return optOutFlag;
+        return groups.Values.ToList();
     }
 
     /// <summary>
-    /// Determines whether negative <c>DS</c> authorities prove an unsigned zone delegation cut (carrying <c>NS</c> without <c>DS</c>
-    /// or RFC 5155 Opt-Out) as opposed to an intra-zone name where the parent zone remains authoritative.
+    /// Determines whether cryptographically verified <c>NSEC</c>/<c>NSEC3</c> proofs in <paramref name="authorities"/>
+    /// prove an unsigned zone delegation cut (carrying <c>NS</c> without <c>DS</c> or RFC 5155 Opt-Out) rather than an
+    /// intra-zone name where the parent zone remains authoritative.
     /// </summary>
     /// <param name="childName">Child name queried for <c>DS</c>.</param>
+    /// <param name="parentZoneApex">Signed parent zone apex domain name.</param>
     /// <param name="authorities">Authority section records returned in the <c>DS</c> negative response.</param>
     /// <returns><see langword="true"/> if proven an unsigned delegated cut (transition to <see cref="DnssecStatus.Insecure"/>).</returns>
-    private static bool IsUnsignedDelegationProof(string childName, IReadOnlyList<DnsResourceRecord> authorities)
+    private static bool IsUnsignedDelegationProof(string childName, string parentZoneApex, IReadOnlyList<DnsResourceRecord> authorities)
     {
         foreach (DnsResourceRecord rr in authorities)
         {
             if (rr.Type == 47 && rr.ParsedData is NsecRecordData nsec &&
                 DnsNameUtil.NormalizeFqdn(rr.Name) == childName)
             {
-                // Zone cut has NS bit set without DS bit (and without SOA if parent-side delegation).
+                // Signed zone cut has NS bit set without DS bit.
                 return DnssecCanonicalizer.TypeBitmapContains(nsec.TypeBitMaps, 2) &&
                        !DnssecCanonicalizer.TypeBitmapContains(nsec.TypeBitMaps, 43);
             }
 
-            if (rr.Type == 50 && rr.ParsedData is Nsec3RecordData nsec3)
+            if (rr.Type == 50 && rr.ParsedData is Nsec3RecordData nsec3 &&
+                nsec3.HashAlgorithm == 1 && nsec3.Iterations <= MaxNsec3Iterations)
             {
-                byte[] childHash = DnssecCanonicalizer.ComputeNsec3Sha1Hash(childName, nsec3.Salt, nsec3.Iterations);
                 string ownerNorm = DnsNameUtil.NormalizeFqdn(rr.Name);
+                if (!string.Equals(DnsNameUtil.GetParentDomain(ownerNorm), parentZoneApex, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                byte[] childHash = DnssecCanonicalizer.ComputeNsec3Sha1Hash(childName, nsec3.Salt, nsec3.Iterations);
                 int dot = ownerNorm.IndexOf('.');
                 string hashLabel = dot > 0 ? ownerNorm[..dot] : ownerNorm;
                 if (DnssecCanonicalizer.TryDecodeBase32Hex(hashLabel, out byte[] ownerHash) &&
@@ -1142,8 +1657,7 @@ internal sealed class DnssecValidator : IDnssecValidator
             }
         }
 
-        // If authoritative NS records for childName appeared alongside referral/authorities without SOA at child, treat as delegation cut.
-        return authorities.Any(a => a.Type == 2 && DnsNameUtil.NormalizeFqdn(a.Name) == childName);
+        return false;
     }
 
     /// <summary>Finds the longest ancestor of <paramref name="qname"/> bounded at <paramref name="zoneApex"/> to check wildcard coverage.</summary>
@@ -1159,7 +1673,6 @@ internal sealed class DnssecValidator : IDnssecValidator
         string? cursor = DnsNameUtil.GetParentDomain(qname);
         while (cursor is not null && DnsNameUtil.IsSubdomainOrEqual(cursor, zoneApex))
         {
-            // Check whether any NSEC proves cursor exists (exact match) or zone apex serves as fallback encloser.
             if (nsecRecords.Any(r => DnsNameUtil.NormalizeFqdn(r.Name) == cursor) || cursor == zoneApex)
             {
                 return cursor;

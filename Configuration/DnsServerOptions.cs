@@ -84,11 +84,17 @@ internal sealed class DnsServerOptions
     /// <summary>Maximizes returned DNS information by harvesting and stuffing all namespace records into the cache and response.</summary>
     public bool MaximizeNamespaceResponses { get; set; } = true;
 
-    /// <summary>Bounded sub-budget applied to parallel namespace RR type harvesting per top-level query.</summary>
-    public TimeSpan NamespaceHarvestTimeout { get; set; } = TimeSpan.FromMilliseconds(1500);
+    /// <summary>Bounded sub-budget applied per background domain scrape across all configured RR types.</summary>
+    public TimeSpan NamespaceHarvestTimeout { get; set; } = TimeSpan.FromSeconds(8);
 
-    /// <summary>Core DNS RR types proactively harvested across the queried domain namespace into the cache.</summary>
-    public List<string> NamespaceHarvestTypes { get; set; } = new() { "A", "AAAA", "NS", "MX", "TXT", "SOA", "CAA", "HTTPS" };
+    /// <summary>Comprehensive queryable DNS RR types scraped non-recursively in the background for queried domains.</summary>
+    public List<string> NamespaceHarvestTypes { get; set; } = new()
+    {
+        "A", "AAAA", "NS", "SOA", "MX", "TXT", "CNAME", "PTR", "SRV", "CAA",
+        "HTTPS", "SVCB", "NAPTR", "TLSA", "SSHFP", "URI", "LOC", "HINFO",
+        "RP", "AFSDB", "KX", "RT", "DNAME", "SPF", "DS", "DNSKEY",
+        "CDS", "CDNSKEY", "SMIMEA", "OPENPGPKEY", "CERT", "NSEC3PARAM", "CSYNC", "ZONEMD"
+    };
 
     /// <summary>Lifetime request count threshold above which a requested domain enters the Priority Domain List (count &gt; threshold).</summary>
     public int PriorityDomainRequestThreshold { get; set; } = 10;

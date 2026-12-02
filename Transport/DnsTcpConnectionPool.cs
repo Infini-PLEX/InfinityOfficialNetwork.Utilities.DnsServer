@@ -27,7 +27,7 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Transport;
 /// and serializes successor socket creation behind draining predecessor sockets so only one socket exists per endpoint.
 /// </para>
 /// </remarks>
-internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
+internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
 {
     private const long DsoUnsupportedCacheTtlMs = 30 * 60_000L;
 
@@ -105,9 +105,7 @@ internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
             if (attemptEdns &&
                 ((result.Message.EdnsInfo is null && effectiveRcode is 1 or 4) || effectiveRcode == 16))
             {
-                _logger.LogDebug(
-                    "Upstream {EndPoint} returned {RCode} (EdnsInfo={HasOpt}) with EDNS0; falling back to plain DNS per RFC 6891 §6.2.2.",
-                    endPoint, DnsTypes.FormatRCode(effectiveRcode), result.Message.EdnsInfo is not null);
+                Log_EdnsFallbackToPlainDns(endPoint, DnsTypes.FormatRCode(effectiveRcode), result.Message.EdnsInfo is not null);
                 attemptEdns = false;
                 continue;
             }
@@ -152,9 +150,7 @@ internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
             {
                 var exhaustedEx = new TimeoutException(
                     $"Timed out after {queryTimeout.TotalSeconds:0.#}s waiting for TCP exchange with {endPoint}.");
-                _logger.LogWarning(exhaustedEx,
-                    "Upstream TCP exchange budget exhausted before attempt #{Attempt} to {EndPoint} for {QName} {QType}.",
-                    attempt + 1, endPoint, spec.DomainName, DnsTypes.FormatRecordType(spec.QType));
+                Log_ExchangeBudgetExhausted(exhaustedEx, attempt + 1, endPoint, spec.DomainName, DnsTypes.FormatRecordType(spec.QType));
                 throw exhaustedEx;
             }
 
@@ -183,14 +179,13 @@ internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
                 {
                     if (timeoutUnits == 0)
                     {
-                        _logger.LogDebug("Upstream {EndPoint} signaled RFC 7828 keepalive timeout=0; draining worker.", endPoint);
+                        Log_UpstreamKeepaliveCloseRequested(endPoint);
                         worker.NotifyServerRequestedClose();
                     }
                     else
                     {
                         TimeSpan negotiated = TimeSpan.FromMilliseconds(timeoutUnits * 100.0);
-                        _logger.LogDebug("Upstream {EndPoint} negotiated RFC 7828 TCP idle timeout={TimeoutMs}ms.",
-                            endPoint, negotiated.TotalMilliseconds);
+                        Log_UpstreamKeepaliveNegotiated(endPoint, (long)Math.Round(negotiated.TotalMilliseconds));
                         worker.UpdateServerIdleTimeout(negotiated, "RFC7828-Negotiated");
                     }
                 }
@@ -204,7 +199,7 @@ internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
             }
             catch (ConnectionBrokenException ex) when (attempt == 0)
             {
-                _logger.LogDebug(ex, "TCP connection to {EndPoint} broke during attempt #1; retrying once on fresh connection.", endPoint);
+                Log_ConnectionBrokenRetrying(ex, endPoint);
                 continue;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -217,8 +212,12 @@ internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
                 var timeoutEx = new TimeoutException(
                     $"Timed out after {queryTimeout.TotalSeconds:0.#}s waiting for TCP response from {endPoint}.");
                 workItem.MarkTimedOut(timeoutEx.Message);
-                _logger.LogWarning(timeoutEx, "Upstream TCP query timed out after {TimeoutSeconds}s to {EndPoint} for {QName} {QType}.",
-                    queryTimeout.TotalSeconds, endPoint, spec.DomainName, DnsTypes.FormatRecordType(spec.QType));
+                Log_UpstreamQueryTimedOut(
+                    timeoutEx,
+                    Math.Round(queryTimeout.TotalSeconds, 2),
+                    endPoint,
+                    spec.DomainName,
+                    DnsTypes.FormatRecordType(spec.QType));
                 throw timeoutEx;
             }
         }
@@ -289,9 +288,7 @@ internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
                 throw new ObjectDisposedException(nameof(DnsTcpConnectionPool));
             }
 
-            _logger.LogDebug(
-                "Created dedicated TCP worker for upstream endpoint {EndPoint} (HadPredecessor={HasPred}, DsoKnownUnsupported={DsoUnsupported}).",
-                endPoint, predecessorCompletion is not null, initialDsoUnsupported);
+            Log_CreatedTcpWorker(endPoint, predecessorCompletion is not null, initialDsoUnsupported);
 
             return replacement;
         }
@@ -348,7 +345,7 @@ internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
             ("ScopeType", "Internal"),
             ("InternalScope", nameof(DnsTcpConnectionPool) + ".Shutdown")));
 
-        _logger.LogInformation("Disposing DnsTcpConnectionPool and shutting down {Count} active workers...", _workers.Count);
+        Log_DisposingConnectionPool(_workers.Count);
         _poolCts.Cancel();
 
         // Snapshot active and draining workers under lock before initiating concurrent shutdown.
@@ -375,7 +372,7 @@ internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "Exception awaiting worker completions during pool disposal.");
+                Log_DisposeWorkerWaitException(ex);
             }
         }
 
@@ -383,4 +380,58 @@ internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool
         _dsoUnsupportedUntil.Clear();
         _poolCts.Dispose();
     }
+
+    /// <summary>Logs RFC 6891 plain-DNS fallback after an upstream rejected EDNS0.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Upstream {EndPoint} returned {RCode} (EdnsInfo={HasOpt}) with EDNS0; falling back to plain DNS per RFC 6891 §6.2.2.")]
+    private partial void Log_EdnsFallbackToPlainDns(IPEndPoint endPoint, string rCode, bool hasOpt);
+
+    /// <summary>Logs exhaustion of the upstream TCP exchange budget before an attempt.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "Upstream TCP exchange budget exhausted before attempt #{Attempt} to {EndPoint} for {QName} {QType}.")]
+    private partial void Log_ExchangeBudgetExhausted(Exception ex, int attempt, IPEndPoint endPoint, string qName, string qType);
+
+    /// <summary>Logs an upstream RFC 7828 keepalive timeout=0 immediate drain request.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Upstream {EndPoint} signaled RFC 7828 keepalive timeout=0; draining worker.")]
+    private partial void Log_UpstreamKeepaliveCloseRequested(IPEndPoint endPoint);
+
+    /// <summary>Logs a peer-negotiated RFC 7828 idle timeout interval in milliseconds.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Upstream {EndPoint} negotiated RFC 7828 TCP idle timeout={TimeoutMs}ms.")]
+    private partial void Log_UpstreamKeepaliveNegotiated(IPEndPoint endPoint, long timeoutMs);
+
+    /// <summary>Logs a broken TCP worker connection that will be retried once on a fresh socket.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "TCP connection to {EndPoint} broke during attempt #1; retrying once on fresh connection.")]
+    private partial void Log_ConnectionBrokenRetrying(Exception ex, IPEndPoint endPoint);
+
+    /// <summary>Logs a per-exchange upstream TCP query timeout.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "Upstream TCP query timed out after {TimeoutSeconds}s to {EndPoint} for {QName} {QType}.")]
+    private partial void Log_UpstreamQueryTimedOut(Exception ex, double timeoutSeconds, IPEndPoint endPoint, string qName, string qType);
+
+    /// <summary>Logs allocation of a dedicated upstream <see cref="TcpServerWorker"/>.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Created dedicated TCP worker for upstream endpoint {EndPoint} (HadPredecessor={HasPred}, DsoKnownUnsupported={DsoUnsupported}).")]
+    private partial void Log_CreatedTcpWorker(IPEndPoint endPoint, bool hasPred, bool dsoUnsupported);
+
+    /// <summary>Logs connection pool shutdown and active worker count.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "Disposing DnsTcpConnectionPool and shutting down {Count} active workers...")]
+    private partial void Log_DisposingConnectionPool(int count);
+
+    /// <summary>Logs benign worker completion exceptions observed during pool shutdown.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Exception awaiting worker completions during pool disposal.")]
+    private partial void Log_DisposeWorkerWaitException(Exception ex);
 }

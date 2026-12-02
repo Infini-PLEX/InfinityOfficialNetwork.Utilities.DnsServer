@@ -26,7 +26,7 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Hosting;
 /// and writes detailed per-worker snapshots at <see cref="LogLevel.Debug"/> / <see cref="LogLevel.Trace"/>.
 /// </para>
 /// </remarks>
-internal sealed class DnsServerTelemetryService : BackgroundService
+internal sealed partial class DnsServerTelemetryService : BackgroundService
 {
     private readonly IDnsTcpConnectionPool _pool;
     private readonly IDnsRecordCache _cache;
@@ -76,10 +76,7 @@ internal sealed class DnsServerTelemetryService : BackgroundService
             ("InternalScope", nameof(DnsServerTelemetryService)),
             ("Component", nameof(DnsServerTelemetryService))));
 
-        _logger.LogDebug(
-            "Telemetry service active (IntervalSeconds={IntervalSeconds}, Verbose={Verbose}).",
-            _options.TelemetryIntervalSeconds,
-            _options.Verbose);
+        Log_TelemetryServiceActive(_options.TelemetryIntervalSeconds, _options.Verbose);
 
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(_options.TelemetryIntervalSeconds));
         try
@@ -96,9 +93,7 @@ internal sealed class DnsServerTelemetryService : BackgroundService
                 IReadOnlyList<ConnectionSnapshot> workers = _pool.GetSnapshots();
                 int backoffCount = _resolver.GetActiveBackoffCount();
 
-                _logger.LogInformation(
-                    "Server Telemetry: Mode={Mode}, ActiveUpstreamWorkers={ActiveWorkers}, CachedRecords={Records}, " +
-                    "CachedNxDomains={NxDomains}, CachedDelegations={Delegations}, ActiveEndpointBackoffs={Backoffs}",
+                Log_ServerTelemetrySnapshot(
                     _options.ResolutionMode,
                     workers.Count,
                     stats.RecordEntries,
@@ -110,15 +105,12 @@ internal sealed class DnsServerTelemetryService : BackgroundService
                 {
                     foreach (ConnectionSnapshot w in workers)
                     {
-                        _logger.LogDebug(
-                            "Worker Snapshot: Endpoint={Endpoint}, Usable={Usable}, ServerClose={ServerClose}, " +
-                            "IdleElapsedMs={IdleElapsedMs:0}, IdleTimeoutMs={IdleTimeoutMs:0}, Source={Source}, " +
-                            "QueriesCompleted={QueriesCompleted}, InFlight={InFlight}",
+                        Log_WorkerSnapshot(
                             w.RemoteEndPoint,
                             w.IsUsable,
                             w.ServerRequestedClose,
-                            w.IdleElapsed.TotalMilliseconds,
-                            w.IdleTimeout.TotalMilliseconds,
+                            (long)Math.Round(w.IdleElapsed.TotalMilliseconds),
+                            (long)Math.Round(w.IdleTimeout.TotalMilliseconds),
                             w.TimeoutSource,
                             w.QueriesCompleted,
                             w.InFlightCount);
@@ -129,7 +121,61 @@ internal sealed class DnsServerTelemetryService : BackgroundService
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
             // Normal termination when the host signals shutdown.
-            _logger.LogDebug("Telemetry background service stopping.");
+            Log_TelemetryServiceStopping();
         }
     }
+
+    /// <summary>Logs activation of the periodic telemetry background service.</summary>
+    /// <param name="intervalSeconds">Configured telemetry cadence in seconds.</param>
+    /// <param name="verbose">Whether verbose debug output is enabled.</param>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Telemetry service active (IntervalSeconds={IntervalSeconds}, Verbose={Verbose}).")]
+    private partial void Log_TelemetryServiceActive(int intervalSeconds, bool verbose);
+
+    /// <summary>Logs aggregate server cache, worker pool, and endpoint backoff metrics.</summary>
+    /// <param name="mode">Active DNS resolution mode.</param>
+    /// <param name="activeWorkers">Count of pooled upstream TCP workers.</param>
+    /// <param name="records">Positive/NODATA cache entry count.</param>
+    /// <param name="nxDomains">NXDOMAIN cache entry count.</param>
+    /// <param name="delegations">Delegation cache entry count.</param>
+    /// <param name="backoffs">Count of actively backed-off endpoints.</param>
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "Server Telemetry: Mode={Mode}, ActiveUpstreamWorkers={ActiveWorkers}, CachedRecords={Records}, CachedNxDomains={NxDomains}, CachedDelegations={Delegations}, ActiveEndpointBackoffs={Backoffs}")]
+    private partial void Log_ServerTelemetrySnapshot(
+        DnsResolutionMode mode,
+        int activeWorkers,
+        int records,
+        int nxDomains,
+        int delegations,
+        int backoffs);
+
+    /// <summary>Logs detailed idle/keep-alive and in-flight state for a single pooled upstream worker.</summary>
+    /// <param name="endpoint">Remote upstream IP endpoint.</param>
+    /// <param name="usable">Whether the worker is accepting requests.</param>
+    /// <param name="serverClose">Whether the remote peer requested close.</param>
+    /// <param name="idleElapsedMs">Elapsed idle duration in milliseconds.</param>
+    /// <param name="idleTimeoutMs">Active idle timeout ceiling in milliseconds.</param>
+    /// <param name="source">Origin of the current idle timeout setting.</param>
+    /// <param name="queriesCompleted">Total queries completed over this worker.</param>
+    /// <param name="inFlight">Currently outstanding pipelined queries.</param>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Worker Snapshot: Endpoint={Endpoint}, Usable={Usable}, ServerClose={ServerClose}, IdleElapsedMs={IdleElapsedMs}, IdleTimeoutMs={IdleTimeoutMs}, Source={Source}, QueriesCompleted={QueriesCompleted}, InFlight={InFlight}")]
+    private partial void Log_WorkerSnapshot(
+        System.Net.IPEndPoint endpoint,
+        bool usable,
+        bool serverClose,
+        long idleElapsedMs,
+        long idleTimeoutMs,
+        string source,
+        long queriesCompleted,
+        int inFlight);
+
+    /// <summary>Logs shutdown termination of the telemetry service loop.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Telemetry background service stopping.")]
+    private partial void Log_TelemetryServiceStopping();
 }

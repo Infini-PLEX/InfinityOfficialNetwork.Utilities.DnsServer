@@ -32,7 +32,7 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Transport;
 /// <c>ScopeType=Internal</c> scopes so no cross-request log contamination occurs.
 /// </para>
 /// </remarks>
-internal sealed class TcpServerWorker
+internal sealed partial class TcpServerWorker
 {
     private readonly IPEndPoint _endPoint;
     private readonly ConcurrentDictionary<IPEndPoint, TcpServerWorker> _registry;
@@ -244,7 +244,7 @@ internal sealed class TcpServerWorker
             // Ensure any draining predecessor socket to the same endpoint finishes closing first.
             if (_predecessorCompletion is not null)
             {
-                _logger.LogDebug("Waiting for predecessor TCP worker on {EndPoint} to close its socket...", _endPoint);
+                Log_WaitingForPredecessor(_endPoint);
                 try { await _predecessorCompletion; } catch { }
             }
 
@@ -259,7 +259,7 @@ internal sealed class TcpServerWorker
 
                     if (item.IsCancelled)
                     {
-                        _logger.LogDebug("Skipping already canceled queued query item for {EndPoint}.", _endPoint);
+                        Log_SkippingCanceledQuery(_endPoint);
                         continue;
                     }
 
@@ -267,7 +267,7 @@ internal sealed class TcpServerWorker
                     {
                         item.Completion.TrySetException(new TimeoutException(
                             $"Queued DNS-over-TCP query for {_endPoint} expired before dispatch."));
-                        _logger.LogDebug("Expired queued query item before TCP dispatch to {EndPoint}.", _endPoint);
+                        Log_ExpiredQueuedQuery(_endPoint);
                         continue;
                     }
 
@@ -301,7 +301,7 @@ internal sealed class TcpServerWorker
                         }
                         catch (Exception ex)
                         {
-                            _logger.LogWarning(ex, "Failed to open upstream TCP socket to {EndPoint}: {Message}", _endPoint, ex.Message);
+                            Log_OpenSocketFailed(_endPoint, ex.GetType().Name, ex.Message);
                             item.Completion.TrySetException(ex);
                             continue;
                         }
@@ -332,8 +332,7 @@ internal sealed class TcpServerWorker
                     _inFlight.IsEmpty &&
                     Volatile.Read(ref _consecutiveTimeouts) >= 2)
                 {
-                    _logger.LogWarning("Resetting suspect upstream TCP connection to {EndPoint} after {Timeouts} consecutive query timeouts.",
-                        _endPoint, Volatile.Read(ref _consecutiveTimeouts));
+                    Log_ResettingSuspectConnection(_endPoint, Volatile.Read(ref _consecutiveTimeouts));
                     await CleanupSocketAsync(tcpClient, readerDeadCts, readerTask);
                     tcpClient = null;
                     stream = null;
@@ -372,7 +371,7 @@ internal sealed class TcpServerWorker
                         _registry.TryRemove(new KeyValuePair<IPEndPoint, TcpServerWorker>(_endPoint, this));
                     }
 
-                    _logger.LogDebug("Exiting upstream TCP worker for {EndPoint} (no open socket and no pending work).", _endPoint);
+                    Log_ExitingNoSocket(_endPoint);
                     break;
                 }
 
@@ -397,8 +396,7 @@ internal sealed class TcpServerWorker
                         _registry.TryRemove(new KeyValuePair<IPEndPoint, TcpServerWorker>(_endPoint, this));
                     }
 
-                    _logger.LogDebug("Shutting down idle upstream TCP worker for {EndPoint} after {IdleMs}ms inactivity.",
-                        _endPoint, effectiveIdleTimeoutMs);
+                    Log_ExitingIdle(_endPoint, effectiveIdleTimeoutMs);
                     break;
                 }
 
@@ -453,7 +451,7 @@ internal sealed class TcpServerWorker
 
                             if (socketBroken)
                             {
-                                _logger.LogDebug("Keep-alive probe detected dead/broken cached TCP socket to {EndPoint}; closing socket.", _endPoint);
+                                Log_KeepAliveDetectedBrokenSocket(_endPoint);
                                 await CleanupSocketAsync(tcpClient, readerDeadCts, readerTask);
                                 tcpClient = null;
                                 stream = null;
@@ -575,8 +573,7 @@ internal sealed class TcpServerWorker
                     int timeouts = Interlocked.Increment(ref _consecutiveTimeouts);
                     item.Completion.TrySetException(new TimeoutException(
                         $"In-flight DNS-over-TCP query TxId=0x{kvp.Key:X4} to {_endPoint} expired."));
-                    _logger.LogDebug("Swept expired in-flight query TxId=0x{TxId:X4} from {EndPoint} (ConsecutiveTimeouts={Timeouts}).",
-                        kvp.Key, _endPoint, timeouts);
+                    Log_SweptExpiredInFlight($"0x{kvp.Key:X4}", _endPoint, timeouts);
                 }
             }
         }
@@ -590,8 +587,7 @@ internal sealed class TcpServerWorker
     /// <returns>Connected <see cref="TcpClient"/> and its underlying <see cref="NetworkStream"/>.</returns>
     private async Task<(TcpClient Client, NetworkStream Stream)> OpenSocketAsync(CancellationToken shutdownToken)
     {
-        _logger.LogDebug("Opening upstream TCP connection to {EndPoint} (ConnectTimeout={TimeoutMs}ms)...",
-            _endPoint, _options.UpstreamConnectTimeout.TotalMilliseconds);
+        Log_OpeningSocket(_endPoint, (long)Math.Round(_options.UpstreamConnectTimeout.TotalMilliseconds));
 
         var tcpClient = new TcpClient(_endPoint.AddressFamily) { NoDelay = true };
         try
@@ -606,15 +602,14 @@ internal sealed class TcpServerWorker
             }
             catch (Exception ex) when (ex is SocketException or PlatformNotSupportedException)
             {
-                _logger.LogDebug(ex, "TCP keepalive socket option parameters unsupported on this OS.");
+                Log_KeepAliveOptionsUnsupported(ex);
             }
 
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
             connectCts.CancelAfter(_options.UpstreamConnectTimeout);
 
             await tcpClient.ConnectAsync(_endPoint.Address, _endPoint.Port, connectCts.Token);
-            _logger.LogDebug("Connected upstream TCP socket {LocalEndPoint} -> {RemoteEndPoint}.",
-                tcpClient.Client.LocalEndPoint, _endPoint);
+            Log_ConnectedSocket(tcpClient.Client.LocalEndPoint, _endPoint);
 
             return (tcpClient, tcpClient.GetStream());
         }
@@ -673,8 +668,7 @@ internal sealed class TcpServerWorker
 #if DEBUG
         if (_logger.IsEnabled(LogLevel.Trace))
         {
-            _logger.LogTrace("Writing upstream TCP DNS frame (UpstreamTxId=0x{TxId:X4}, Reused={Reused}, Length={Length}): {Hex}",
-                txId, item.WasReusedConnection, payload.Length, Convert.ToHexString(payload));
+            Log_WritingFrameTrace($"0x{txId:X4}", item.WasReusedConnection, payload.Length, Convert.ToHexString(payload));
         }
 #endif
 
@@ -690,8 +684,7 @@ internal sealed class TcpServerWorker
         catch (Exception ex)
         {
             _inFlight.TryRemove(txId, out _);
-            _logger.LogWarning(ex, "Failed writing upstream TCP DNS frame (TxId=0x{TxId:X4}) to {EndPoint}: {Message}",
-                txId, _endPoint, ex.Message);
+            Log_WriteFrameFailed($"0x{txId:X4}", _endPoint, ex.GetType().Name, ex.Message);
             item.Completion.TrySetException(new ConnectionBrokenException($"TCP write to {_endPoint} failed.", ex));
             return false;
         }
@@ -787,7 +780,7 @@ internal sealed class TcpServerWorker
                 BinaryPrimitives.WriteUInt32BigEndian(s[22..26], (uint)Interlocked.Read(ref _dsoKeepAliveIntervalMs));
             }
 
-            _logger.LogDebug("Sending RFC 8490 DSO KeepAlive probe (TxId=0x{TxId:X4}) to idle upstream {EndPoint}.", probeId, _endPoint);
+            Log_SendingDsoProbe($"0x{probeId:X4}", _endPoint);
 
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
             cts.CancelAfter(TimeSpan.FromMilliseconds(probeTimeoutMs));
@@ -822,20 +815,18 @@ internal sealed class TcpServerWorker
                         }
                     }
 
-                    _logger.LogDebug(
-                        "Upstream {EndPoint} confirmed RFC 8490 DSO KeepAlive (ServerIdleMs={ServerIdleMs}, DsoIntervalMs={IntervalMs}).",
-                        _endPoint, Interlocked.Read(ref _serverIdleTimeoutMs), Interlocked.Read(ref _dsoKeepAliveIntervalMs));
+                    Log_DsoProbeConfirmed(_endPoint, Interlocked.Read(ref _serverIdleTimeoutMs), Interlocked.Read(ref _dsoKeepAliveIntervalMs));
                     return (DsoSupportState.Supported, false);
                 }
             }
 
-            _logger.LogDebug("Upstream {EndPoint} rejected/does not support RFC 8490 DSO KeepAlive; caching DSO-unsupported status.", _endPoint);
+            Log_DsoProbeRejected(_endPoint);
             _markEndpointDsoUnsupported();
             return (DsoSupportState.Unsupported, false);
         }
         catch (ConnectionBrokenException ex)
         {
-            _logger.LogDebug(ex, "Upstream {EndPoint} closed socket during DSO KeepAlive probe; caching DSO-unsupported status.", _endPoint);
+            Log_DsoProbeClosedSocket(ex, _endPoint);
             _markEndpointDsoUnsupported();
             return (DsoSupportState.Unsupported, true);
         }
@@ -846,7 +837,7 @@ internal sealed class TcpServerWorker
                 return (dsoState, false);
             }
 
-            _logger.LogDebug(ex, "DSO KeepAlive probe to {EndPoint} failed/timed out; caching DSO-unsupported status.", _endPoint);
+            Log_DsoProbeFailed(ex, _endPoint);
             _markEndpointDsoUnsupported();
             return (DsoSupportState.Unsupported, ex is IOException or SocketException);
         }
@@ -908,9 +899,12 @@ internal sealed class TcpServerWorker
             BinaryPrimitives.WriteUInt16BigEndian(framed.AsSpan(0, 2), (ushort)payload.Length);
             payload.CopyTo(framed.AsSpan(2));
 
-            _logger.LogDebug(
-                "Sending dummy keep-alive DNS query (TxId=0x{TxId:X4}, Name={QName}, Type={QType}, RD=false, EDNS={Edns}) to idle upstream {EndPoint}.",
-                probeId, dummySpec.DomainName, DnsTypes.FormatRecordType(dummySpec.QType), _dummyQueryUseEdns, _endPoint);
+            Log_SendingDummyProbe(
+                $"0x{probeId:X4}",
+                dummySpec.DomainName,
+                DnsTypes.FormatRecordType(dummySpec.QType),
+                _dummyQueryUseEdns,
+                _endPoint);
 
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
             cts.CancelAfter(TimeSpan.FromMilliseconds(probeTimeoutMs));
@@ -925,15 +919,14 @@ internal sealed class TcpServerWorker
             if (_dummyQueryUseEdns && ((parsed.EdnsInfo is null && rcode is 1 or 4) || rcode == 16))
             {
                 _dummyQueryUseEdns = false;
-                _logger.LogDebug("Disabling EDNS0 on future dummy keep-alive queries for {EndPoint} after RCode={RCode}.",
-                    _endPoint, DnsTypes.FormatRCode(rcode));
+                Log_DisablingDummyEdns(_endPoint, DnsTypes.FormatRCode(rcode));
             }
 
             if (parsed.EdnsInfo?.KeepaliveTimeoutCs is ushort timeoutUnits)
             {
                 if (timeoutUnits == 0)
                 {
-                    _logger.LogDebug("Upstream {EndPoint} signaled RFC 7828 keepalive timeout=0 on dummy keep-alive reply; draining worker.", _endPoint);
+                    Log_DummyRfc7828Close(_endPoint);
                     NotifyServerRequestedClose();
                 }
                 else
@@ -944,9 +937,13 @@ internal sealed class TcpServerWorker
             }
 
             long elapsedMs = Math.Max(0, Environment.TickCount64 - startTicks);
-            _logger.LogDebug(
-                "Dummy keep-alive DNS reply from {EndPoint} (TxId=0x{TxId:X4}): RCode={RCode}, ResponseBytes={Bytes}, ServerIdleMs={ServerIdleMs}, ElapsedMs={ElapsedMs}.",
-                _endPoint, probeId, DnsTypes.FormatRCode(rcode), reply.Length, Interlocked.Read(ref _serverIdleTimeoutMs), elapsedMs);
+            Log_DummyProbeReply(
+                _endPoint,
+                $"0x{probeId:X4}",
+                DnsTypes.FormatRCode(rcode),
+                reply.Length,
+                Interlocked.Read(ref _serverIdleTimeoutMs),
+                elapsedMs);
 
             return false;
         }
@@ -956,9 +953,7 @@ internal sealed class TcpServerWorker
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex,
-                "Dummy keep-alive DNS query failed/timed out on cached TCP socket to {EndPoint} (TxId=0x{TxId:X4}): {Message}",
-                _endPoint, probeId, ex.Message);
+            Log_DummyProbeFailed(ex, _endPoint, $"0x{probeId:X4}", ex.Message);
             return true;
         }
         finally
@@ -992,7 +987,7 @@ internal sealed class TcpServerWorker
                 bool gotHeader = await TcpStreamFraming.ReadExactOrCleanEofAsync(stream, lenBuf, deadCts.Token);
                 if (!gotHeader)
                 {
-                    _logger.LogDebug("Upstream {EndPoint} closed TCP connection cleanly (EOF).", _endPoint);
+                    Log_UpstreamEof(_endPoint);
                     failure = new ConnectionBrokenException($"Upstream {_endPoint} closed TCP connection (EOF).");
                     break;
                 }
@@ -1000,7 +995,7 @@ internal sealed class TcpServerWorker
                 ushort msgLen = BinaryPrimitives.ReadUInt16BigEndian(lenBuf);
                 if (msgLen < 12)
                 {
-                    _logger.LogWarning("Upstream {EndPoint} sent invalid DNS TCP frame length {MsgLen} (< 12 bytes).", _endPoint, msgLen);
+                    Log_UpstreamInvalidFrameLength(_endPoint, msgLen);
                     failure = new InvalidDataException($"Invalid DNS TCP response length {msgLen} from {_endPoint}.");
                     break;
                 }
@@ -1018,8 +1013,7 @@ internal sealed class TcpServerWorker
                 if (!isResponse)
                 {
                     byte opcode = (byte)((flags >> 11) & 0x0F);
-                    _logger.LogDebug("Ignored server-initiated upstream request frame (Opcode={Opcode}, TxId=0x{TxId:X4}) from {EndPoint}.",
-                        opcode, respId, _endPoint);
+                    Log_IgnoredServerRequest(opcode, $"0x{respId:X4}", _endPoint);
                     continue;
                 }
 
@@ -1041,16 +1035,14 @@ internal sealed class TcpServerWorker
 #if DEBUG
                     if (_logger.IsEnabled(LogLevel.Trace))
                     {
-                        _logger.LogTrace("Received upstream TCP response frame from {EndPoint} (UpstreamTxId=0x{TxId:X4}, Length={Length}): {Hex}",
-                            _endPoint, respId, payload.Length, Convert.ToHexString(payload));
+                        Log_ReceivedFrameTrace(_endPoint, $"0x{respId:X4}", payload.Length, Convert.ToHexString(payload));
                     }
 #endif
                     item.Completion.TrySetResult(payload);
                 }
                 else
                 {
-                    _logger.LogDebug("Dropped unsolicited/timed-out upstream TCP response (TxId=0x{TxId:X4}, Length={Length}) from {EndPoint}.",
-                        respId, payload.Length, _endPoint);
+                    Log_DroppedUnsolicitedFrame($"0x{respId:X4}", payload.Length, _endPoint);
                 }
             }
         }
@@ -1062,12 +1054,11 @@ internal sealed class TcpServerWorker
         {
             if (_inFlight.IsEmpty)
             {
-                _logger.LogDebug("Idle upstream TCP connection to {EndPoint} reset/closed by peer: {Message}", _endPoint, ex.Message);
+                Log_IdleSocketResetByPeer(_endPoint, ex.Message);
             }
             else
             {
-                _logger.LogWarning(ex, "Upstream TCP reader loop for {EndPoint} failed while {Count} queries were in flight: {Message}",
-                    _endPoint, _inFlight.Count, ex.Message);
+                Log_ReaderLoopFailedWhileInFlight(_endPoint, _inFlight.Count, ex.GetType().Name, ex.Message);
             }
 
             failure = ex is InvalidDataException
@@ -1173,4 +1164,134 @@ internal sealed class TcpServerWorker
         Rfc8490Dso,
         DummyDnsQuery
     }
+
+#if DEBUG
+    /// <summary>Logs outbound upstream TCP frame bytes at trace verbosity.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Trace,
+        Message = "Writing upstream TCP DNS frame (UpstreamTxId={TxId}, Reused={Reused}, Length={Length}): {Hex}")]
+    private partial void Log_WritingFrameTrace(string txId, bool reused, int length, string hex);
+
+    /// <summary>Logs inbound upstream TCP response frame bytes at trace verbosity.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Trace,
+        Message = "Received upstream TCP response frame from {EndPoint} (UpstreamTxId={TxId}, Length={Length}): {Hex}")]
+    private partial void Log_ReceivedFrameTrace(IPEndPoint endPoint, string txId, int length, string hex);
+#endif
+
+    /// <summary>Logs awaiting closure of a draining predecessor worker before opening a replacement socket.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Waiting for predecessor TCP worker on {EndPoint} to close its socket...")]
+    private partial void Log_WaitingForPredecessor(IPEndPoint endPoint);
+
+    /// <summary>Logs skipping an already-canceled queued query work item.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Skipping already canceled queued query item for {EndPoint}.")]
+    private partial void Log_SkippingCanceledQuery(IPEndPoint endPoint);
+
+    /// <summary>Logs expiration of a queued query item prior to TCP dispatch.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Expired queued query item before TCP dispatch to {EndPoint}.")]
+    private partial void Log_ExpiredQueuedQuery(IPEndPoint endPoint);
+
+    /// <summary>Logs an upstream TCP socket connect failure at informational severity without noisy stack traces.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Failed to open upstream TCP socket to {EndPoint} ({ErrorType}): {Message}")]
+    private partial void Log_OpenSocketFailed(IPEndPoint endPoint, string errorType, string message);
+
+    /// <summary>Logs recycling a cached TCP connection after consecutive query timeouts.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Resetting suspect upstream TCP connection to {EndPoint} after {Timeouts} consecutive query timeouts.")]
+    private partial void Log_ResettingSuspectConnection(IPEndPoint endPoint, int timeouts);
+
+    /// <summary>Logs normal worker exit when no live socket or pending work remains.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Exiting upstream TCP worker for {EndPoint} (no open socket and no pending work).")]
+    private partial void Log_ExitingNoSocket(IPEndPoint endPoint);
+
+    /// <summary>Logs idle shutdown of an upstream TCP worker after exceeding configured inactivity timeout.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Shutting down idle upstream TCP worker for {EndPoint} after {IdleMs}ms inactivity.")]
+    private partial void Log_ExitingIdle(IPEndPoint endPoint, long idleMs);
+
+    /// <summary>Logs closure of a cached TCP socket detected broken by an application-layer keep-alive probe.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Keep-alive probe detected dead/broken cached TCP socket to {EndPoint}; closing socket.")]
+    private partial void Log_KeepAliveDetectedBrokenSocket(IPEndPoint endPoint);
+
+    /// <summary>Logs sweeping of an expired in-flight DNS-over-TCP query.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Swept expired in-flight query TxId={TxId} from {EndPoint} (ConsecutiveTimeouts={Timeouts}).")]
+    private partial void Log_SweptExpiredInFlight(string txId, IPEndPoint endPoint, int timeouts);
+
+    /// <summary>Logs initiation of an outbound TCP connect attempt.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Opening upstream TCP connection to {EndPoint} (ConnectTimeout={TimeoutMs}ms)...")]
+    private partial void Log_OpeningSocket(IPEndPoint endPoint, long timeoutMs);
+
+    /// <summary>Logs OS lack of support for granular TCP keep-alive socket parameters.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "TCP keepalive socket option parameters unsupported on this OS.")]
+    private partial void Log_KeepAliveOptionsUnsupported(Exception ex);
+
+    /// <summary>Logs successful establishment of an outbound upstream TCP connection.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Connected upstream TCP socket {LocalEndPoint} -> {RemoteEndPoint}.")]
+    private partial void Log_ConnectedSocket(EndPoint? localEndPoint, IPEndPoint remoteEndPoint);
+
+    /// <summary>Logs failure writing an outbound DNS-over-TCP frame at informational severity.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Failed writing upstream TCP DNS frame (TxId={TxId}) to {EndPoint} ({ErrorType}): {Message}")]
+    private partial void Log_WriteFrameFailed(string txId, IPEndPoint endPoint, string errorType, string message);
+
+    /// <summary>Logs dispatch of an RFC 8490 DSO KeepAlive probe.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Sending RFC 8490 DSO KeepAlive probe (TxId={TxId}) to idle upstream {EndPoint}.")]
+    private partial void Log_SendingDsoProbe(string txId, IPEndPoint endPoint);
+
+    /// <summary>Logs upstream confirmation of RFC 8490 DSO KeepAlive parameters.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream {EndPoint} confirmed RFC 8490 DSO KeepAlive (ServerIdleMs={ServerIdleMs}, DsoIntervalMs={IntervalMs}).")]
+    private partial void Log_DsoProbeConfirmed(IPEndPoint endPoint, long serverIdleMs, long intervalMs);
+
+    /// <summary>Logs upstream rejection or non-support of RFC 8490 DSO KeepAlive.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream {EndPoint} rejected/does not support RFC 8490 DSO KeepAlive; caching DSO-unsupported status.")]
+    private partial void Log_DsoProbeRejected(IPEndPoint endPoint);
+
+    /// <summary>Logs remote socket closure during an RFC 8490 DSO probe.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream {EndPoint} closed socket during DSO KeepAlive probe; caching DSO-unsupported status.")]
+    private partial void Log_DsoProbeClosedSocket(Exception ex, IPEndPoint endPoint);
+
+    /// <summary>Logs timeout or socket failure during an RFC 8490 DSO probe.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "DSO KeepAlive probe to {EndPoint} failed/timed out; caching DSO-unsupported status.")]
+    private partial void Log_DsoProbeFailed(Exception ex, IPEndPoint endPoint);
+
+    /// <summary>Logs dispatch of a configured dummy DNS-over-TCP keep-alive probe.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Sending dummy keep-alive DNS query (TxId={TxId}, Name={QName}, Type={QType}, RD=false, EDNS={Edns}) to idle upstream {EndPoint}.")]
+    private partial void Log_SendingDummyProbe(string txId, string qName, string qType, bool edns, IPEndPoint endPoint);
+
+    /// <summary>Logs disabling EDNS0 on future dummy keep-alive probes for an endpoint after FORMERR/NOTIMP/BADVERS.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Disabling EDNS0 on future dummy keep-alive queries for {EndPoint} after RCode={RCode}.")]
+    private partial void Log_DisablingDummyEdns(IPEndPoint endPoint, string rCode);
+
+    /// <summary>Logs upstream RFC 7828 zero-timeout close notice received on a dummy keep-alive response.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream {EndPoint} signaled RFC 7828 keepalive timeout=0 on dummy keep-alive reply; draining worker.")]
+    private partial void Log_DummyRfc7828Close(IPEndPoint endPoint);
+
+    /// <summary>Logs a healthy response to a dummy DNS-over-TCP keep-alive query.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Dummy keep-alive DNS reply from {EndPoint} (TxId={TxId}): RCode={RCode}, ResponseBytes={Bytes}, ServerIdleMs={ServerIdleMs}, ElapsedMs={ElapsedMs}.")]
+    private partial void Log_DummyProbeReply(IPEndPoint endPoint, string txId, string rCode, int bytes, long serverIdleMs, long elapsedMs);
+
+    /// <summary>Logs failure or timeout of a dummy keep-alive query probe.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Dummy keep-alive DNS query failed/timed out on cached TCP socket to {EndPoint} (TxId={TxId}): {Message}")]
+    private partial void Log_DummyProbeFailed(Exception ex, IPEndPoint endPoint, string txId, string message);
+
+    /// <summary>Logs clean remote FIN/EOF on an upstream TCP socket.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream {EndPoint} closed TCP connection cleanly (EOF).")]
+    private partial void Log_UpstreamEof(IPEndPoint endPoint);
+
+    /// <summary>Logs receipt of a malformed sub-12-byte DNS-over-TCP frame from an upstream peer.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Upstream {EndPoint} sent invalid DNS TCP frame length {MsgLen} (< 12 bytes).")]
+    private partial void Log_UpstreamInvalidFrameLength(IPEndPoint endPoint, ushort msgLen);
+
+    /// <summary>Logs ignoring a non-response upstream DNS frame.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Ignored server-initiated upstream request frame (Opcode={Opcode}, TxId={TxId}) from {EndPoint}.")]
+    private partial void Log_IgnoredServerRequest(byte opcode, string txId, IPEndPoint endPoint);
+
+    /// <summary>Logs dropping an unsolicited or timed-out upstream response frame.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Dropped unsolicited/timed-out upstream TCP response (TxId={TxId}, Length={Length}) from {EndPoint}.")]
+    private partial void Log_DroppedUnsolicitedFrame(string txId, int length, IPEndPoint endPoint);
+
+    /// <summary>Logs idle upstream socket reset when no client queries are in flight.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Idle upstream TCP connection to {EndPoint} reset/closed by peer: {Message}")]
+    private partial void Log_IdleSocketResetByPeer(IPEndPoint endPoint, string message);
+
+    /// <summary>Logs upstream reader loop disconnect/error while queries were in flight at informational severity.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "Upstream TCP reader loop for {EndPoint} failed while {Count} queries were in flight ({ErrorType}): {Message}")]
+    private partial void Log_ReaderLoopFailedWhileInFlight(IPEndPoint endPoint, int count, string errorType, string message);
 }

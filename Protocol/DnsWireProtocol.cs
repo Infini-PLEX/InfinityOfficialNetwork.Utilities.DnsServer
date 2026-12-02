@@ -29,7 +29,7 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Protocol;
 /// All methods are synchronous (no <c>ref</c> spans cross async boundaries) and thread-safe.
 /// </para>
 /// </remarks>
-internal static class DnsWireProtocol
+internal static partial class DnsWireProtocol
 {
     private const int MaxRRsPerMessage = 2048;
     private const string Base32HexAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
@@ -148,9 +148,15 @@ internal static class DnsWireProtocol
 #if DEBUG
         if (logger?.IsEnabled(LogLevel.Trace) == true)
         {
-            logger.LogTrace(
-                "Parsed Incoming Query: TxId=0x{TxId:X4}, Opcode={Opcode}, QD={Qd}, AN={An}, NS={Ns}, AR={Ar}, QName={QName}, QType={QType}, Edns={Edns}",
-                id, opcode, qdCount, anCount, nsCount, arCount, question?.Name,
+            Log_ParsedIncomingQueryTrace(
+                logger,
+                $"0x{id:X4}",
+                opcode,
+                qdCount,
+                anCount,
+                nsCount,
+                arCount,
+                question?.Name ?? "none",
                 question is not null ? DnsTypes.FormatRecordType(question.QType) : "none",
                 clientEdns is not null ? $"v{clientEdns.Version}/UDP={clientEdns.UdpPayloadSize}/DO={clientEdns.DnssecOk}" : "none");
         }
@@ -291,8 +297,15 @@ internal static class DnsWireProtocol
                 {
                     writer.RollbackTo(checkpoint);
                     truncated = true;
-                    logger?.LogDebug("Truncated Answer section atomically before RRSet ({Name}, {Type}) due to {MaxBytes}-byte limit per RFC 2181 §9.",
-                        rrSet.Key.Name, DnsTypes.FormatRecordType(rrSet.Key.Type), maxBytes);
+                    if (logger is not null)
+                    {
+                        Log_TruncatedSectionBeforeRrSet(
+                            logger,
+                            "Answer",
+                            rrSet.Key.Name,
+                            DnsTypes.FormatRecordType(rrSet.Key.Type),
+                            maxBytes);
+                    }
                     break;
                 }
 
@@ -332,8 +345,15 @@ internal static class DnsWireProtocol
                     {
                         writer.RollbackTo(checkpoint);
                         truncated = true;
-                        logger?.LogDebug("Truncated Authority section atomically before RRSet ({Name}, {Type}) due to {MaxBytes}-byte limit per RFC 2181 §9.",
-                            rrSet.Key.Name, DnsTypes.FormatRecordType(rrSet.Key.Type), maxBytes);
+                        if (logger is not null)
+                        {
+                            Log_TruncatedSectionBeforeRrSet(
+                                logger,
+                                "Authority",
+                                rrSet.Key.Name,
+                                DnsTypes.FormatRecordType(rrSet.Key.Type),
+                                maxBytes);
+                        }
                         break;
                     }
 
@@ -367,8 +387,14 @@ internal static class DnsWireProtocol
                     if (!setFit)
                     {
                         writer.RollbackTo(checkpoint);
-                        logger?.LogDebug("Omitted Additional RRSet ({Name}, {Type}) from response due to {MaxBytes}-byte limit per RFC 2181 §9.",
-                            rrSet.Key.Name, DnsTypes.FormatRecordType(rrSet.Key.Type), maxBytes);
+                        if (logger is not null)
+                        {
+                            Log_OmittedAdditionalRrSet(
+                                logger,
+                                rrSet.Key.Name,
+                                DnsTypes.FormatRecordType(rrSet.Key.Type),
+                                maxBytes);
+                        }
                     }
                     else
                     {
@@ -674,8 +700,10 @@ internal static class DnsWireProtocol
             {
                 if ((ttl & 0x80000000u) != 0)
                 {
-                    logger?.LogDebug("Upstream RR ({Name}, {Type}) had MSB set in TTL (0x{Ttl:X8}); clamping to 0 per RFC 2181 §8.",
-                        name, DnsTypes.FormatRecordType(rrType), ttl);
+                    if (logger is not null)
+                    {
+                        Log_UpstreamRrMsbTtlClamped(logger, name, DnsTypes.FormatRecordType(rrType), $"0x{ttl:X8}");
+                    }
                     ttl = 0;
                 }
 
@@ -685,8 +713,14 @@ internal static class DnsWireProtocol
 #if DEBUG
             if (logger?.IsEnabled(LogLevel.Trace) == true)
             {
-                logger.LogTrace("  [{Section}] {Name} TTL={Ttl} {Class} {Type} {RData}",
-                    sectionName, name, ttl, DnsTypes.FormatClass(rrClass), DnsTypes.FormatRecordType(rrType), rdataDisplay);
+                Log_ParsedResourceRecordTrace(
+                    logger,
+                    sectionName,
+                    name,
+                    ttl,
+                    DnsTypes.FormatClass(rrClass),
+                    DnsTypes.FormatRecordType(rrType),
+                    rdataDisplay);
             }
 #endif
 
@@ -747,7 +781,10 @@ internal static class DnsWireProtocol
                         {
                             throw new InvalidDataException($"Invalid RFC 7873 DNS COOKIE option length {optLen}.");
                         }
-                        logger?.LogDebug("Upstream returned non-standard COOKIE option length {Len}.", optLen);
+                        if (logger is not null)
+                        {
+                            Log_UpstreamNonStandardCookieLength(logger, optLen);
+                        }
                     }
                     summary.Add($"COOKIE={Convert.ToHexString(optData)}");
                     break;
@@ -1472,4 +1509,72 @@ internal static class DnsWireProtocol
             return packet;
         }
     }
+
+#if DEBUG
+    /// <summary>Logs trace-level details of a decoded incoming client DNS query packet.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Trace,
+        Message = "Parsed Incoming Query: TxId={TxId}, Opcode={Opcode}, QD={Qd}, AN={An}, NS={Ns}, AR={Ar}, QName={QName}, QType={QType}, Edns={Edns}")]
+    private static partial void Log_ParsedIncomingQueryTrace(
+        ILogger logger,
+        string txId,
+        byte opcode,
+        ushort qd,
+        ushort an,
+        ushort ns,
+        ushort ar,
+        string qName,
+        string qType,
+        string edns);
+
+    /// <summary>Logs trace-level details of each decoded resource record in an upstream DNS response.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Trace,
+        Message = "  [{Section}] {Name} TTL={Ttl} {Class} {Type} {RData}")]
+    private static partial void Log_ParsedResourceRecordTrace(
+        ILogger logger,
+        string section,
+        string name,
+        uint ttl,
+        string @class,
+        string type,
+        string rData);
+#endif
+
+    /// <summary>Logs atomic RFC 2181 §9 section truncation prior to exceeding response byte budget.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Truncated {Section} section atomically before RRSet ({Name}, {Type}) due to {MaxBytes}-byte limit per RFC 2181 §9.")]
+    private static partial void Log_TruncatedSectionBeforeRrSet(
+        ILogger logger,
+        string section,
+        string name,
+        string type,
+        int maxBytes);
+
+    /// <summary>Logs omission of an optional Additional RRSet that would exceed response byte budget.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Omitted Additional RRSet ({Name}, {Type}) from response due to {MaxBytes}-byte limit per RFC 2181 §9.")]
+    private static partial void Log_OmittedAdditionalRrSet(
+        ILogger logger,
+        string name,
+        string type,
+        int maxBytes);
+
+    /// <summary>Logs clamping of an upstream resource record TTL whose sign bit (MSB) was set per RFC 2181 §8.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Upstream RR ({Name}, {Type}) had MSB set in TTL ({TtlHex}); clamping to 0 per RFC 2181 §8.")]
+    private static partial void Log_UpstreamRrMsbTtlClamped(
+        ILogger logger,
+        string name,
+        string type,
+        string ttlHex);
+
+    /// <summary>Logs a non-standard EDNS0 DNS COOKIE option length received from an upstream responder.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Upstream returned non-standard COOKIE option length {Len}.")]
+    private static partial void Log_UpstreamNonStandardCookieLength(ILogger logger, ushort len);
 }

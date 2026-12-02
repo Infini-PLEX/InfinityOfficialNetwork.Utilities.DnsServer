@@ -148,8 +148,8 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         if (options.EndpointBackoffDuration < TimeSpan.Zero)
             failures.Add("EndpointBackoffDuration cannot be negative.");
 
-        if (options.MaxRecordCacheEntries < 100)
-            failures.Add("MaxRecordCacheEntries must be >= 100.");
+        if (options.MaxRecordCacheEntries < 5000)
+            failures.Add("MaxRecordCacheEntries must be >= 5000.");
 
         if (options.MaxDelegationCacheEntries < 100)
             failures.Add("MaxDelegationCacheEntries must be >= 100.");
@@ -168,7 +168,7 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
             foreach (string rrTypeName in options.NamespaceHarvestTypes)
             {
                 if (!DnsTypes.TryParseRecordType(rrTypeName, out ushort ht) ||
-                    ht is 0 or 41 or 249 or 250 or 251 or 252 or 255)
+                    ht is 0 or 41 or 46 or 47 or 50 or 249 or 250 or 251 or 252 or 253 or 254 or 255)
                 {
                     failures.Add($"NamespaceHarvestTypes entry '{rrTypeName}' is not a valid queryable RR type.");
                 }

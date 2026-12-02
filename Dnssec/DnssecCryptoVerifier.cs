@@ -82,7 +82,10 @@ internal static class DnssecCryptoVerifier
         ReadOnlySpan<byte> rawDnskeyRdata,
         DsRecordData ds)
     {
+        // RFC 4034 §2.1.1/2.1.2 & §5.1.4: DNSKEY matched by DS must be a non-revoked Zone Key using Protocol 3.
         if (dnskey.Protocol != 3 ||
+            (dnskey.Flags & 0x0100) == 0 ||
+            (dnskey.Flags & 0x0080) != 0 ||
             dnskey.Algorithm != ds.Algorithm ||
             dnskey.ComputedKeyTag != ds.KeyTag ||
             !IsSupportedDigestType(ds.DigestType))

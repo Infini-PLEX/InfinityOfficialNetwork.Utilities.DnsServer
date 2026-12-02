@@ -101,13 +101,13 @@ internal interface IDnsRecordCache
     void RecordDomainRequest(string domainName, ushort qtype, ushort qclass, bool dnssecOk);
 
     /// <summary>
-    /// Returns all live, non-expired positive resource records belonging to the entire namespace rooted at
-    /// <paramref name="rootDomain"/> (exact owner plus subdomains) with TTLs decremented by elapsed time.
+    /// Returns all live, non-expired positive resource records cached directly for <paramref name="rootDomain"/>
+    /// (all RR types at the exact owner name) with TTLs decremented by elapsed monotonic time.
     /// </summary>
-    /// <param name="rootDomain">Root domain namespace (e.g., <c>"google.com"</c>).</param>
+    /// <param name="rootDomain">Normalized target domain name (e.g., <c>"google.com"</c>).</param>
     /// <param name="qclass">DNS class filter (typically <c>1</c> = IN).</param>
     /// <param name="includeDnssec">Whether to include DNSSEC records (<c>RRSIG</c>, <c>NSEC</c>, <c>NSEC3</c>, <c>DS</c>, <c>DNSKEY</c>).</param>
-    /// <returns>Ordered list of live TTL-adjusted resource records in the namespace.</returns>
+    /// <returns>Ordered list of live TTL-adjusted resource records for <paramref name="rootDomain"/>.</returns>
     List<DnsResourceRecord> GetNamespaceRecords(string rootDomain, ushort qclass, bool includeDnssec);
 
     /// <summary>
@@ -138,6 +138,32 @@ internal interface IDnsRecordCache
     /// </summary>
     /// <returns>Sorted list of normalized priority domain names.</returns>
     IReadOnlyList<string> GetPriorityDomainsSnapshot();
+
+    /// <summary>
+    /// Enqueues <paramref name="domainName"/> into the cache-managed background scrape queue for asynchronous
+    /// non-recursive all-record-type population by the cache scrubber worker, deduplicating recent/active entries.
+    /// </summary>
+    /// <param name="domainName">Normalized target domain name.</param>
+    /// <param name="qclass">16-bit DNS class code.</param>
+    /// <param name="dnssecOk">Effective DNSSEC partition flag.</param>
+    /// <returns><see langword="true"/> if newly queued; <see langword="false"/> if suppressed by deduplication or capacity.</returns>
+    bool EnqueueDomainScrape(string domainName, ushort qclass, bool dnssecOk);
+
+    /// <summary>
+    /// Attempts to dequeue the next pending <see cref="DomainScrapeTarget"/> managed by the cache without blocking.
+    /// </summary>
+    /// <param name="target">Receives the next scrape target if available; otherwise <see langword="null"/>.</param>
+    /// <returns><see langword="true"/> if a queued domain scrape target was dequeued.</returns>
+    bool TryDequeueDomainScrape(out DomainScrapeTarget? target);
+
+    /// <summary>
+    /// Waits asynchronously until a queued domain scrape is available, <paramref name="maxWait"/> elapses,
+    /// or <paramref name="cancellationToken"/> is signaled.
+    /// </summary>
+    /// <param name="maxWait">Maximum interval to wait before returning control to the scrubber tick loop.</param>
+    /// <param name="cancellationToken">Shutdown cancellation token.</param>
+    /// <returns><see langword="true"/> when queued scrape work is ready; <see langword="false"/> on timeout elapsed.</returns>
+    ValueTask<bool> WaitForScrapeWorkAsync(TimeSpan maxWait, CancellationToken cancellationToken);
 
     /// <summary>
     /// Returns live and dictionary occupancy counts across record, NXDOMAIN, delegation, domain, and priority partitions.

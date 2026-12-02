@@ -34,9 +34,15 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer;
 /// socket permission errors, or unhandled fatal host exceptions. All lifecycle logs carry an <c>Internal</c> scope.
 /// </para>
 /// </remarks>
-internal static class Program
+internal static partial class Program
 {
     private static readonly string[] ValueFlags = ["--host", "--udp-port", "--tcp-port", "--mode", "--upstream"];
+
+#if DEBUG
+    private const string BuildModeName = "DEBUG";
+#else
+    private const string BuildModeName = "RELEASE";
+#endif
 
     /// <summary>
     /// Configures and executes the DNS server Generic Host asynchronously until termination.
@@ -137,14 +143,8 @@ internal static class Program
                 ? string.Join(", ", opts.PredefinedUpstreamServers)
                 : "IANA-Root-Hints";
 
-            logger.LogInformation(
-                "Starting DnsServer on UDP {UdpBindHost}:{UdpPort} and TCP {TcpBindHost}:{TcpPort} " +
-                "(ResolutionMode={ResolutionMode}, Upstream={Upstream}, UpstreamTransport=TCP-Only, Hedging={Hedging}/{HedgeDelayMs}ms, " +
-                "DnssecValidation={DnssecValidation}, MaximizeNamespace={MaximizeNamespace}, PriorityThreshold={PriorityThreshold}, " +
-                "ScrubberInterval={ScrubberInterval}s, CacheStatsInterval={CacheStatsInterval}s, " +
-                "KeepAliveDso={DsoKeepAlive}, DummyKeepAlive={DummyKeepAlive}/{DummyIntervalMs}ms [{DummyQName} {DummyQType}], " +
-                "Verbose={Verbose}, MinimalResponses={MinimalResponses}, SpecialUseLocalDomains={SpecialUse}, " +
-                "AllowPrivateNs={AllowPrivate}, AllowLoopbackNs={AllowLoopback}, BuildMode={BuildMode})",
+            Log_ServerStarting(
+                logger,
                 opts.BindHost,
                 opts.UdpPort,
                 opts.BindHost,
@@ -158,6 +158,7 @@ internal static class Program
                 opts.PriorityDomainRequestThreshold,
                 opts.CacheScrubberIntervalSeconds,
                 opts.CacheStatsIntervalSeconds,
+                opts.MaxRecordCacheEntries,
                 opts.EnableDsoKeepAliveProbe,
                 opts.EnableDummyKeepAliveQuery,
                 (int)opts.DummyKeepAliveQueryInterval.TotalMilliseconds,
@@ -168,33 +169,25 @@ internal static class Program
                 opts.EnableSpecialUseLocalDomains,
                 opts.AllowPrivateNameserverIps,
                 opts.AllowLoopbackNameserverIps,
-#if DEBUG
-                "DEBUG"
-#else
-                "RELEASE"
-#endif
-            );
+                BuildModeName);
 
             await host.RunAsync();
-            logger.LogInformation("DNS server host exited cleanly.");
+            Log_ServerExitedCleanly(logger);
             return 0;
         }
         catch (OptionsValidationException ex)
         {
-            logger.LogCritical(ex, "Invalid DNS server configuration: {Failures}", string.Join("; ", ex.Failures));
+            Log_InvalidConfiguration(logger, ex, string.Join("; ", ex.Failures));
             return 1;
         }
         catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AccessDenied)
         {
-            logger.LogCritical(
-                ex,
-                "Permission denied binding DNS port ({ErrorCode}). Run as Administrator/root or grant CAP_NET_BIND_SERVICE.",
-                ex.SocketErrorCode);
+            Log_PermissionDeniedBinding(logger, ex, ex.SocketErrorCode);
             return 1;
         }
         catch (Exception ex)
         {
-            logger.LogCritical(ex, "Fatal DNS server error ({ExceptionType}): {Message}", ex.GetType().Name, ex.Message);
+            Log_FatalServerError(logger, ex, ex.GetType().Name, ex.Message);
             return 1;
         }
         finally
@@ -209,6 +202,62 @@ internal static class Program
             }
         }
     }
+
+    /// <summary>Logs server startup configuration and active feature parameters.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "Starting DnsServer on UDP {UdpBindHost}:{UdpPort} and TCP {TcpBindHost}:{TcpPort} " +
+                  "(ResolutionMode={ResolutionMode}, Upstream={Upstream}, UpstreamTransport=TCP-Only, Hedging={Hedging}/{HedgeDelayMs}ms, " +
+                  "DnssecValidation={DnssecValidation}, MaximizeNamespace={MaximizeNamespace}, PriorityThreshold={PriorityThreshold}, " +
+                  "ScrubberInterval={ScrubberInterval}s, CacheStatsInterval={CacheStatsInterval}s, MaxCacheEntries={MaxCacheEntries}, " +
+                  "KeepAliveDso={DsoKeepAlive}, DummyKeepAlive={DummyKeepAlive}/{DummyIntervalMs}ms [{DummyQName} {DummyQType}], " +
+                  "Verbose={Verbose}, MinimalResponses={MinimalResponses}, SpecialUseLocalDomains={SpecialUse}, " +
+                  "AllowPrivateNs={AllowPrivate}, AllowLoopbackNs={AllowLoopback}, BuildMode={BuildMode})")]
+    private static partial void Log_ServerStarting(
+        ILogger logger,
+        string udpBindHost,
+        int udpPort,
+        string tcpBindHost,
+        int tcpPort,
+        DnsResolutionMode resolutionMode,
+        string upstream,
+        bool hedging,
+        int hedgeDelayMs,
+        bool dnssecValidation,
+        bool maximizeNamespace,
+        int priorityThreshold,
+        int scrubberInterval,
+        int cacheStatsInterval,
+        int maxCacheEntries,
+        bool dsoKeepAlive,
+        bool dummyKeepAlive,
+        int dummyIntervalMs,
+        string dummyQName,
+        string dummyQType,
+        bool verbose,
+        bool minimalResponses,
+        bool specialUse,
+        bool allowPrivate,
+        bool allowLoopback,
+        string buildMode);
+
+    /// <summary>Logs clean shutdown exit of the DNS server host.</summary>
+    [LoggerMessage(Level = LogLevel.Information, Message = "DNS server host exited cleanly.")]
+    private static partial void Log_ServerExitedCleanly(ILogger logger);
+
+    /// <summary>Logs fatal startup configuration validation failures.</summary>
+    [LoggerMessage(Level = LogLevel.Critical, Message = "Invalid DNS server configuration: {Failures}")]
+    private static partial void Log_InvalidConfiguration(ILogger logger, Exception ex, string failures);
+
+    /// <summary>Logs fatal OS socket permission failure when binding DNS ports.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Critical,
+        Message = "Permission denied binding DNS port ({ErrorCode}). Run as Administrator/root or grant CAP_NET_BIND_SERVICE.")]
+    private static partial void Log_PermissionDeniedBinding(ILogger logger, Exception ex, SocketError errorCode);
+
+    /// <summary>Logs unhandled fatal host exception prior to shutdown.</summary>
+    [LoggerMessage(Level = LogLevel.Critical, Message = "Fatal DNS server error ({ExceptionType}): {Message}")]
+    private static partial void Log_FatalServerError(ILogger logger, Exception ex, string exceptionType, string message);
 
     /// <summary>
     /// Captures validated CLI override values extracted from process arguments.
