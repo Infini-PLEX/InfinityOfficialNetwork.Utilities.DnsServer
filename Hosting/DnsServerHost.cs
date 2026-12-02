@@ -963,9 +963,11 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             return BuildAndLogErrorResponse(request, rcode: 5, maxResponseBytes, isTcp, clientEndPoint, startTicks);
         }
 
-        // Treat queries for 0.0.0.0 as a deterministic shutdown sentinel when running in --test mode.
+        // Treat queries for 0.0.0.0 or 0.0.0.0.in-addr.arpa as a deterministic shutdown sentinel when running in --test mode.
+        string normSentinelCandidate = DnsNameUtil.NormalizeFqdn(request.Question.Name);
         if (_runtimeControl.IsTestMode &&
-            string.Equals(DnsNameUtil.NormalizeFqdn(request.Question.Name), "0.0.0.0", StringComparison.Ordinal))
+            (string.Equals(normSentinelCandidate, "0.0.0.0", StringComparison.Ordinal) ||
+             string.Equals(normSentinelCandidate, "0.0.0.0.in-addr.arpa", StringComparison.Ordinal)))
         {
             using IDisposable? sentinelScope = _logger.BeginScope(new DnsLogScope(
                 ("ScopeType", "Internal"),
@@ -984,7 +986,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             {
                 byte[] zeroBytes = IPAddress.Any.GetAddressBytes();
                 sentinelAnswers.Add(new DnsResourceRecord(
-                    "0.0.0.0",
+                    request.Question.Name,
                     Type: 1,
                     RawClass: 1,
                     Ttl: 1,
@@ -992,6 +994,19 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                     RData: "0.0.0.0",
                     RawRData: zeroBytes,
                     ParsedData: new AddressRecordData(IPAddress.Any)));
+            }
+            else if (request.Question.QType is 12)
+            {
+                byte[] ptrBytes = DnsWireProtocol.EncodeDomainName("sentinel.shutdown");
+                sentinelAnswers.Add(new DnsResourceRecord(
+                    request.Question.Name,
+                    Type: 12,
+                    RawClass: 1,
+                    Ttl: 1,
+                    RdLength: (ushort)ptrBytes.Length,
+                    RData: "sentinel.shutdown.",
+                    RawRData: ptrBytes,
+                    ParsedData: new DomainTargetRecordData("sentinel.shutdown.")));
             }
 
             var sentinelHeader = new DnsHeader(
@@ -1015,7 +1030,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                 sentinelHeader,
                 EffectiveResponseCode: 0,
                 EdnsInfo: null,
-                new[] { new DnsQuestion("0.0.0.0", request.Question.QType, request.Question.QClass) },
+                new[] { new DnsQuestion(request.Question.Name, request.Question.QType, request.Question.QClass) },
                 sentinelAnswers,
                 Array.Empty<DnsResourceRecord>(),
                 Array.Empty<DnsResourceRecord>());

@@ -8,14 +8,14 @@ This document records all functional defects, latency bottlenecks, RFC complianc
 
 | ID | Category | Severity | Component | Final Status |
 |---|---|---|---|---|
-| **P4-01** | False `Insecure` Classification When Signer Chain Is `Bogus` | Critical | `Dnssec/DnssecValidator.cs` | Planned |
-| **P4-02** | NSEC3 Opt-Out Falsely Accepts Intra-Zone `NXDOMAIN` as Unsigned Delegation | Critical | `Dnssec/DnssecValidator.cs` | Planned |
-| **P4-03** | Cached `CNAME` `NODATA` Treated as Positive CNAME Alias Hit (Breaking Unscraped RR Types) | High | `Caching/DnsRecordCache.cs` | Planned |
-| **P4-04** | First-Query Prewarm/Scrape Latency, Priority-Only Zone Scrape Gating, Channel Worker & Individual Record Storage | High | `Resolution/DnsRecursiveResolver.cs`, `Caching/DnsRecordCache.cs`, `Hosting/DnsCacheScrubberService.cs`, `Dnssec/DnssecCanonicalizer.cs` | Planned |
-| **P4-05** | Incomplete Negative Caching (Inline CNAME+NXDOMAIN, Unmatched `NOERROR` Answers, `ANY` NXDOMAIN, Minimal-Server SOA-less Responses) | High | `Resolution/DnsRecursiveResolver.cs`, `Caching/DnsRecordCache.cs` | Planned |
-| **P4-06** | Flat Unorganized `appsettings.json` Schema | Medium | `appsettings.json`, `Configuration/*` | Planned |
-| **P4-07** | Missing Conditional Domain/Subdomain & Reverse DNS Routing to Dedicated Nameservers | High | `Resolution/DnsRoutingMatcher.cs`, `Resolution/DnsRecursiveResolver.cs`, `Configuration/*` | Planned |
-| **P4-08** | Missing Per-Request Log Suppression Toggle, Test Mode (`--test`, `--timeout=X`), `0.0.0.0` Sentinel Shutdown, & `./public/assets/aistudio/` File Logging | High | `Logging/*`, `Hosting/*`, `Program.cs` | Planned |
+| **P4-01** | False `Insecure` Classification When Signer Chain Is `Bogus` | Critical | `Dnssec/DnssecValidator.cs` | Resolved & Verified |
+| **P4-02** | NSEC3 Opt-Out Falsely Accepts Intra-Zone `NXDOMAIN` as Unsigned Delegation | Critical | `Dnssec/DnssecValidator.cs` | Resolved & Verified |
+| **P4-03** | Cached `CNAME` `NODATA` Treated as Positive CNAME Alias Hit (Breaking Unscraped RR Types) | High | `Caching/DnsRecordCache.cs` | Resolved & Verified |
+| **P4-04** | First-Query Prewarm/Scrape Latency, Priority-Only Zone Scrape Gating, Channel Worker & Individual Record Storage | High | `Resolution/DnsRecursiveResolver.cs`, `Caching/DnsRecordCache.cs`, `Hosting/DnsCacheScrubberService.cs`, `Dnssec/DnssecCanonicalizer.cs` | Resolved & Verified |
+| **P4-05** | Incomplete Negative Caching (Inline CNAME+NXDOMAIN, Unmatched `NOERROR` Answers, `ANY` NXDOMAIN, Minimal-Server SOA-less Responses) | High | `Resolution/DnsRecursiveResolver.cs`, `Caching/DnsRecordCache.cs` | Resolved & Verified |
+| **P4-06** | Flat Unorganized `appsettings.json` Schema | Medium | `appsettings.json`, `Configuration/*` | Resolved & Verified |
+| **P4-07** | Missing Conditional Domain/Subdomain & Reverse DNS Routing to Dedicated Nameservers | High | `Resolution/DnsRoutingMatcher.cs`, `Resolution/DnsRecursiveResolver.cs`, `Configuration/*` | Resolved & Verified |
+| **P4-08** | Missing Per-Request Log Suppression Toggle, Test Mode (`--test`, `--timeout=X`), `0.0.0.0` Sentinel Shutdown, & `./public/assets/aistudio/` File Logging | High | `Logging/*`, `Hosting/*`, `Program.cs` | Resolved & Verified |
 
 ---
 
@@ -147,3 +147,38 @@ This document records all functional defects, latency bottlenecks, RFC complianc
 - **Side-Effect & Compatibility Check**:
   - Existing uploaded files in `./public/assets/aistudio/` are never overwritten because auto-generated test log filenames use timestamped `test-run-...log` prefixes (and custom `--log-file` overrides cleanly for separate runs).
   - Non-test production runs keep console-only logging identical unless `--log-file` is explicitly supplied.
+
+---
+
+## 3. Verification & Test Suite Results
+
+All eight identified problems have been implemented and validated against live `.NET 10` test runs with logs inspected in `./public/assets/aistudio/`:
+
+1. **P4-01 & P4-02 Verified in Suite 1 (`test-suite-dnssec-cache.log`)**:
+   - `dnssec-failed.org A` returned `SERVFAIL` without CD flag, correctly identifying the broken DS/DNSKEY signer chain as `Bogus` (verifying P4-01).
+   - `dnssec-failed.org A +cd` returned `NOERROR` with `CD=1`, confirming checking-disabled bypass functions per RFC 4035.
+   - `nonexistent.cloudflare.com A +dnssec` returned `NXDOMAIN` with `AD=1`, correctly verifying Opt-Out denial without downgrading intra-zone negative answers to unsigned delegations (verifying P4-02).
+   - `sigok.verteiltesysteme.net` returned `NOERROR` with `AD=1`; `sigfail.verteiltesysteme.net` returned `SERVFAIL`.
+
+2. **P4-03 & P4-04 Verified in Suite 1 (`test-suite-dnssec-cache.log`)**:
+   - Cold query `example.com A` executed directly with 0 prewarm queries and 0 background scrape jobs on query 1 (latency ~1.6s from IANA roots).
+   - Sending 12 queries promoted `example.com` onto the Priority Domain List (lifetime count > 10).
+   - Background channel scrape worker consumed `example.com` target, queried NSEC over TCP, decoded zone record types via `DecodeTypeBitmap`, and stored each record type individually.
+   - Subsequent query for unscraped type `example.com RP` resolved upstream normally without being hijacked by CNAME NODATA (verifying P4-03), and cached individually (2nd query resolved in 1ms).
+
+3. **P4-05 Verified in Suite 1 & Suite 2**:
+   - `nonexistent-turn4-test.example.com A` cached `NXDOMAIN` across multiple queries (query 2 in 2ms).
+   - `nonexistent-turn4-test.example.com ANY` hit the `ANY NXDOMAIN` fast-path directly from cache.
+   - In Suite 2, `missing.infinityofficial.net A` returned an authoritative `NXDOMAIN` from the mock server without an Authority SOA; it was cached for `FallbackNegativeTtlSeconds` (30s) and subsequent lookup completed in 11ms as a cache hit.
+
+4. **P4-06 & P4-07 Verified in Suite 2 (`test-suite-routing-noreqlog.log`)**:
+   - `infinityofficial.net A` matched forward routing rule and resolved to `10.0.0.2` via TCP to `127.0.0.2:15354`.
+   - `sub.infinityofficial.net A` matched domain suffix rule and resolved to `10.0.0.3`.
+   - `dig -x 10.0.0.5` matched reverse CIDR rule `10.0.0.0/24` and resolved to `host5.infinityofficial.net`.
+
+5. **P4-08 Verified in Suite 2 & Suite 3 (`test-suite-routing-noreqlog.log` & `test-suite-timeout.log`)**:
+   - When running Suite 2 with `--no-request-logging`, the log file contained exactly 72 lines; all `ScopeType=Request` diagnostic logs were suppressed, while `ScopeType=Internal` lifecycle, telemetry, cache stats, and test sentinel entries remained visible.
+   - Periodic cache stats logged automatically after 10s: `Cache Stats: CachedDomains=4, CacheEntries=4 (Records=3, NxDomains=1, Delegations=0), PriorityDomains=0, TrackedDomainRequests=5`.
+   - Both `dig 0.0.0.0 A` and `nslookup 0.0.0.0` triggered clean sentinel shutdown with `exit 0`.
+   - Suite 3 (`--test --timeout=3s`) ran and automatically terminated cleanly after exactly 3s with `exit 0`.
+

@@ -1,0 +1,71 @@
+2026-12-02 10:56:17.373 info: InfinityOfficialNetwork.Utilities.DnsServer.Program[1323483919]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      Starting DnsServer on UDP 127.0.0.1:15355 and TCP 127.0.0.1:15355 (ResolutionMode=RecursiveFromRoots, Upstream=IANA-Root-Hints, RoutingRules=2, UpstreamTransport=TCP-Only, Hedging=True/450ms, Dnssec=True, MaximizeNamespace=True, PriorityThreshold=10, ScrubberInterval=10s, CacheStatsInterval=10s, MaxCacheEntries=20000, FallbackNegTtl=30s, KeepAliveDso=True, DummyKeepAlive=True/20000ms [. NS], Verbose=False, RequestLogging=False, MinimalResponses=False, SpecialUseLocalDomains=True, AllowPrivateNs=False, AllowLoopbackNs=False, TestMode=True, TestTimeout=00:01:30, LogFile=./public/assets/aistudio/test-suite-routing-noreqlog.log, BuildMode=DEBUG)
+2026-12-02 10:56:17.443 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[571670284]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsServerHost.Start Service=DnsServerHost BindIp=127.0.0.1 UdpPort=15355 TcpPort=15355
+      Binding UDP and TCP DNS server listeners...
+2026-12-02 10:56:17.458 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[27883685]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsServerHost.Start Service=DnsServerHost BindIp=127.0.0.1 UdpPort=15355 TcpPort=15355
+      UDP DNS listener bound successfully on 127.0.0.1:15355.
+2026-12-02 10:56:17.459 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[1839502731]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsServerHost.Start Service=DnsServerHost BindIp=127.0.0.1 UdpPort=15355 TcpPort=15355
+      TCP DNS listener bound successfully on 127.0.0.1:15355 (backlog=512).
+2026-12-02 10:56:17.460 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[1466630254]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsServerHost.Start Service=DnsServerHost BindIp=127.0.0.1 UdpPort=15355 TcpPort=15355
+      DNS UDP and TCP accept loops started.
+2026-12-02 10:56:17.463 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[2120242772]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsServerHost.Start Service=DnsServerHost BindIp=127.0.0.1 UdpPort=15355 TcpPort=15355
+      Test mode timeout timer armed for 00:01:30.
+2026-12-02 10:56:17.465 dbug: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[1310024885]
+      => ScopeType=Internal InternalScope=RunTcpAcceptLoopAsync Transport=TCP
+      TCP accept loop active on 127.0.0.1:15355.
+2026-12-02 10:56:17.465 dbug: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[1260694139]
+      => ScopeType=Internal InternalScope=RunUdpAcceptLoopAsync Transport=UDP
+      UDP accept loop active on 127.0.0.1:15355.
+2026-12-02 10:56:17.484 dbug: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerTelemetryService[1037787530]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsServerTelemetryService Component=DnsServerTelemetryService
+      Telemetry service active (IntervalSeconds=30, Verbose=False).
+2026-12-02 10:56:17.485 dbug: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsCacheScrubberService[1294481539]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsCacheScrubberService Component=DnsCacheScrubberService
+      Cache scrubber service active (ScrubInterval=10s, PriorityLeadTime=60s, StatsInterval=10s, MaxEntries=20000).
+2026-12-02 10:56:27.498 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsCacheScrubberService[177789195]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsCacheScrubberService Component=DnsCacheScrubberService
+      Cache Stats: CachedDomains=4, CacheEntries=4 (Records=3, NxDomains=1, Delegations=0), PriorityDomains=0, TrackedDomainRequests=5
+2026-12-02 10:56:35.701 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[882763107]
+      => ScopeType=Request RequestId=6 Transport=UDP ClientEndPoint=127.0.0.1:53780
+      => DnsTxId=0xEBD1 Opcode=0 QName=0.0.0.0 QType=A QClass=IN RD=True AD=True CD=False DO=False
+      => ScopeType=Internal InternalScope=TestSentinel SentinelQuery=0.0.0.0 Transport=UDP
+      Received test-mode sentinel shutdown query '0.0.0.0' (A) via UDP from 127.0.0.1:53780; initiating clean host shutdown.
+2026-12-02 10:56:35.788 dbug: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsCacheScrubberService[1048888155]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsCacheScrubberService Component=DnsCacheScrubberService
+      Cache scrubber background service stopping.
+2026-12-02 10:56:35.812 dbug: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerTelemetryService[1157975376]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsServerTelemetryService Component=DnsServerTelemetryService
+      Telemetry background service stopping.
+2026-12-02 10:56:35.819 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[591966097]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsServerHost.Stop Service=DnsServerHost Phase=Shutdown
+      Stopping DNS server listeners and draining 0 active tasks...
+2026-12-02 10:56:35.819 dbug: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[1132177498]
+      => ScopeType=Internal InternalScope=RunUdpAcceptLoopAsync Transport=UDP
+      UDP accept loop exited.
+2026-12-02 10:56:35.821 dbug: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[1030830326]
+      => ScopeType=Internal InternalScope=RunTcpAcceptLoopAsync Transport=TCP
+      TCP accept loop exited.
+2026-12-02 10:56:35.837 info: InfinityOfficialNetwork.Utilities.DnsServer.Transport.DnsTcpConnectionPool[1723631814]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsTcpConnectionPool.Shutdown
+      Disposing DnsTcpConnectionPool and shutting down 1 active workers...
+2026-12-02 10:56:35.847 info: InfinityOfficialNetwork.Utilities.DnsServer.Program[1759426530]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      DNS server host exited cleanly.
