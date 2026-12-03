@@ -19,6 +19,16 @@ This document details all functional defects, concurrency race conditions, trans
 | **P5-09** | Silent Universal Catches & Incomplete Contract Invariant Documentation | Low | `Transport/TcpServerWorker.cs`, `Hosting/DnsServerHost.cs`, Codebase-wide | Resolved & Verified |
 | **P5-10** | Unobserved UDP/TCP Race Task Exceptions & CTS Leak on Late-Cancellation in Dual-Transport Fallback | Medium | `Resolution/DnsRecursiveResolver.cs` | Resolved & Verified |
 | **P5-11** | Unmasked Client `DO` Local Flag & Residual `CDS`/`CDNSKEY` Passing When DNSSEC Globally Disabled | Low | `Hosting/DnsServerHost.cs`, `Protocol/DnsWireProtocol.cs`, `Resolution/DnsRecursiveResolver.cs` | Resolved & Verified |
+| **P5-12** | Legacy `UpstreamTcp` Naming, Obsolete Hedging Flags & Stale "TCP-Only" Contracts Across Docs/Code | Medium | `Configuration/*`, `appsettings.json`, `Program.cs`, `Transport/*`, `Resolution/*` | Resolved & Verified |
+| **P5-13** | Debug-Build Logger Threshold Bug Ignoring `Verbose=false` | Low | `Program.cs` (`Main` line 119) | Resolved & Verified |
+| **P5-14** | Single-Pass Upstream Failure Handling Without Exponential Backoff or Aggressive Cross-Transport Retries | High | `Resolution/DnsRecursiveResolver.cs`, `Resolution/UpstreamTransportExecutor.cs` *(new)*, `Resolution/UpstreamServerHealthManager.cs` *(new)* | Resolved & Verified |
+| **P5-15** | Missing Per-Endpoint TCP Connection Rejection Throttling & Adaptive Keep-Alive Interval Backoff | High | `Resolution/UpstreamServerHealthManager.cs` *(new)*, `Transport/TcpServerWorker.cs`, `Transport/DnsTcpConnectionPool.cs` | Resolved & Verified |
+| **P5-16** | `TcpServerWorker` Socketless Loop Retention on Initial `OpenSocketAsync` Failure | Medium | `Transport/TcpServerWorker.cs` (`RunWorkerAsync` line 367) | Resolved & Verified |
+| **P5-17** | `ResolveZoneEndPointsAsync` Glueless NS Cache Miss When `Dnssec.Enabled` Is `true` | Medium | `Resolution/DnsRecursiveResolver.cs` (`ResolveZoneEndPointsAsync` lines 3554, 3568) | Resolved & Verified |
+| **P5-18** | Monolithic 4,108-Line `DnsRecursiveResolver` Mixing Transport, Health, Special-Use & Iterative Logic | Medium | `Resolution/*` (`UpstreamServerHealthManager.cs`, `UpstreamTransportExecutor.cs`, `DnsSpecialUseHandler.cs`, `DnsRecursiveResolver.cs`) | Resolved & Verified |
+| **P5-19** | Exception-Driven Control Flow Across Wire Parsing, Name Validation, TCP Framing, Pool & Resolution Loops | High | `Resolution/DnsNameUtil.cs`, `Protocol/DnsWireProtocol.cs`, `Transport/*`, `Resolution/*`, `Hosting/DnsServerHost.cs` | Resolved & Verified |
+| **P5-20** | Unthrottled Priority Scrapes Missing Requeue/10-Failure 10-Minute Deferral & Incorrect 75%/10m Refetch Rule | High | `Caching/DnsRecordCache.cs`, `Hosting/DnsCacheScrubberService.cs`, `Configuration/DnsCacheOptions.cs` | Resolved & Verified |
+| **P5-21** | Multi-Line Per-Server `Upstream Stats` Emissions & `ScopeType=Request` vs `Internal` Attribution Hardening | Medium | `Hosting/DnsServerTelemetryService.cs`, `Transport/TcpServerWorker.cs`, `Hosting/DnsServerHost.cs` | Resolved & Verified |
 
 ---
 
@@ -208,3 +218,107 @@ This document details all functional defects, concurrency race conditions, trans
   - Mask `clientDnssecOk = _options.Dnssec.Enabled && (request.Edns?.DnssecOk ?? false)` directly in `DnsServerHost.ProcessQueryPacketAsync`.
   - Add types `59` (`CDS`) and `60` (`CDNSKEY`) to all `Dnssec.Enabled == false` suppression filters in `DnsWireProtocol` and `DnsRecursiveResolver`.
 - **Side-Effect Check**: Guarantees uniform DNSSEC suppression and zero stray DNSSEC maintenance records when `Dnssec.Enabled` is `false`.
+
+---
+
+## Turn 6 Deep Audit & Architectural Defect Analysis (`P5-12` – `P5-21`)
+
+### P5-12: Legacy `UpstreamTcp` Naming, Obsolete Hedging Flags & Stale "TCP-Only" Contracts
+- **Location**: `Configuration/DnsUpstreamTcpOptions.cs`, `Configuration/DnsServerOptions.cs`, `Configuration/DnsResolutionOptions.cs`, `Configuration/DnsServerOptionsValidator.cs`, `appsettings.json`, `Program.cs`, and XML docstrings across 12 source files.
+- **Root Cause**:
+  - Following Turn 5's addition of upstream UDP-first + TCP fallback, configuration still names the upstream transport section `UpstreamTcp` (`DnsUpstreamTcpOptions`) and stores `EnableUpstreamUdp` inside `Resolution` alongside dead hedging settings (`EnableUpstreamHedging`, `UpstreamHedgingDelay`) removed in `WS-4`.
+  - Multiple docstrings and comments across `Program.cs`, `DnsTcpConnectionPool`, `DnsRoutingMatcher`, `DnsCacheScrubberService`, `DnsServerHost`, and `DnsServerTelemetryService` still advertise obsolete "TCP-only" behavior.
+- **Solution**:
+  1. Reorganize `Configuration/` by replacing `DnsUpstreamTcpOptions` with `DnsUpstreamOptions` bound at `DnsServer:Upstream`, relocating `EnableUdp` and `UdpFallbackDelay` alongside retry, backoff, TCP-rejection throttling, adaptive keep-alive, and DSO/dummy probe settings.
+  2. Remove dead `EnableUpstreamHedging` / `UpstreamHedgingDelay` properties from `DnsResolutionOptions`, `appsettings.json`, `DnsServerOptionsValidator`, and `Program.cs`.
+  3. Update all stale comments and XML docstrings accurately across the codebase.
+
+---
+
+### P5-13: Debug-Build Logger Threshold Bug Ignoring `Verbose=false`
+- **Location**: `Program.cs` (`Main`, line 119).
+- **Root Cause**:
+  - Inside `#if DEBUG`, `builder.Logging.SetMinimumLevel(effectiveVerbose ? LogLevel.Trace : LogLevel.Trace);` evaluates to `LogLevel.Trace` on both branches of the ternary expression, completely ignoring `Logging.Verbose = false` in Debug builds.
+- **Solution**:
+  - Change the non-verbose DEBUG branch to `LogLevel.Debug` (`effectiveVerbose ? LogLevel.Trace : LogLevel.Debug`) while leaving RELEASE at `effectiveVerbose ? LogLevel.Debug : LogLevel.Information`.
+
+---
+
+### P5-14: Single-Pass Upstream Failure Handling Without Exponential Backoff or Aggressive Retries
+- **Location**: `Resolution/DnsRecursiveResolver.cs` (`QueryCandidatesSimultaneouslyAsync`, `MarkEndpointUnreachable`).
+- **Root Cause**:
+  - Currently, if upstream servers fail (via `SERVFAIL`, `FORMERR`, `NOTIMP`, `REFUSED`, timeout, EOF/reset, `TC=1` loop, or socket errors), only a single race round runs across candidates before failing immediately.
+  - Endpoint backoff applies a flat `45s` cooldown regardless of repeated failures instead of progressive exponential backoff.
+- **Solution**:
+  - Implement a dedicated `UpstreamTransportExecutor` + `UpstreamServerHealthManager` with configurable `MaxRetries` (default `3`, i.e., up to 4 full candidate passes within budget), jittered exponential backoff across retries and endpoint health (`BaseBackoffDuration * 2^(failures-1)` capped at `MaxBackoffDuration`), UDP-first transport preference with `UdpFallbackDelay` (500ms) parallel TCP fallback, and clear separation of retryable upstream error codes/drops so single upstream glitches never abort fulfillment prematurely.
+
+---
+
+### P5-15: Missing Per-Endpoint TCP Rejection Throttling & Adaptive Keep-Alive Interval Backoff
+- **Location**: `Resolution/UpstreamServerHealthManager.cs` *(new)*, `Transport/TcpServerWorker.cs`, `Transport/DnsTcpConnectionPool.cs`.
+- **Root Cause**:
+  - Upstream nameservers that actively reject TCP connections (`SocketError.ConnectionRefused`, `NetworkUnreachable`, `HostUnreachable`) receive repeated connection attempts on every query rather than being flagged to avoid redundant TCP opens while preferring UDP and healthy peers.
+  - Endpoints that repeatedly close idle TCP connections early or drop/time out TCP queries retain a static `IdleTimeout` (`120s`) and `KeepAliveInterval` (`25s`), triggering avoidable reconnect churn and broken-socket retries.
+- **Solution**:
+  - Track `ConsecutiveTcpRejections` per endpoint in `UpstreamServerHealthManager`: once reaching `TcpRejectionThreshold`, mark the endpoint as TCP-rejected for `TcpRejectionCooldown` and skip proactive/background TCP fallback opens (unless no non-rejected fallback exists on final retry), relying on UDP and healthy peers.
+  - Track premature EOF socket lifetimes and consecutive TCP timeouts per endpoint to compute adaptive per-endpoint `AdaptiveIdleTimeout` and `AdaptiveKeepAliveInterval` (shrunk by `AdaptiveKeepAliveShrinkFactor` bounded by configurable floors, gradually recovering on sustained reuses).
+
+---
+
+### P5-16: `TcpServerWorker` Socketless Loop Retention on Initial `OpenSocketAsync` Failure
+- **Location**: `Transport/TcpServerWorker.cs` (`RunWorkerAsync`, lines 284–383).
+- **Root Cause**:
+  - Line 367 checks `if (tcpClient is null && _inFlight.IsEmpty && connectionUsedYet)`. If the initial `OpenSocketAsync` throws (before `connectionUsedYet` ever becomes `true`), the worker remains alive spinning/sleeping for up to `IdleTimeout` with `tcpClient == null` even though no work is queued or in-flight.
+- **Solution**:
+  - Track `attemptedConnect = true` whenever socket open is attempted and allow clean worker exit whenever `tcpClient is null && _inFlight.IsEmpty && (connectionUsedYet || attemptedConnect)` after peeking `_channel.Reader` under `_lifecycleLock`.
+
+---
+
+### P5-17: `ResolveZoneEndPointsAsync` Glueless NS Cache Miss When `Dnssec.Enabled` Is `true`
+- **Location**: `Resolution/DnsRecursiveResolver.cs` (`ResolveZoneEndPointsAsync`, lines 3554 and 3568).
+- **Root Cause**:
+  - When `Dnssec.Enabled == true`, positive `A`/`AAAA` lookups store cache entries partitioned under `dnssecOk: true` (`effectiveDnssecOk`). `ResolveZoneEndPointsAsync` checks only `dnssecOk: false`, missing cached NS address records and forcing redundant recursive glueless NS resolution loops.
+- **Solution**:
+  - Check `_cache.TryGetEntry(ns.HostName, 1/28, 1, dnssecOk: _options.Dnssec.Enabled, ...)` first with fallback to `dnssecOk: false`.
+
+---
+
+### P5-18: Monolithic 4,108-Line `DnsRecursiveResolver` Mixing Distinct Responsibilities
+- **Location**: `Resolution/DnsRecursiveResolver.cs`.
+- **Root Cause**:
+  - A single 4,108-line file combines transport racing, UDP/TCP fallback, endpoint health state, RFC 6761/7686 special-use synthesis, cache enrichment/harvesting, and routed/predefined/iterative state machines.
+- **Solution**:
+  - Decompose cleanly into `Resolution/UpstreamServerHealthManager.cs`, `Resolution/UpstreamTransportExecutor.cs`, `Resolution/DnsSpecialUseHandler.cs`, and a streamlined `Resolution/DnsRecursiveResolver.cs` focused purely on query/cache/DNSSEC orchestration and chasing.
+
+---
+
+### P5-19: Exception-Driven Control Flow Across Wire Parsing, Name Validation, TCP Framing & Resolution Paths
+- **Location**: `Resolution/DnsNameUtil.cs`, `Protocol/DnsWireProtocol.cs`, `Transport/TcpStreamFraming.cs`, `Transport/TcpServerWorker.cs`, `Transport/DnsTcpConnectionPool.cs`, `Resolution/DnsRecursiveResolver.cs`, `Hosting/DnsServerHost.cs`.
+- **Root Cause**:
+  - Expected data errors and network conditions currently allocate and throw exceptions purely for flow control: `ParseWireLabels` `try/catch` inside `NormalizeFqdn`/`DnsServerOptionsValidator`/`DnsCacheScrubberService`, `InvalidDataException` on malformed client/upstream packets, `ConnectionBrokenException` / `TimeoutException` inside `TcpServerWorker` -> `DnsTcpConnectionPool` -> `UpstreamTransportExecutor`, and `InvalidDataException` on alias loops or hop caps.
+- **Solution**:
+  - Introduce non-throwing `TryParseWireLabels`, `TrySubstituteDname`, `WireParseResult<T>` (`TryParseIncomingQuery`, `TryParseDnsResponse`, `TryEncodeDomainName`), explicit `TcpFrameReadStatus`, `TcpExchangeOutcome`, `UpstreamExchangeResult`, and `ResolveStepOutcome` structures so exceptions remain strictly reserved for OS socket boundaries and unrecoverable faults.
+
+---
+
+### P5-20: Unthrottled Priority Scrapes Missing Failure Requeue/10x-10m Deferral & Incorrect 75%/10m Refetch Rule
+- **Location**: `Configuration/DnsCacheOptions.cs`, `Caching/DnsRecordCache.cs` (`GetPriorityRefreshTargets`, `EnqueueDomainScrape`), `Hosting/DnsCacheScrubberService.cs`.
+- **Root Cause**:
+  - Background scraping currently has no per-upstream requests-per-minute cap, silently swallows/drops domains whose scrapes fail upstream without requeueing to the end of the queue, and lacks the 10-consecutive-failure 10-minute deferral rule.
+  - `GetPriorityRefreshTargets` uses a static `PriorityRefreshLeadTimeSeconds` (60s) window instead of refreshing at **75% of TTL elapsed OR 10 minutes prior to expiry** (whichever occurs first; strictly **75% elapsed** when total TTL < 10 minutes).
+- **Solution**:
+  - Add `MaxScrapeRequestsPerUpstreamPerMinute`, `MaxConsecutiveScrapeFailures` (`10`), `ScrapeFailureDeferralDuration` (`10m`), `PriorityRefetchTtlPercentElapsed` (`75`), and `PriorityRefetchMaxLeadTimeSeconds` (`600`) to `DnsCacheOptions`.
+  - Gate scrape upstream queries via per-endpoint RPM permits in `UpstreamServerHealthManager` (never throttling live client queries).
+  - Return structured scrape outcomes from `ScrapeDomainAllTypesAsync` so `DnsCacheScrubberService` resets streak on success/NXDOMAIN, force-requeues failed scrapes at the end of `_scrapeQueue` if `< 10` consecutive failures, and schedules `+10m` deferred re-enqueue on `10` consecutive failures.
+  - Update `GetPriorityRefreshTargets` to apply `EffectiveTtlMs < maxLeadMs ? quarterRemainingMs : Math.Max(maxLeadMs, quarterRemainingMs)`.
+
+---
+
+### P5-21: Multi-Line `Upstream Stats` Telemetry & Request-Scope Attribution Audit
+- **Location**: `Hosting/DnsServerTelemetryService.cs`, `Transport/TcpServerWorker.cs`, `Hosting/DnsServerHost.cs`.
+- **Root Cause**:
+  - `DnsServerTelemetryService` loops over `endpointStats` and emits one `LogLevel.Information` line per upstream server every minute rather than a single combined summary log.
+  - Replacing pooled worker exception propagation with structured `TcpExchangeOutcome` / `UpstreamExchangeResult` must guarantee every client-triggered failure/timeout/retry retains `ScopeType=Request` (`EnableRequestLogging`-gated) while background probes/scrapes/refreshes retain `ScopeType=Internal`.
+- **Solution**:
+  - Emit **one single aggregate** `Upstream Stats` log message every 60 seconds summarizing all upstream endpoints (`Server=... Success=... Failed=... Total=... Rate=...%`).
+  - Explicitly verify and preserve `DnsRequestContextAccessor` / `DnsLogScope` propagation across non-throwing worker/pool/executor boundaries.

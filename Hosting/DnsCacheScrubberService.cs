@@ -9,7 +9,6 @@ using InfinityOfficialNetwork.Utilities.DnsServer.Dnssec;
 using InfinityOfficialNetwork.Utilities.DnsServer.Logging;
 using InfinityOfficialNetwork.Utilities.DnsServer.Protocol;
 using InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
-using InfinityOfficialNetwork.Utilities.DnsServer.Transport;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -18,22 +17,24 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Hosting;
 
 /// <summary>
 /// Periodic internal hosted service responsible for scrubbing expired DNS cache and DNSSEC zone-trust entries,
-/// consuming priority-domain zone scrapes via a dedicated background channel worker, proactively refreshing expiring
-/// records on the Priority Domain List ahead of TTL expiration, and emitting unconditional 1-minute cache summary statistics
-/// under explicit <c>Internal</c> log scopes.
+/// consuming priority-domain zone scrapes via a dedicated background channel worker with tail requeue and 10-failure
+/// deferral recovery, proactively refreshing expiring records on the Priority Domain List ahead of TTL expiration,
+/// and emitting unconditional 1-minute cache summary statistics under explicit <c>Internal</c> log scopes.
 /// </summary>
 /// <remarks>
 /// <para>
 /// <b>Purpose:</b> Keeps client query latency minimal by offloading zone-wide RR-type enumeration and scraping exclusively
 /// onto a dedicated background channel worker once domains reach priority status, prevents stale cache buildup over long
-/// uptimes, keeps popular domain records permanently warm in cache before TTL expiration (<see cref="DnsCacheOptions.PriorityRefreshLeadTimeSeconds"/>),
+/// uptimes, keeps popular domain records permanently warm in cache using the 75%/10-minute prefetch policy
+/// (<see cref="DnsCacheOptions.PriorityRefetchTtlPercentElapsed"/> / <see cref="DnsCacheOptions.PriorityRefetchMaxLeadTimeSeconds"/>),
 /// and gives operators consistent 1-minute visibility into active domains, cache occupancy, and priority list growth.
 /// </para>
 /// <para>
 /// <b>Contract:</b> All sweeps use atomic compare-and-remove operations so concurrent requests never race with eviction.
-/// Priority refreshes execute under a nested <c>Internal</c> scope (<c>DnsCacheScrubber.PriorityRefresh</c>), domain
-/// scrapes execute non-recursively under <c>DnsCacheScrubber.DomainScrape</c>, and neither inflates client domain
-/// request tickers.
+/// Failed domain scrapes are requeued to the tail of the scrape queue; 10 consecutive scrape failures defer the domain
+/// for 10 minutes (<see cref="DnsCacheOptions.ScrapeFailureDeferralDuration"/>). Priority refreshes execute under a
+/// nested <c>Internal</c> scope (<c>DnsCacheScrubber.PriorityRefresh</c>), domain scrapes execute non-recursively under
+/// <c>DnsCacheScrubber.DomainScrape</c>, and neither inflates client domain request tickers.
 /// </para>
 /// </remarks>
 internal sealed partial class DnsCacheScrubberService : BackgroundService
@@ -49,6 +50,8 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
     private readonly DnsServerOptions _options;
     private readonly ILogger<DnsCacheScrubberService> _logger;
     private readonly ConcurrentDictionary<Task, byte> _activeScrapeTasks = new();
+    private readonly ConcurrentDictionary<(string Domain, ushort QClass, bool DnssecOk), int> _consecutiveScrapeFailures = new();
+    private readonly ConcurrentDictionary<(string Domain, ushort QClass, bool DnssecOk), (long ReleaseAtTicks, DomainScrapeTarget Target)> _deferredScrapes = new();
 
     /// <summary>
     /// Initializes a new <see cref="DnsCacheScrubberService"/> bound to cache, validator, resolver, options, and logger services.
@@ -87,7 +90,10 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
 
         Log_ServiceActive(
             _options.Cache.ScrubberIntervalSeconds,
-            _options.Cache.PriorityRefreshLeadTimeSeconds,
+            _options.Cache.PriorityRefetchTtlPercentElapsed,
+            _options.Cache.PriorityRefetchMaxLeadTimeSeconds,
+            _options.Cache.MaxScrapeRequestsPerUpstreamPerMinute,
+            _options.Cache.MaxConsecutiveScrapeFailures,
             _options.Cache.StatsIntervalSeconds,
             _options.Cache.MaxRecordCacheEntries);
 
@@ -147,11 +153,15 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                     PersistPriorityDomainsToDisk();
                 }
 
+                // Phase 5: Re-enqueue any priority domains whose 10-minute consecutive-failure deferral timer has elapsed.
+                nowTicks = Environment.TickCount64;
+                long nextDeferredRemainingMs = ReleaseDueDeferredScrapes(nowTicks);
+
                 nowTicks = Environment.TickCount64;
                 long scrubRemainingMs = Math.Max(0L, (lastScrubTicks + scrubIntervalMs) - nowTicks);
                 long statsRemainingMs = Math.Max(0L, (lastStatsTicks + statsIntervalMs) - nowTicks);
                 long persistRemainingMs = Math.Max(0L, (lastPriorityPersistTicks + PriorityDomainsPersistIntervalMs) - nowTicks);
-                long waitMs = Math.Min(scrubRemainingMs, Math.Min(statsRemainingMs, persistRemainingMs));
+                long waitMs = Math.Min(scrubRemainingMs, Math.Min(statsRemainingMs, Math.Min(persistRemainingMs, nextDeferredRemainingMs)));
 
                 if (waitMs > 0)
                 {
@@ -269,10 +279,13 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
             ("ScrapeQClass", DnsTypes.FormatClass(target.QClass)),
             ("DnssecOk", target.DnssecOk)));
 
+        var key = (target.Domain, target.QClass, target.DnssecOk);
+        DnsScrapeOutcome outcome = DnsScrapeOutcome.Skipped;
+
         try
         {
             Log_DomainScrapeStarted(target.Domain, DnsTypes.FormatClass(target.QClass), target.DnssecOk);
-            await _resolver.ScrapeDomainAllTypesAsync(
+            outcome = await _resolver.ScrapeDomainAllTypesAsync(
                 target.Domain,
                 target.QClass,
                 target.DnssecOk,
@@ -280,31 +293,125 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
+            outcome = DnsScrapeOutcome.Skipped;
             Log_DomainScrapeCanceled(target.Domain);
         }
-        catch (Exception ex) when (ex is TimeoutException or ConnectionBrokenException or IOException or SocketException)
+        catch (Exception ex) when (ex is TimeoutException or IOException or SocketException)
         {
+            outcome = DnsScrapeOutcome.Failed;
             Log_DomainScrapeExpectedFailure(target.Domain, ex.GetType().Name, ex.Message);
         }
         catch (Exception ex)
         {
+            outcome = DnsScrapeOutcome.Failed;
             Log_DomainScrapeUnexpectedFailure(ex, target.Domain, ex.Message);
         }
         finally
         {
             scrapeGate.Release();
         }
+
+        if (stoppingToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        if (outcome is DnsScrapeOutcome.Success or DnsScrapeOutcome.NxDomain)
+        {
+            _consecutiveScrapeFailures.TryRemove(key, out _);
+            return;
+        }
+
+        if (outcome == DnsScrapeOutcome.Failed)
+        {
+            HandleFailedDomainScrape(key, target);
+        }
     }
 
     /// <summary>
-    /// Fetches eligible priority domain refresh targets and refreshes them with bounded concurrency under isolated internal scopes.
+    /// Handles failed background scrapes by re-queueing immediately to the tail of the scrape queue
+    /// or deferring the domain for <see cref="DnsCacheOptions.ScrapeFailureDeferralDuration"/> (default 10 minutes)
+    /// once <see cref="DnsCacheOptions.MaxConsecutiveScrapeFailures"/> consecutive failures are observed.
+    /// </summary>
+    /// <param name="key">Composite domain/class/DO scrape key.</param>
+    /// <param name="target">Original scrape queue target descriptor.</param>
+    private void HandleFailedDomainScrape(
+        (string Domain, ushort QClass, bool DnssecOk) key,
+        DomainScrapeTarget target)
+    {
+        int maxConsecutive = Math.Max(1, _options.Cache.MaxConsecutiveScrapeFailures);
+        int streak = _consecutiveScrapeFailures.AddOrUpdate(key, 1, static (_, current) => current + 1);
+
+        if (streak >= maxConsecutive)
+        {
+            _consecutiveScrapeFailures.TryRemove(key, out _);
+            long deferMs = Math.Max(1000L, (long)_options.Cache.ScrapeFailureDeferralDuration.TotalMilliseconds);
+            _deferredScrapes[key] = (Environment.TickCount64 + deferMs, target);
+
+            Log_DomainScrapeDeferredAfterFailures(
+                target.Domain,
+                streak,
+                _options.Cache.ScrapeFailureDeferralDuration.TotalMinutes);
+            return;
+        }
+
+        bool requeued = _cache.EnqueueDomainScrape(
+            target.Domain,
+            target.QClass,
+            target.DnssecOk,
+            bypassMaximizeCheck: true,
+            forceRequeue: true);
+
+        Log_DomainScrapeFailedRequeued(target.Domain, streak, maxConsecutive, requeued);
+    }
+
+    /// <summary>
+    /// Releases any deferred priority domain scrapes whose deferral duration has elapsed back onto the tail of the scrape queue.
+    /// </summary>
+    /// <param name="nowTicks">Current monotonic millisecond tick count.</param>
+    /// <returns>Milliseconds until the next earliest deferred release, or <see cref="long.MaxValue"/> if none are deferred.</returns>
+    private long ReleaseDueDeferredScrapes(long nowTicks)
+    {
+        if (_deferredScrapes.IsEmpty)
+        {
+            return long.MaxValue;
+        }
+
+        long nextRemainingMs = long.MaxValue;
+        foreach (KeyValuePair<(string Domain, ushort QClass, bool DnssecOk), (long ReleaseAtTicks, DomainScrapeTarget Target)> kvp in _deferredScrapes)
+        {
+            long remainingMs = kvp.Value.ReleaseAtTicks - nowTicks;
+            if (remainingMs <= 0)
+            {
+                if (_deferredScrapes.TryRemove(new KeyValuePair<(string, ushort, bool), (long, DomainScrapeTarget)>(kvp.Key, kvp.Value)))
+                {
+                    bool requeued = _cache.EnqueueDomainScrape(
+                        kvp.Value.Target.Domain,
+                        kvp.Value.Target.QClass,
+                        kvp.Value.Target.DnssecOk,
+                        bypassMaximizeCheck: true,
+                        forceRequeue: true);
+                    Log_DomainScrapeDeferralElapsed(kvp.Value.Target.Domain, requeued);
+                }
+            }
+            else if (remainingMs < nextRemainingMs)
+            {
+                nextRemainingMs = remainingMs;
+            }
+        }
+
+        return nextRemainingMs;
+    }
+
+    /// <summary>
+    /// Fetches eligible priority domain refresh targets (using the 75%-elapsed / 10-minute-prior rule)
+    /// and refreshes them with bounded concurrency under isolated internal scopes.
     /// </summary>
     /// <param name="stoppingToken">Host shutdown cancellation token.</param>
     /// <returns>A task completing when the current batch of priority refreshes settles.</returns>
     private async Task RefreshExpiringPriorityDomainsAsync(CancellationToken stoppingToken)
     {
-        IReadOnlyList<PriorityDomainRefreshTarget> targets =
-            _cache.GetPriorityRefreshTargets(_options.Cache.PriorityRefreshLeadTimeSeconds);
+        IReadOnlyList<PriorityDomainRefreshTarget> targets = _cache.GetPriorityRefreshTargets();
 
         if (targets.Count == 0)
         {
@@ -370,7 +477,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         {
             Log_PriorityRefreshCanceled();
         }
-        catch (Exception ex) when (ex is TimeoutException or ConnectionBrokenException or IOException or SocketException)
+        catch (Exception ex) when (ex is TimeoutException or IOException or SocketException)
         {
             Log_PriorityRefreshExpectedFailure(target.Domain, qtypeName, ex.GetType().Name, ex.Message);
         }
@@ -439,13 +546,9 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                     continue;
                 }
 
-                try
+                if (!DnsNameUtil.TryParseWireLabels(trimmed, out _, out string? parseError))
                 {
-                    _ = DnsNameUtil.ParseWireLabels(trimmed);
-                }
-                catch (ArgumentException ex)
-                {
-                    Log_PriorityFileInvalidDomain(trimmed, ex.Message);
+                    Log_PriorityFileInvalidDomain(trimmed, parseError ?? "Invalid domain syntax.");
                     continue;
                 }
 
@@ -492,66 +595,97 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         }
     }
 
+    /// <summary>Logs background cache scrubber initialization and configured scheduling thresholds.</summary>
     [LoggerMessage(
         Level = LogLevel.Debug,
-        Message = "Cache scrubber service active (ScrubInterval={ScrubSeconds}s, PriorityLeadTime={LeadSeconds}s, StatsInterval={StatsSeconds}s, MaxEntries={MaxEntries}).")]
-    private partial void Log_ServiceActive(int scrubSeconds, int leadSeconds, int statsSeconds, int maxEntries);
+        Message = "Cache scrubber service active (ScrubInterval={ScrubSeconds}s, PriorityRefetchPct={RefetchPercent}%, PriorityMaxLead={MaxLeadSeconds}s, ScrapeRpmPerUpstream={ScrapeRpm}, MaxConsecutiveScrapeFailures={MaxFailures}, StatsInterval={StatsSeconds}s, MaxEntries={MaxEntries}).")]
+    private partial void Log_ServiceActive(int scrubSeconds, int refetchPercent, int maxLeadSeconds, int scrapeRpm, int maxFailures, int statsSeconds, int maxEntries);
 
+    /// <summary>Logs eviction counts swept during a periodic cache scrub cycle.</summary>
     [LoggerMessage(
         Level = LogLevel.Debug,
         Message = "Cache scrubber swept {EvictedCache} expired cache entries and {EvictedZoneStates} expired DNSSEC zone states.")]
     private partial void Log_ScrubberSweptExpired(int evictedCache, int evictedZoneStates);
 
+    /// <summary>Logs shutdown termination of the cache scrubber service.</summary>
     [LoggerMessage(
         Level = LogLevel.Debug,
         Message = "Cache scrubber background service stopping.")]
     private partial void Log_ServiceStopping();
 
+    /// <summary>Logs starting an asynchronous non-recursive priority domain scrape.</summary>
     [LoggerMessage(
         Level = LogLevel.Debug,
         Message = "Starting background non-recursive domain scrape for {Domain} ({QClass}, DO={DnssecOk}).")]
     private partial void Log_DomainScrapeStarted(string domain, string qClass, bool dnssecOk);
 
+    /// <summary>Logs cancellation of an in-flight background scrape on shutdown.</summary>
     [LoggerMessage(
         Level = LogLevel.Debug,
         Message = "Background domain scrape for {Domain} canceled due to host shutdown.")]
     private partial void Log_DomainScrapeCanceled(string domain);
 
+    /// <summary>Logs expected transient network failure during background domain scraping.</summary>
     [LoggerMessage(
         Level = LogLevel.Information,
         Message = "Background domain scrape for {Domain} encountered upstream {ErrorType}: {Message}")]
     private partial void Log_DomainScrapeExpectedFailure(string domain, string errorType, string message);
 
+    /// <summary>Logs unexpected exception failure during background domain scraping.</summary>
     [LoggerMessage(
         Level = LogLevel.Warning,
         Message = "Background domain scrape failed unexpectedly for {Domain}: {Message}")]
     private partial void Log_DomainScrapeUnexpectedFailure(Exception ex, string domain, string message);
 
+    /// <summary>Logs immediate tail requeue of a failed background priority domain scrape.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "Background domain scrape failed for {Domain} (ConsecutiveFailures={Streak}/{Threshold}); RequeuedAtTail={Requeued}.")]
+    private partial void Log_DomainScrapeFailedRequeued(string domain, int streak, int threshold, bool requeued);
+
+    /// <summary>Logs 10-minute deferral of a domain scrape after reaching consecutive failure limit.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Background domain scrape for {Domain} reached {Streak} consecutive failures; deferred requeue for {DeferMinutes:0.#} minute(s).")]
+    private partial void Log_DomainScrapeDeferredAfterFailures(string domain, int streak, double deferMinutes);
+
+    /// <summary>Logs releasing a previously deferred priority domain scrape back onto the scrape queue.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "Deferral period elapsed for priority domain {Domain}; Requeued={Requeued}.")]
+    private partial void Log_DomainScrapeDeferralElapsed(string domain, bool requeued);
+
+    /// <summary>Logs count of priority targets eligible for background pre-expiry refresh.</summary>
     [LoggerMessage(
         Level = LogLevel.Debug,
         Message = "Priority cache scrubber found {TargetCount} expiring priority targets to refresh.")]
     private partial void Log_PriorityTargetsFound(int targetCount);
 
+    /// <summary>Logs execution of a single priority-domain pre-expiry refresh query.</summary>
     [LoggerMessage(
         Level = LogLevel.Debug,
         Message = "Refreshing expiring priority record ({Domain}, {QType}, RemainingMs={RemainingMs}ms).")]
     private partial void Log_RefreshingPriorityRecord(string domain, string qType, long remainingMs);
 
+    /// <summary>Logs cancellation of an in-flight priority refresh on shutdown.</summary>
     [LoggerMessage(
         Level = LogLevel.Debug,
         Message = "Priority refresh canceled due to host shutdown.")]
     private partial void Log_PriorityRefreshCanceled();
 
+    /// <summary>Logs expected transient network failure during priority pre-expiry refresh.</summary>
     [LoggerMessage(
         Level = LogLevel.Information,
         Message = "Priority pre-expiry refresh for ({Domain}, {QType}) encountered upstream {ErrorType}: {Message}")]
     private partial void Log_PriorityRefreshExpectedFailure(string domain, string qType, string errorType, string message);
 
+    /// <summary>Logs unexpected exception failure during priority pre-expiry refresh.</summary>
     [LoggerMessage(
         Level = LogLevel.Warning,
         Message = "Priority pre-expiry refresh failed unexpectedly for ({Domain}, {QType}): {Message}")]
     private partial void Log_PriorityRefreshUnexpectedFailure(Exception ex, string domain, string qType, string message);
 
+    /// <summary>Logs periodic cache domain, entry, and priority list statistics.</summary>
     [LoggerMessage(
         Level = LogLevel.Information,
         Message = "Cache Stats: CachedDomains={CachedDomains}, CacheEntries={CacheEntries} (Records={Records}, NxDomains={NxDomains}, Delegations={Delegations}), PriorityDomains={PriorityDomains}, TrackedDomainRequests={TrackedDomainRequests}")]
@@ -564,31 +698,37 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         int priorityDomains,
         long trackedDomainRequests);
 
+    /// <summary>Logs the current Priority Domain List names at debug verbosity.</summary>
     [LoggerMessage(
         Level = LogLevel.Debug,
         Message = "Priority Domain List ({Count}): {PriorityDomains}")]
     private partial void Log_PriorityDomainList(int count, string priorityDomains);
 
+    /// <summary>Logs loading persisted priority domains from disk at startup.</summary>
     [LoggerMessage(
         Level = LogLevel.Information,
         Message = "Loaded {LoadedCount} priority domains from '{FilePath}' and queued {QueuedCount} for immediate individual record scraping.")]
     private partial void Log_PriorityFileLoaded(string filePath, int loadedCount, int queuedCount);
 
+    /// <summary>Logs skipping an invalid domain line in PRIORITY_DOMAINS.txt.</summary>
     [LoggerMessage(
         Level = LogLevel.Warning,
         Message = "Skipped invalid domain entry '{Domain}' in PRIORITY_DOMAINS.txt: {Reason}")]
     private partial void Log_PriorityFileInvalidDomain(string domain, string reason);
 
+    /// <summary>Logs failure reading PRIORITY_DOMAINS.txt at startup.</summary>
     [LoggerMessage(
         Level = LogLevel.Warning,
         Message = "Failed reading priority domains file '{FilePath}': {Message}")]
     private partial void Log_PriorityFileReadFailed(Exception ex, string filePath, string message);
 
+    /// <summary>Logs failure persisting PRIORITY_DOMAINS.txt atomically.</summary>
     [LoggerMessage(
         Level = LogLevel.Warning,
         Message = "Failed writing priority domains file '{FilePath}': {Message}")]
     private partial void Log_PriorityFileWriteFailed(Exception ex, string filePath, string message);
 
+    /// <summary>Logs non-fatal warning while awaiting background scrape shutdown tasks.</summary>
     [LoggerMessage(
         Level = LogLevel.Debug,
         Message = "Scrubber shutdown warning while awaiting {Component}.")]

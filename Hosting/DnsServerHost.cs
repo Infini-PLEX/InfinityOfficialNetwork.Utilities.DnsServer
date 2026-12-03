@@ -26,7 +26,7 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Hosting;
 /// <para>
 /// <b>Purpose:</b> Accepts client DNS requests over UDP and RFC 1035/7766 framed TCP, enforces client-side
 /// protocol conformance (Opcode, EDNS version, RFC 7828 TCP keepalive validation, concurrency limits),
-/// and serializes wire-compliant responses. Upstream resolution always uses TCP-only connections via <see cref="IDnsRecursiveResolver"/>.
+/// and serializes wire-compliant responses. Upstream resolution uses UDP-first transport with persistent TCP fallback via <see cref="IDnsRecursiveResolver"/>.
 /// </para>
 /// <para>
 /// <b>Contract:</b> All lifecycle and accept-loop events execute under an explicit <c>Internal</c> log scope,
@@ -563,20 +563,25 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                 using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
                 idleCts.CancelAfter(TimeSpan.FromSeconds(_options.Listener.ServerTcpIdleTimeoutSeconds));
 
-                bool gotFrameHeader;
-                try
+                TcpFrameReadResult headerRead = await TcpStreamFraming.ReadExactOrCleanEofAsync(stream, lengthBuf, idleCts.Token);
+                if (headerRead.Status == TcpFrameReadStatus.Canceled)
                 {
-                    gotFrameHeader = await TcpStreamFraming.ReadExactOrCleanEofAsync(stream, lengthBuf, idleCts.Token);
-                }
-                catch (OperationCanceledException) when (!serverToken.IsCancellationRequested)
-                {
-                    Log_ClosingIdleTcpClient(_options.Listener.ServerTcpIdleTimeoutSeconds, queriesOnConnection);
+                    if (!serverToken.IsCancellationRequested)
+                    {
+                        Log_ClosingIdleTcpClient(_options.Listener.ServerTcpIdleTimeoutSeconds, queriesOnConnection);
+                    }
                     break;
                 }
 
-                if (!gotFrameHeader)
+                if (headerRead.Status == TcpFrameReadStatus.CleanEof)
                 {
                     Log_ClientSentCleanFin(queriesOnConnection);
+                    break;
+                }
+
+                if (headerRead.Status != TcpFrameReadStatus.Success)
+                {
+                    Log_TcpClientStreamClosed(connId, remoteEp, headerRead.ErrorMessage ?? headerRead.Status.ToString());
                     break;
                 }
 
@@ -602,21 +607,27 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                 using var frameReadCts = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
                 frameReadCts.CancelAfter(TimeSpan.FromSeconds(10));
 
-                try
+                TcpFrameReadResult payloadRead = await TcpStreamFraming.ReadExactAsync(stream, queryBuffer, frameReadCts.Token);
+                if (payloadRead.Status == TcpFrameReadStatus.Canceled)
                 {
-                    await TcpStreamFraming.ReadExactAsync(stream, queryBuffer, frameReadCts.Token);
-                }
-                catch (OperationCanceledException) when (!serverToken.IsCancellationRequested)
-                {
-                    using IDisposable slowScope = DnsRequestContextAccessor.PushWithLoggerDelta(
-                        _logger,
-                        [("RequestId", reqId)],
-                        ("ScopeType", "Request"),
-                        ("ConnectionId", connId),
-                        ("Transport", "TCP"),
-                        ("ClientEndPoint", remoteEpText));
+                    if (!serverToken.IsCancellationRequested)
+                    {
+                        using IDisposable slowScope = DnsRequestContextAccessor.PushWithLoggerDelta(
+                            _logger,
+                            [("RequestId", reqId)],
+                            ("ScopeType", "Request"),
+                            ("ConnectionId", connId),
+                            ("Transport", "TCP"),
+                            ("ClientEndPoint", remoteEpText));
 
-                    Log_TcpFramePayloadTimeout(frameLength);
+                        Log_TcpFramePayloadTimeout(frameLength);
+                    }
+                    break;
+                }
+
+                if (payloadRead.Status != TcpFrameReadStatus.Success)
+                {
+                    Log_TcpClientStreamClosed(connId, remoteEp, payloadRead.ErrorMessage ?? payloadRead.Status.ToString());
                     break;
                 }
 
@@ -871,24 +882,22 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
         }
 #endif
 
-        // Parse incoming client request packet and return FORMERR on malformed standard queries.
-        IncomingDnsQuery request;
-        try
+        // Parse incoming client request packet non-throwingly and return FORMERR on malformed standard queries.
+        WireParseResult<IncomingDnsQuery> parseResult = DnsWireProtocol.TryParseIncomingQuery(rawQuery, _logger);
+        if (!parseResult.IsSuccess)
         {
-            request = DnsWireProtocol.ParseIncomingQuery(rawQuery, _logger);
-        }
-        catch (InvalidDataException ex)
-        {
+            string reason = parseResult.ErrorMessage ?? parseResult.Status.ToString();
             if (rawQuery.Length >= 12 && (rawQuery[2] & 0x80) == 0)
             {
                 ushort txId = BinaryPrimitives.ReadUInt16BigEndian(rawQuery.AsSpan(0, 2));
-                Log_MalformedDnsQuery(transport, $"0x{txId:X4}", rawQuery.Length, clientEndPoint, ex.Message);
+                Log_MalformedDnsQuery(transport, $"0x{txId:X4}", rawQuery.Length, clientEndPoint, reason);
                 return DnsWireProtocol.BuildSimpleErrorResponse(rawQuery, rcode: 1);
             }
 
-            Log_IgnoredInvalidPacket(transport, rawQuery.Length, clientEndPoint, ex.Message);
+            Log_IgnoredInvalidPacket(transport, rawQuery.Length, clientEndPoint, reason);
             return Array.Empty<byte>();
         }
+        IncomingDnsQuery request = parseResult.Value!;
 
         // Enrich current request scope with parsed DNS header and question attributes.
         using IDisposable queryScope = DnsRequestContextAccessor.Push(
@@ -1002,7 +1011,8 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             }
             else if (request.Question.QType is 12)
             {
-                byte[] ptrBytes = DnsWireProtocol.EncodeDomainName("sentinel.shutdown");
+                WireParseResult<byte[]> ptrRes = DnsWireProtocol.TryEncodeDomainName("sentinel.shutdown");
+                byte[] ptrBytes = ptrRes.IsSuccess ? ptrRes.Value! : Array.Empty<byte>();
                 sentinelAnswers.Add(new DnsResourceRecord(
                     request.Question.Name,
                     Type: 12,
@@ -1096,7 +1106,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                     spec,
                     useEdns: true,
                     dnssecOk: clientDnssecOk,
-                    perExchangeTimeout: _options.UpstreamTcp.QueryTimeout,
+                    perExchangeTimeout: _options.Upstream.QueryTimeout,
                     totalBudget: _options.Resolution.PerClientQueryBudget,
                     cancellationToken,
                     checkingDisabled: request.CheckingDisabled);
@@ -1153,7 +1163,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             Log_DnsResolutionAborted(spec.DomainName, DnsTypes.FormatRecordType(spec.QType));
             throw;
         }
-        catch (Exception ex) when (ex is TimeoutException or ConnectionBrokenException or InvalidDataException or IOException or SocketException)
+        catch (Exception ex) when (ex is TimeoutException or InvalidDataException or IOException or SocketException)
         {
             long elapsedMs = Math.Max(0, Environment.TickCount64 - startTicks);
             Log_DnsResolutionExpectedFailure(
@@ -1587,7 +1597,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
     /// <summary>Logs completion and metrics of a client DNS response.</summary>
     [LoggerMessage(
         Level = LogLevel.Information,
-        Message = "DNS Response: {Transport} {ClientEndPoint} TxId={TxId} {QName} {QType} => {RCode} (AD={AD}, Dnssec={Dnssec}, TC={Truncated}, AN={An}, NS={Ns}, AR={Ar}, WireBytes={WireBytes}, FromCache={FromCache}, Coalesced={Coalesced}, UpstreamTcpQueries={NetQueries}, FinalServer={FinalServer}, ElapsedMs={ElapsedMs})")]
+        Message = "DNS Response: {Transport} {ClientEndPoint} TxId={TxId} {QName} {QType} => {RCode} (AD={AD}, Dnssec={Dnssec}, TC={Truncated}, AN={An}, NS={Ns}, AR={Ar}, WireBytes={WireBytes}, FromCache={FromCache}, Coalesced={Coalesced}, UpstreamQueries={NetQueries}, FinalServer={FinalServer}, ElapsedMs={ElapsedMs})")]
     private partial void Log_DnsResponse(
         string transport,
         EndPoint? clientEndPoint,

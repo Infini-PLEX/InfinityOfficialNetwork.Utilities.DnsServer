@@ -11,19 +11,20 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Configuration;
 /// or forwards recursive queries to configured upstream resolvers.
 /// </para>
 /// <para>
-/// <b>Contract:</b> Both modes strictly enforce TCP-only upstream connections managed via <c>IDnsTcpConnectionPool</c>;
-/// neither UDP upstream transport nor OS/system DNS resolution is ever used.
+/// <b>Contract:</b> Both modes query candidate endpoints simultaneously using configured upstream transports
+/// (UDP-first with parallel pooled TCP fallback when <see cref="DnsUpstreamOptions.EnableUdp"/> is active, or TCP-only);
+/// OS/system DNS resolution is never invoked.
 /// </para>
 /// </remarks>
 internal enum DnsResolutionMode
 {
     /// <summary>
-    /// Perform full iterative recursive resolution (<c>RD=0</c>) starting from hardcoded IANA Root Hints over TCP-only sockets.
+    /// Perform full iterative recursive resolution (<c>RD=0</c>) starting from hardcoded IANA Root Hints.
     /// </summary>
     RecursiveFromRoots = 0,
 
     /// <summary>
-    /// Forward queries (<c>RD=1</c>) over cached TCP-only connections to the configured <see cref="DnsResolutionOptions.PredefinedUpstreamServers"/> list.
+    /// Forward queries (<c>RD=1</c>) to the configured <see cref="DnsResolutionOptions.PredefinedUpstreamServers"/> list.
     /// </summary>
     PredefinedUpstream = 1
 }

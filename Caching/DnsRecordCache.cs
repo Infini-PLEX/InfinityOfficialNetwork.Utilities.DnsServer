@@ -573,9 +573,15 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     /// <param name="domainName">Normalized priority domain name.</param>
     /// <param name="qclass">16-bit DNS class code.</param>
     /// <param name="dnssecOk">Effective DNSSEC partition flag.</param>
-    /// <param name="bypassMaximizeCheck">When <see langword="true"/>, bypasses <c>Cache.MaximizeNamespaceResponses</c> gating for startup priority pre-warming.</param>
+    /// <param name="bypassMaximizeCheck">When <see langword="true"/>, bypasses <c>Cache.MaximizeNamespaceResponses</c> gating for startup priority pre-warming or retry requeues.</param>
+    /// <param name="forceRequeue">When <see langword="true"/>, bypasses the scrape deduplication cooldown so a failed priority scrape is placed at the tail of the queue.</param>
     /// <returns><see langword="true"/> if newly queued; <see langword="false"/> if skipped or deduplicated.</returns>
-    public bool EnqueueDomainScrape(string domainName, ushort qclass, bool dnssecOk, bool bypassMaximizeCheck = false)
+    public bool EnqueueDomainScrape(
+        string domainName,
+        ushort qclass,
+        bool dnssecOk,
+        bool bypassMaximizeCheck = false,
+        bool forceRequeue = false)
     {
         if ((!bypassMaximizeCheck && !_options.Cache.MaximizeNamespaceResponses) || string.IsNullOrWhiteSpace(domainName))
         {
@@ -597,29 +603,36 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             return false;
         }
 
-        // Deduplicate concurrent bursts and rapid re-queues within ScrapeDedupWindowMs using atomic CAS.
-        long assignedExpiry;
-        while (true)
+        long assignedExpiry = now + ScrapeDedupWindowMs;
+        if (forceRequeue)
         {
-            if (_scrapeCooldowns.TryGetValue(dk, out long eligibleAt))
+            _scrapeCooldowns[dk] = assignedExpiry;
+        }
+        else
+        {
+            // Deduplicate concurrent bursts and rapid re-queues within ScrapeDedupWindowMs using atomic CAS.
+            while (true)
             {
-                if (now < eligibleAt)
+                if (_scrapeCooldowns.TryGetValue(dk, out long eligibleAt))
                 {
-                    return false;
-                }
+                    if (now < eligibleAt)
+                    {
+                        return false;
+                    }
 
-                assignedExpiry = now + ScrapeDedupWindowMs;
-                if (_scrapeCooldowns.TryUpdate(dk, assignedExpiry, eligibleAt))
-                {
-                    break;
+                    assignedExpiry = now + ScrapeDedupWindowMs;
+                    if (_scrapeCooldowns.TryUpdate(dk, assignedExpiry, eligibleAt))
+                    {
+                        break;
+                    }
                 }
-            }
-            else
-            {
-                assignedExpiry = now + ScrapeDedupWindowMs;
-                if (_scrapeCooldowns.TryAdd(dk, assignedExpiry))
+                else
                 {
-                    break;
+                    assignedExpiry = now + ScrapeDedupWindowMs;
+                    if (_scrapeCooldowns.TryAdd(dk, assignedExpiry))
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -772,12 +785,12 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     }
 
     /// <summary>
-    /// Identifies all priority-listed domain query tuples whose TTL has expired or is within <paramref name="leadTimeSeconds"/>
-    /// of expiration, deduplicating against already-refreshed generations and per-target cooldowns.
+    /// Identifies all priority-listed domain query tuples whose TTL has expired or reached the configured
+    /// 75%-elapsed / 10-minute-prior threshold (whichever occurs first, using strictly 75% elapsed when total TTL is
+    /// shorter than the configured lead time), deduplicating against already-refreshed generations and per-target cooldowns.
     /// </summary>
-    /// <param name="leadTimeSeconds">Pre-expiration threshold in seconds (default 60s).</param>
     /// <returns>Ordered list of targets ready for proactive background refresh.</returns>
-    public IReadOnlyList<PriorityDomainRefreshTarget> GetPriorityRefreshTargets(int leadTimeSeconds)
+    public IReadOnlyList<PriorityDomainRefreshTarget> GetPriorityRefreshTargets()
     {
         if (_priorityDomains.IsEmpty)
         {
@@ -785,7 +798,8 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         }
 
         long now = Environment.TickCount64;
-        long leadTimeMs = Math.Max(1, leadTimeSeconds) * 1000L;
+        int percentElapsed = Math.Clamp(_options.Cache.PriorityRefetchTtlPercentElapsed, 1, 99);
+        long maxLeadMs = Math.Max(1, _options.Cache.PriorityRefetchMaxLeadTimeSeconds) * 1000L;
         bool defaultDnssecOk = _options.Dnssec.Enabled;
         var targets = new List<PriorityDomainRefreshTarget>();
 
@@ -817,7 +831,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                 keysToCheck.Add(new ObservedQueryKey(1, 1, defaultDnssecOk));
             }
 
-            // Evaluate expiration remaining time and short-TTL cooldown per candidate tuple.
+            // Evaluate 75% / 10-minute expiration window and short-TTL cooldown per candidate tuple.
             foreach (ObservedQueryKey queryKey in keysToCheck)
             {
                 var cacheKey = new CacheKey(priorityDomain, queryKey.QType, queryKey.QClass, queryKey.DnssecOk);
@@ -825,7 +839,12 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                 if (_records.TryGetValue(cacheKey, out CachedRecordEntry? existing))
                 {
                     long remainingMs = existing.ExpiresAtTicks - now;
-                    if (remainingMs > leadTimeMs)
+                    long refreshLeadThresholdMs = ComputePriorityRefreshRemainingThresholdMs(
+                        existing.EffectiveTtlMs,
+                        percentElapsed,
+                        maxLeadMs);
+
+                    if (remainingMs > refreshLeadThresholdMs)
                     {
                         continue;
                     }
@@ -837,10 +856,13 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                             continue;
                         }
 
-                        long cooldownMs = ComputeCooldownMs(existing.EffectiveTtlMs);
-                        if (now - hist.LastAttemptTicks < cooldownMs)
+                        if (hist.RefreshedForExpiresAtTicks == existing.ExpiresAtTicks || remainingMs <= 0)
                         {
-                            continue;
+                            long cooldownMs = ComputeCooldownMs(existing.EffectiveTtlMs);
+                            if (now - hist.LastAttemptTicks < cooldownMs)
+                            {
+                                continue;
+                            }
                         }
                     }
 
@@ -855,12 +877,20 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                 }
                 else
                 {
-                    // Skip missing record refresh when a long-lived NXDOMAIN proof already covers this domain cleanly.
+                    // Skip missing record refresh when an active NXDOMAIN proof has not yet reached its refresh window.
                     var nxKey = new DomainKey(priorityDomain, queryKey.QClass, queryKey.DnssecOk);
-                    if (_nxDomains.TryGetValue(nxKey, out CachedRecordEntry? nxEntry) &&
-                        nxEntry.ExpiresAtTicks - now > leadTimeMs)
+                    if (_nxDomains.TryGetValue(nxKey, out CachedRecordEntry? nxEntry))
                     {
-                        continue;
+                        long nxRemainingMs = nxEntry.ExpiresAtTicks - now;
+                        long nxRefreshThresholdMs = ComputePriorityRefreshRemainingThresholdMs(
+                            nxEntry.EffectiveTtlMs,
+                            percentElapsed,
+                            maxLeadMs);
+
+                        if (nxRemainingMs > nxRefreshThresholdMs)
+                        {
+                            continue;
+                        }
                     }
 
                     if (_priorityRefreshHistory.TryGetValue(cacheKey, out RefreshCooldownState? hist) &&
@@ -882,6 +912,24 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         }
 
         return targets;
+    }
+
+    /// <summary>
+    /// Computes the remaining-TTL millisecond threshold for triggering proactive priority refresh at either
+    /// <paramref name="percentElapsed"/>% of TTL elapsed or <paramref name="maxLeadMs"/> prior to expiry,
+    /// whichever occurs first (or strictly <paramref name="percentElapsed"/>% elapsed when total TTL is shorter than <paramref name="maxLeadMs"/>).
+    /// </summary>
+    /// <param name="rawEffectiveTtlMs">Stored original TTL duration in milliseconds.</param>
+    /// <param name="percentElapsed">Configured elapsed percentage threshold (<c>1..99</c>).</param>
+    /// <param name="maxLeadMs">Configured maximum lead-time threshold in milliseconds.</param>
+    /// <returns>Remaining TTL threshold in milliseconds below which refresh triggers.</returns>
+    private static long ComputePriorityRefreshRemainingThresholdMs(long rawEffectiveTtlMs, int percentElapsed, long maxLeadMs)
+    {
+        long effectiveTtlMs = Math.Max(1000L, rawEffectiveTtlMs);
+        long remainingTriggerByPctMs = (effectiveTtlMs * (100 - percentElapsed)) / 100L;
+        return effectiveTtlMs < maxLeadMs
+            ? remainingTriggerByPctMs
+            : Math.Max(maxLeadMs, remainingTriggerByPctMs);
     }
 
     /// <summary>
@@ -1169,12 +1217,12 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     }
 
     /// <summary>
-    /// Computes the minimum backoff cooldown between consecutive priority pre-expiry refreshes for short-TTL records.
+    /// Computes the minimum backoff cooldown between consecutive failed priority pre-expiry refresh attempts for expired records.
     /// </summary>
     /// <param name="effectiveTtlMs">Original cached TTL duration in milliseconds.</param>
-    /// <returns>Cooldown duration in milliseconds clamped to <c>15_000..30_000</c>.</returns>
+    /// <returns>Cooldown duration in milliseconds clamped to <c>5_000..30_000</c>.</returns>
     private static long ComputeCooldownMs(long effectiveTtlMs) =>
-        effectiveTtlMs <= 0 ? 15_000 : Math.Clamp(effectiveTtlMs / 2, 15_000, 30_000);
+        effectiveTtlMs <= 0 ? 15_000 : Math.Clamp(effectiveTtlMs / 4, 5_000, 30_000);
 
     /// <summary>Returns <see langword="true"/> for DNSSEC cryptographic metadata types stripped from <c>DO=0</c> responses.</summary>
     /// <param name="rrType">16-bit DNS resource record type code.</param>

@@ -8,8 +8,9 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Configuration;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Purpose:</b> Organizes listener bindings, resolution strategy, pooled TCP upstream transport, DNSSEC validation,
-/// caching/scraping, conditional forward/reverse routing, SSRF security, and logging options into cohesive nested sections.
+/// <b>Purpose:</b> Organizes listener bindings, resolution strategy, upstream transport/retry/keep-alive policies,
+/// DNSSEC validation, caching/scraping, conditional forward/reverse routing, SSRF security, and logging options
+/// into cohesive nested sections.
 /// </para>
 /// <para>
 /// <b>Contract:</b> Validated at startup by <see cref="DnsServerOptionsValidator"/> before any sockets are bound;
@@ -28,19 +29,19 @@ internal sealed class DnsServerOptions
     /// <summary>Local UDP/TCP listener socket bindings, concurrency gates, and client TCP idle policy.</summary>
     public DnsListenerOptions Listener { get; set; } = new();
 
-    /// <summary>Global recursive vs. predefined forwarding strategy, hedging, query budgets, and local special-use zones.</summary>
+    /// <summary>Global recursive vs. predefined forwarding strategy, client query budgets, and local special-use zones.</summary>
     public DnsResolutionOptions Resolution { get; set; } = new();
 
-    /// <summary>Persistent TCP-only upstream pool timeouts, backoff durations, RFC 8490 DSO KeepAlive, and dummy query keep-alives.</summary>
-    public DnsUpstreamTcpOptions UpstreamTcp { get; set; } = new();
+    /// <summary>Upstream transport selection (UDP-first/TCP-fallback), timeouts, aggressive retries, health backoffs, and TCP keep-alives.</summary>
+    public DnsUpstreamOptions Upstream { get; set; } = new();
 
     /// <summary>DNSSEC chain-of-trust verification and <c>RRSIG</c> clock-skew settings.</summary>
     public DnssecOptions Dnssec { get; set; } = new();
 
-    /// <summary>Positive/negative caching bounds, priority domain promotion, background channel scraping, and scrubber intervals.</summary>
+    /// <summary>Positive/negative caching bounds, priority domain promotion, 75%/10m prefetching, throttled background scraping, and scrubber intervals.</summary>
     public DnsCacheOptions Cache { get; set; } = new();
 
-    /// <summary>Conditional forward domain and reverse-IP routing overrides targeting explicit TCP upstream servers.</summary>
+    /// <summary>Conditional forward domain and reverse-IP routing overrides targeting explicit upstream DNS servers.</summary>
     public DnsRoutingOptions Routing { get; set; } = new();
 
     /// <summary>Anti-SSRF restrictions governing private and loopback IP addresses discovered in public referrals.</summary>

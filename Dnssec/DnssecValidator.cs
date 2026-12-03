@@ -269,7 +269,10 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                 {
                     // When RRSIG.Labels < owner wire label count, verify wildcard non-existence proof per RFC 4035 §5.3.4 / §5.4.
                     byte sigLabels = verifiedSig.Header18[3];
-                    byte[][] ownerWireLabels = DnsNameUtil.ParseWireLabels(owner);
+                    if (!DnsNameUtil.TryParseWireLabels(owner, out byte[][] ownerWireLabels, out _))
+                    {
+                        return DnssecStatus.Bogus;
+                    }
                     if (sigLabels < ownerWireLabels.Length)
                     {
                         DnssecStatus wcStatus = await VerifyWildcardNonExistenceProofAsync(
@@ -548,7 +551,11 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             {
                 string owner = DnsNameUtil.NormalizeFqdn(dname.Name);
                 string target = DnsNameUtil.NormalizeFqdn(((DomainTargetRecordData)dname.ParsedData!).TargetDomain);
-                cursor = DnsNameUtil.SubstituteDname(cursor, owner, target);
+                if (!DnsNameUtil.TrySubstituteDname(cursor, owner, target, out string substituted, out _))
+                {
+                    break;
+                }
+                cursor = substituted;
                 continue;
             }
 

@@ -36,8 +36,7 @@ internal static class DnssecCanonicalizer
     /// <returns>Uncompressed canonical lowercase wire bytes.</returns>
     public static byte[] EncodeCanonicalDomainName(string domainName)
     {
-        byte[][] labels = DnsNameUtil.ParseWireLabels(domainName);
-        if (labels.Length == 0)
+        if (!DnsNameUtil.TryParseWireLabels(domainName, out byte[][] labels, out _) || labels.Length == 0)
         {
             return new byte[] { 0x00 };
         }
@@ -70,7 +69,11 @@ internal static class DnssecCanonicalizer
     /// <returns><see langword="true"/> if <paramref name="sigLabels"/> is consistent with <paramref name="ownerName"/>; otherwise <see langword="false"/>.</returns>
     public static bool TryBuildSignedOwnerWire(string ownerName, byte sigLabels, out byte[] canonicalOwnerWire)
     {
-        byte[][] labels = DnsNameUtil.ParseWireLabels(ownerName);
+        if (!DnsNameUtil.TryParseWireLabels(ownerName, out byte[][] labels, out _))
+        {
+            canonicalOwnerWire = Array.Empty<byte>();
+            return false;
+        }
 
         // Reject RRSIG claiming more labels than the owner domain name actually possesses (RFC 4035 §5.3.1).
         if (sigLabels > labels.Length)
@@ -320,8 +323,11 @@ internal static class DnssecCanonicalizer
     /// <returns>Negative if <paramref name="domainA"/> precedes <paramref name="domainB"/>, zero if equal, positive otherwise.</returns>
     public static int CompareCanonicalDnsNames(string domainA, string domainB)
     {
-        byte[][] labelsA = DnsNameUtil.ParseWireLabels(domainA);
-        byte[][] labelsB = DnsNameUtil.ParseWireLabels(domainB);
+        if (!DnsNameUtil.TryParseWireLabels(domainA, out byte[][] labelsA, out _) ||
+            !DnsNameUtil.TryParseWireLabels(domainB, out byte[][] labelsB, out _))
+        {
+            return string.CompareOrdinal(DnsNameUtil.NormalizeFqdn(domainA), DnsNameUtil.NormalizeFqdn(domainB));
+        }
 
         int idxA = labelsA.Length - 1;
         int idxB = labelsB.Length - 1;

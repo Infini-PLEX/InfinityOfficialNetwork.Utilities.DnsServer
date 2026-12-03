@@ -11,6 +11,7 @@ using InfinityOfficialNetwork.Utilities.DnsServer.Configuration;
 using InfinityOfficialNetwork.Utilities.DnsServer.Logging;
 using InfinityOfficialNetwork.Utilities.DnsServer.Models;
 using InfinityOfficialNetwork.Utilities.DnsServer.Protocol;
+using InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
 using Microsoft.Extensions.Logging;
 
 namespace InfinityOfficialNetwork.Utilities.DnsServer.Transport;
@@ -23,13 +24,14 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Transport;
 /// <para>
 /// <b>Purpose:</b> Multiplexes concurrent upstream queries cleanly over a single persistent TCP connection,
 /// maintains connection liveness through OS TCP keepalive sockets plus RFC 8490 DSO probes or configurable
-/// lightweight dummy DNS-over-TCP queries (<c>appsettings.json</c>), honors RFC 7828 idle signaling without
-/// breaking local idle retention, and recycles hung connections after 2 consecutive query timeouts.
+/// lightweight dummy DNS-over-TCP queries, learns adaptive keep-alive and idle timeouts via
+/// <see cref="UpstreamServerHealthManager"/>, honors RFC 7828 idle signaling, and recycles hung connections
+/// after consecutive timeouts.
 /// </para>
 /// <para>
-/// <b>Contract:</b> Re-applies each <see cref="TcpQueryWorkItem"/>'s captured client <see cref="DnsLogScope"/>
-/// strictly within its dispatch/read window and executes all background worker/keep-alive loops under explicit
-/// <c>ScopeType=Internal</c> scopes so no cross-request log contamination occurs.
+/// <b>Contract:</b> Resolves all queued/in-flight requests cleanly via non-throwing <see cref="TcpWorkerExchangeResult"/>
+/// outcomes, re-applies each <see cref="TcpQueryWorkItem"/>'s captured client <see cref="DnsLogScope"/> strictly within
+/// its dispatch/read window, and executes all background loops under explicit <c>ScopeType=Internal</c> scopes.
 /// </para>
 /// </remarks>
 internal sealed partial class TcpServerWorker
@@ -39,6 +41,7 @@ internal sealed partial class TcpServerWorker
     private readonly ConcurrentDictionary<IPEndPoint, Task> _drainingRegistry;
     private readonly Task? _predecessorCompletion;
     private readonly Action _markEndpointDsoUnsupported;
+    private readonly UpstreamServerHealthManager _healthManager;
     private readonly DnsServerOptions _options;
     private readonly ILogger<TcpServerWorker> _logger;
     private readonly CancellationToken _poolShutdownToken;
@@ -59,11 +62,13 @@ internal sealed partial class TcpServerWorker
     private readonly long _dummyKeepAliveIntervalMs;
     private long _lastRealRequestTicks = Environment.TickCount64;
     private long _lastKeepAliveTicks = Environment.TickCount64;
+    private long _socketConnectedTicks;
     private long _queriesCompleted;
     private int _consecutiveTimeouts;
     private bool _dummyQueryUseEdns = true;
     private DsoSupportState _dsoState;
     private volatile bool _serverRequestedClose;
+    private volatile bool _closingLocally;
     private string _timeoutSource = "LocalConfig";
 
     /// <summary>Gets a task that completes once the worker has drained and disposed its underlying TCP socket.</summary>
@@ -81,6 +86,7 @@ internal sealed partial class TcpServerWorker
     /// <param name="predecessorCompletion">Optional completion task of a draining predecessor worker for <paramref name="endPoint"/>.</param>
     /// <param name="initialDsoUnsupported"><see langword="true"/> if pool cache already marked <paramref name="endPoint"/> DSO-unsupported.</param>
     /// <param name="markEndpointDsoUnsupported">Callback persisting DSO-unsupported status into the pool endpoint cache.</param>
+    /// <param name="healthManager">Shared upstream health manager supplying learned adaptive keep-alive timings.</param>
     /// <param name="options">Server configuration options providing timeouts and keep-alive/dummy query settings.</param>
     /// <param name="logger">Structured logger for this worker.</param>
     /// <param name="poolShutdownToken">Pool-wide shutdown cancellation token.</param>
@@ -91,6 +97,7 @@ internal sealed partial class TcpServerWorker
         Task? predecessorCompletion,
         bool initialDsoUnsupported,
         Action markEndpointDsoUnsupported,
+        UpstreamServerHealthManager healthManager,
         DnsServerOptions options,
         ILogger<TcpServerWorker> logger,
         CancellationToken poolShutdownToken)
@@ -100,13 +107,20 @@ internal sealed partial class TcpServerWorker
         _drainingRegistry = drainingRegistry;
         _predecessorCompletion = predecessorCompletion;
         _markEndpointDsoUnsupported = markEndpointDsoUnsupported;
+        _healthManager = healthManager;
         _options = options;
         _logger = logger;
         _poolShutdownToken = poolShutdownToken;
 
-        _localIdleTimeoutMs = Math.Max(1000L, (long)options.UpstreamTcp.IdleTimeout.TotalMilliseconds);
-        _dsoKeepAliveIntervalMs = Math.Max(1000L, (long)options.UpstreamTcp.KeepAliveInterval.TotalMilliseconds);
-        _dummyKeepAliveIntervalMs = Math.Max(1000L, (long)options.UpstreamTcp.DummyKeepAliveQueryInterval.TotalMilliseconds);
+        (long adaptiveIdleMs, long adaptiveKaMs, long adaptiveDummyMs) = healthManager.GetAdaptiveTcpTimings(endPoint);
+        _localIdleTimeoutMs = adaptiveIdleMs;
+        _dsoKeepAliveIntervalMs = adaptiveKaMs;
+        _dummyKeepAliveIntervalMs = adaptiveDummyMs;
+        if (adaptiveIdleMs < (long)options.Upstream.KeepAlive.IdleTimeout.TotalMilliseconds)
+        {
+            _timeoutSource = "AdaptiveHealth";
+        }
+
         _dsoState = initialDsoUnsupported ? DsoSupportState.Unsupported : DsoSupportState.Untested;
     }
 
@@ -221,6 +235,12 @@ internal sealed partial class TcpServerWorker
             _inFlight.Count);
     }
 
+    private long GetCurrentSocketAgeMs()
+    {
+        long connectedTicks = Volatile.Read(ref _socketConnectedTicks);
+        return connectedTicks > 0 ? Math.Max(0, Environment.TickCount64 - connectedTicks) : 0;
+    }
+
     /// <summary>
     /// Main single-reader worker loop managing predecessor draining, lazy TCP socket establishment,
     /// query multiplexing, timeout sweeping, idle eviction, and keep-alive / dummy query probing.
@@ -238,6 +258,7 @@ internal sealed partial class TcpServerWorker
         CancellationTokenSource? readerDeadCts = null;
         Task? readerTask = null;
         bool connectionUsedYet = false;
+        bool attemptedConnect = false;
 
         try
         {
@@ -272,8 +293,10 @@ internal sealed partial class TcpServerWorker
 
                     if (Environment.TickCount64 > item.DeadlineTicks)
                     {
-                        item.Completion.TrySetException(new TimeoutException(
-                            $"Queued DNS-over-TCP query for {_endPoint} expired before dispatch."));
+                        item.Completion.TrySetResult(TcpWorkerExchangeResult.Failed(
+                            TcpWorkerExchangeStatus.TimedOut,
+                            $"Queued DNS-over-TCP query for {_endPoint} expired before dispatch.",
+                            SocketError.TimedOut));
                         Log_ExpiredQueuedQuery(_endPoint);
                         continue;
                     }
@@ -283,35 +306,37 @@ internal sealed partial class TcpServerWorker
                     // Open or reopen the TCP socket lazily when needed.
                     if (tcpClient is null || stream is null || (readerDeadCts?.IsCancellationRequested ?? true))
                     {
-                        await CleanupSocketAsync(tcpClient, readerDeadCts, readerTask);
-                        tcpClient = null;
-                        stream = null;
-                        readerDeadCts = null;
-                        readerTask = null;
+                        await CleanupCurrentSocketAsync();
+                        attemptedConnect = true;
 
-                        try
+                        TcpSocketOpenResult openResult = await OpenSocketAsync(_poolShutdownToken);
+                        if (!openResult.IsSuccess || openResult.Client is null || openResult.Stream is null)
                         {
-                            (tcpClient, stream) = await OpenSocketAsync(_poolShutdownToken);
-                            readerDeadCts = CancellationTokenSource.CreateLinkedTokenSource(_poolShutdownToken);
-                            NetworkStream capturedStream = stream;
-                            CancellationTokenSource capturedDeadCts = readerDeadCts;
-
-                            // Suppress itemScope when spawning the persistent frame reader so it never inherits client request context.
-                            using (ExecutionContext.SuppressFlow())
-                            {
-                                readerTask = Task.Run(() => ReadResponseFramesLoopAsync(capturedStream, capturedDeadCts));
-                            }
-
-                            connectionUsedYet = false;
-                            Volatile.Write(ref _consecutiveTimeouts, 0);
-                            Interlocked.Exchange(ref _lastKeepAliveTicks, Environment.TickCount64);
-                        }
-                        catch (Exception ex)
-                        {
-                            Log_OpenSocketFailed(_endPoint, ex.GetType().Name, ex.Message);
-                            item.Completion.TrySetException(ex);
+                            Log_OpenSocketFailed(_endPoint, openResult.FailureStatus.ToString(), openResult.ErrorMessage ?? "Connect failed");
+                            item.Completion.TrySetResult(TcpWorkerExchangeResult.Failed(
+                                openResult.FailureStatus,
+                                openResult.ErrorMessage ?? $"TCP connect to {_endPoint} failed.",
+                                openResult.SocketErrorCode));
                             continue;
                         }
+
+                        _closingLocally = false;
+                        tcpClient = openResult.Client;
+                        stream = openResult.Stream;
+                        Volatile.Write(ref _socketConnectedTicks, Environment.TickCount64);
+                        readerDeadCts = CancellationTokenSource.CreateLinkedTokenSource(_poolShutdownToken);
+                        NetworkStream capturedStream = stream;
+                        CancellationTokenSource capturedDeadCts = readerDeadCts;
+
+                        // Suppress itemScope when spawning the persistent frame reader so it never inherits client request context.
+                        using (ExecutionContext.SuppressFlow())
+                        {
+                            readerTask = Task.Run(() => ReadResponseFramesLoopAsync(capturedStream, capturedDeadCts));
+                        }
+
+                        connectionUsedYet = false;
+                        Volatile.Write(ref _consecutiveTimeouts, 0);
+                        Interlocked.Exchange(ref _lastKeepAliveTicks, Environment.TickCount64);
                     }
 
                     item.WasReusedConnection = connectionUsedYet;
@@ -320,11 +345,7 @@ internal sealed partial class TcpServerWorker
                     bool writeOk = await DispatchQueryItemAsync(stream, item, _poolShutdownToken);
                     if (!writeOk)
                     {
-                        await CleanupSocketAsync(tcpClient, readerDeadCts, readerTask);
-                        tcpClient = null;
-                        stream = null;
-                        readerDeadCts = null;
-                        readerTask = null;
+                        await CleanupCurrentSocketAsync();
                     }
                     else
                     {
@@ -340,11 +361,7 @@ internal sealed partial class TcpServerWorker
                     Volatile.Read(ref _consecutiveTimeouts) >= 2)
                 {
                     Log_ResettingSuspectConnection(_endPoint, Volatile.Read(ref _consecutiveTimeouts));
-                    await CleanupSocketAsync(tcpClient, readerDeadCts, readerTask);
-                    tcpClient = null;
-                    stream = null;
-                    readerDeadCts = null;
-                    readerTask = null;
+                    await CleanupCurrentSocketAsync();
                     Volatile.Write(ref _consecutiveTimeouts, 0);
                 }
 
@@ -356,15 +373,11 @@ internal sealed partial class TcpServerWorker
 
                 if (readerDeadCts is { IsCancellationRequested: true })
                 {
-                    await CleanupSocketAsync(tcpClient, readerDeadCts, readerTask);
-                    tcpClient = null;
-                    stream = null;
-                    readerDeadCts = null;
-                    readerTask = null;
+                    await CleanupCurrentSocketAsync();
                 }
 
-                // Exit immediately if no live socket remains and no work is queued or in flight after having connected.
-                if (tcpClient is null && _inFlight.IsEmpty && connectionUsedYet)
+                // Exit immediately if no live socket remains and no work is queued or in flight after having attempted connect.
+                if (tcpClient is null && _inFlight.IsEmpty && (connectionUsedYet || attemptedConnect))
                 {
                     lock (_lifecycleLock)
                     {
@@ -459,11 +472,7 @@ internal sealed partial class TcpServerWorker
                             if (socketBroken)
                             {
                                 Log_KeepAliveDetectedBrokenSocket(_endPoint);
-                                await CleanupSocketAsync(tcpClient, readerDeadCts, readerTask);
-                                tcpClient = null;
-                                stream = null;
-                                readerDeadCts = null;
-                                readerTask = null;
+                                await CleanupCurrentSocketAsync();
                             }
                         }
                     }
@@ -483,30 +492,46 @@ internal sealed partial class TcpServerWorker
 
                 if (!leftover.IsCancelled && !leftover.IsTimedOut)
                 {
-                    leftover.Completion.TrySetException(
-                        new ConnectionBrokenException("TCP worker shut down before dispatching request."));
+                    leftover.Completion.TrySetResult(TcpWorkerExchangeResult.Failed(
+                        TcpWorkerExchangeStatus.ConnectionBroken,
+                        "TCP worker shut down before dispatching request.",
+                        wasReusedConnection: leftover.WasReusedConnection,
+                        socketAgeMs: GetCurrentSocketAgeMs()));
                 }
             }
 
-            FailAllInFlight(new ConnectionBrokenException("TCP worker terminated."));
-            await CleanupSocketAsync(tcpClient, readerDeadCts, readerTask);
+            FailAllInFlight(TcpWorkerExchangeResult.Failed(
+                TcpWorkerExchangeStatus.ConnectionBroken,
+                $"TCP worker for {_endPoint} terminated.",
+                socketAgeMs: GetCurrentSocketAgeMs()));
+            await CleanupCurrentSocketAsync();
 
             _drainingRegistry.TryRemove(new KeyValuePair<IPEndPoint, Task>(_endPoint, _exitTcs.Task));
             _exitTcs.TrySetResult();
+        }
+
+        async Task CleanupCurrentSocketAsync()
+        {
+            _closingLocally = true;
+            await CleanupSocketAsync(tcpClient, readerDeadCts, readerTask);
+            tcpClient = null;
+            stream = null;
+            readerDeadCts = null;
+            readerTask = null;
+            Volatile.Write(ref _socketConnectedTicks, 0);
         }
     }
 
     /// <summary>
     /// Computes the effective local idle eviction timeout in milliseconds: keeps cached connections alive
-    /// for <see cref="DnsUpstreamTcpOptions.IdleTimeout"/> while active probes are running, or caps by server
-    /// timeout when no application-layer keep-alive is active.
+    /// for the learned idle timeout while active probes are running, or caps by server timeout when probing is disabled.
     /// </summary>
     /// <param name="dsoState">Current DSO capability state for this endpoint.</param>
     /// <returns>Idle timeout threshold in milliseconds.</returns>
     private long GetEffectiveIdleTimeoutMs(DsoSupportState dsoState)
     {
-        bool hasAppKeepAlive = (_options.UpstreamTcp.EnableDsoKeepAliveProbe && dsoState != DsoSupportState.Unsupported) ||
-                               _options.UpstreamTcp.EnableDummyKeepAliveQuery;
+        bool hasAppKeepAlive = (_options.Upstream.KeepAlive.EnableDsoProbe && dsoState != DsoSupportState.Unsupported) ||
+                               _options.Upstream.KeepAlive.EnableDummyQuery;
 
         long serverIdle = Interlocked.Read(ref _serverIdleTimeoutMs);
         if (!hasAppKeepAlive && serverIdle > 0)
@@ -519,7 +544,7 @@ internal sealed partial class TcpServerWorker
 
     /// <summary>
     /// Selects the active keep-alive probing strategy (RFC 8490 DSO vs Dummy DNS Query) and computes
-    /// the cadence clamped safely below any advertised server idle timeout.
+    /// the cadence clamped safely below any advertised server idle timeout or shrunk adaptive idle limit.
     /// </summary>
     /// <param name="dsoState">Current endpoint DSO state.</param>
     /// <returns>Selected <see cref="KeepAliveProbeMode"/> and interval in milliseconds.</returns>
@@ -528,12 +553,12 @@ internal sealed partial class TcpServerWorker
         long baseInterval;
         KeepAliveProbeMode mode;
 
-        if (_options.UpstreamTcp.EnableDsoKeepAliveProbe && dsoState != DsoSupportState.Unsupported)
+        if (_options.Upstream.KeepAlive.EnableDsoProbe && dsoState != DsoSupportState.Unsupported)
         {
             mode = KeepAliveProbeMode.Rfc8490Dso;
             baseInterval = Interlocked.Read(ref _dsoKeepAliveIntervalMs);
         }
-        else if (_options.UpstreamTcp.EnableDummyKeepAliveQuery)
+        else if (_options.Upstream.KeepAlive.EnableDummyQuery)
         {
             mode = KeepAliveProbeMode.DummyDnsQuery;
             baseInterval = _dummyKeepAliveIntervalMs;
@@ -561,6 +586,7 @@ internal sealed partial class TcpServerWorker
     private void SweepExpiredInFlightItems()
     {
         long now = Environment.TickCount64;
+        long ageMs = GetCurrentSocketAgeMs();
         foreach (KeyValuePair<ushort, TcpQueryWorkItem> kvp in _inFlight.ToArray())
         {
             TcpQueryWorkItem item = kvp.Value;
@@ -578,8 +604,12 @@ internal sealed partial class TcpServerWorker
                 if (!item.IsCancelled && !item.IsInternalProbe && (item.IsTimedOut || now > item.DeadlineTicks))
                 {
                     int timeouts = Interlocked.Increment(ref _consecutiveTimeouts);
-                    item.Completion.TrySetException(new TimeoutException(
-                        $"In-flight DNS-over-TCP query TxId=0x{kvp.Key:X4} to {_endPoint} expired."));
+                    item.Completion.TrySetResult(TcpWorkerExchangeResult.Failed(
+                        TcpWorkerExchangeStatus.TimedOut,
+                        $"In-flight DNS-over-TCP query TxId=0x{kvp.Key:X4} to {_endPoint} expired.",
+                        SocketError.TimedOut,
+                        item.WasReusedConnection,
+                        ageMs));
                     Log_SweptExpiredInFlight($"0x{kvp.Key:X4}", _endPoint, timeouts);
                 }
             }
@@ -587,14 +617,12 @@ internal sealed partial class TcpServerWorker
     }
 
     /// <summary>
-    /// Opens an outbound TCP connection to <see cref="_endPoint"/> with <c>NoDelay</c> and OS-level TCP keepalive
-    /// timers configured to detect dead peers across NAT/firewall drops.
+    /// Attempts to open an outbound TCP connection to <see cref="_endPoint"/> with <c>NoDelay</c> and OS-level TCP keepalive
+    /// timers configured, catching OS socket/timeout errors cleanly into a <see cref="TcpSocketOpenResult"/>.
     /// </summary>
-    /// <param name="shutdownToken">Pool cancellation token aborting pending connect attempts.</param>
-    /// <returns>Connected <see cref="TcpClient"/> and its underlying <see cref="NetworkStream"/>.</returns>
-    private async Task<(TcpClient Client, NetworkStream Stream)> OpenSocketAsync(CancellationToken shutdownToken)
+    private async Task<TcpSocketOpenResult> OpenSocketAsync(CancellationToken shutdownToken)
     {
-        Log_OpeningSocket(_endPoint, (long)Math.Round(_options.UpstreamTcp.ConnectTimeout.TotalMilliseconds));
+        Log_OpeningSocket(_endPoint, (long)Math.Round(_options.Upstream.ConnectTimeout.TotalMilliseconds));
 
         var tcpClient = new TcpClient(_endPoint.AddressFamily) { NoDelay = true };
         try
@@ -613,22 +641,59 @@ internal sealed partial class TcpServerWorker
             }
 
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
-            connectCts.CancelAfter(_options.UpstreamTcp.ConnectTimeout);
+            connectCts.CancelAfter(_options.Upstream.ConnectTimeout);
 
             await tcpClient.ConnectAsync(_endPoint.Address, _endPoint.Port, connectCts.Token);
             Log_ConnectedSocket(tcpClient.Client.LocalEndPoint, _endPoint);
 
-            return (tcpClient, tcpClient.GetStream());
+            return new TcpSocketOpenResult(true, tcpClient, tcpClient.GetStream(), TcpWorkerExchangeStatus.Success, null, null);
         }
         catch (OperationCanceledException) when (!shutdownToken.IsCancellationRequested)
         {
             tcpClient.Dispose();
-            throw new TimeoutException($"Timed out connecting over TCP to {_endPoint}.");
+            return new TcpSocketOpenResult(
+                false,
+                null,
+                null,
+                TcpWorkerExchangeStatus.ConnectTimedOut,
+                SocketError.TimedOut,
+                $"Timed out connecting over TCP to {_endPoint}.");
         }
-        catch
+        catch (OperationCanceledException)
         {
             tcpClient.Dispose();
-            throw;
+            return new TcpSocketOpenResult(
+                false,
+                null,
+                null,
+                TcpWorkerExchangeStatus.PoolDisposed,
+                null,
+                $"TCP connect to {_endPoint} canceled during pool shutdown.");
+        }
+        catch (SocketException ex)
+        {
+            tcpClient.Dispose();
+            TcpWorkerExchangeStatus status = ex.SocketErrorCode is SocketError.ConnectionRefused or SocketError.ConnectionReset
+                ? TcpWorkerExchangeStatus.ConnectRefused
+                : (ex.SocketErrorCode == SocketError.TimedOut ? TcpWorkerExchangeStatus.ConnectTimedOut : TcpWorkerExchangeStatus.ConnectFailed);
+            return new TcpSocketOpenResult(
+                false,
+                null,
+                null,
+                status,
+                ex.SocketErrorCode,
+                $"TCP connect to {_endPoint} failed ({ex.SocketErrorCode}): {ex.Message}");
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or PlatformNotSupportedException)
+        {
+            tcpClient.Dispose();
+            return new TcpSocketOpenResult(
+                false,
+                null,
+                null,
+                TcpWorkerExchangeStatus.ConnectFailed,
+                null,
+                $"TCP connect to {_endPoint} failed ({ex.GetType().Name}): {ex.Message}");
         }
     }
 
@@ -636,34 +701,39 @@ internal sealed partial class TcpServerWorker
     /// Allocates a unique 16-bit upstream transaction ID, builds the DNS query wire payload, prepends the 2-byte
     /// RFC 1035 TCP length prefix, and writes the complete frame asynchronously to <paramref name="stream"/>.
     /// </summary>
-    /// <param name="stream">Connected upstream TCP network stream.</param>
-    /// <param name="item">Query work item to dispatch.</param>
-    /// <param name="shutdownToken">Pool cancellation token.</param>
-    /// <returns><see langword="true"/> if the write completed or item failed pre-write; <see langword="false"/> if the socket broke.</returns>
     private async Task<bool> DispatchQueryItemAsync(
         NetworkStream stream,
         TcpQueryWorkItem item,
         CancellationToken shutdownToken)
     {
-        ushort txId = AllocateTxId(item);
+        if (!TryAllocateTxId(item, out ushort txId))
+        {
+            item.Completion.TrySetResult(TcpWorkerExchangeResult.Failed(
+                TcpWorkerExchangeStatus.WorkerUnavailable,
+                $"Too many concurrent in-flight queries on worker {_endPoint}.",
+                wasReusedConnection: item.WasReusedConnection));
+            return true;
+        }
         item.AssignedTxId = txId;
 
-        byte[] payload;
-        try
-        {
-            payload = item.BuildPayload(txId);
-        }
-        catch (Exception ex)
+        byte[]? payload = item.BuildPayload(txId);
+        if (payload is null)
         {
             _inFlight.TryRemove(txId, out _);
-            item.Completion.TrySetException(ex);
+            item.Completion.TrySetResult(TcpWorkerExchangeResult.Failed(
+                TcpWorkerExchangeStatus.ProtocolError,
+                $"Failed to encode DNS query payload for {_endPoint}.",
+                wasReusedConnection: item.WasReusedConnection));
             return true;
         }
 
         if (payload.Length > ushort.MaxValue)
         {
             _inFlight.TryRemove(txId, out _);
-            item.Completion.TrySetException(new ArgumentException("DNS query exceeds 65535-byte TCP limit."));
+            item.Completion.TrySetResult(TcpWorkerExchangeResult.Failed(
+                TcpWorkerExchangeStatus.ProtocolError,
+                "DNS query exceeds 65535-byte TCP limit.",
+                wasReusedConnection: item.WasReusedConnection));
             return true;
         }
 
@@ -688,24 +758,39 @@ internal sealed partial class TcpServerWorker
             await stream.FlushAsync(writeCts.Token);
             return true;
         }
-        catch (Exception ex)
+        catch (OperationCanceledException) when (!shutdownToken.IsCancellationRequested)
         {
             _inFlight.TryRemove(txId, out _);
+            long ageMs = GetCurrentSocketAgeMs();
+            Log_WriteFrameFailed($"0x{txId:X4}", _endPoint, nameof(TcpWorkerExchangeStatus.TimedOut), "TCP write timed out.");
+            item.Completion.TrySetResult(TcpWorkerExchangeResult.Failed(
+                TcpWorkerExchangeStatus.TimedOut,
+                $"TCP write to {_endPoint} timed out.",
+                SocketError.TimedOut,
+                item.WasReusedConnection,
+                ageMs));
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
+        {
+            _inFlight.TryRemove(txId, out _);
+            SocketError? sockErr = (ex as SocketException)?.SocketErrorCode ?? (ex.InnerException as SocketException)?.SocketErrorCode;
+            long ageMs = GetCurrentSocketAgeMs();
             Log_WriteFrameFailed($"0x{txId:X4}", _endPoint, ex.GetType().Name, ex.Message);
-            item.Completion.TrySetException(new ConnectionBrokenException($"TCP write to {_endPoint} failed.", ex));
+            item.Completion.TrySetResult(TcpWorkerExchangeResult.Failed(
+                TcpWorkerExchangeStatus.ConnectionBroken,
+                $"TCP write to {_endPoint} failed: {ex.Message}",
+                sockErr,
+                item.WasReusedConnection,
+                ageMs));
             return false;
         }
     }
 
     /// <summary>
     /// Executes an idle application-layer keep-alive probe over the cached TCP socket—either an RFC 8490 DSO KeepAlive
-    /// TLV frame or a lightweight standard DNS-over-TCP dummy query (<c>RD=0</c>) configured via <c>appsettings.json</c>.
+    /// TLV frame or a lightweight standard DNS-over-TCP dummy query (<c>RD=0</c>).
     /// </summary>
-    /// <param name="stream">Active upstream TCP network stream.</param>
-    /// <param name="mode">Selected probe mechanism (<see cref="KeepAliveProbeMode.Rfc8490Dso"/> or <see cref="KeepAliveProbeMode.DummyDnsQuery"/>).</param>
-    /// <param name="dsoState">Current endpoint DSO state prior to sending.</param>
-    /// <param name="shutdownToken">Pool cancellation token.</param>
-    /// <returns>Updated <see cref="DsoSupportState"/> and a flag indicating whether the TCP socket appears dead/broken.</returns>
     private async Task<(DsoSupportState NextDsoState, bool SocketBroken)> SendKeepAliveProbeAsync(
         NetworkStream stream,
         KeepAliveProbeMode mode,
@@ -730,10 +815,6 @@ internal sealed partial class TcpServerWorker
     /// Sends an RFC 8490 DNS Stateful Operations (DSO, <c>Opcode=6</c>) KeepAlive TLV frame, persisting
     /// DSO-unsupported status into the pool cache if the remote rejects or drops DSO.
     /// </summary>
-    /// <param name="stream">Active upstream TCP network stream.</param>
-    /// <param name="dsoState">Current endpoint DSO support state.</param>
-    /// <param name="shutdownToken">Pool shutdown cancellation token.</param>
-    /// <returns>Updated <see cref="DsoSupportState"/> and whether the TCP socket broke during the DSO attempt.</returns>
     private async Task<(DsoSupportState NextDsoState, bool SocketBroken)> SendDsoKeepAliveProbeAsync(
         NetworkStream stream,
         DsoSupportState dsoState,
@@ -755,13 +836,13 @@ internal sealed partial class TcpServerWorker
             return (dsoState, false);
         }
 
-        long probeTimeoutMs = Math.Clamp((long)_options.UpstreamTcp.QueryTimeout.TotalMilliseconds, 1000L, 4000L);
+        long probeTimeoutMs = Math.Clamp((long)_options.Upstream.QueryTimeout.TotalMilliseconds, 1000L, 4000L);
         var probeItem = new TcpQueryWorkItem(
             _ => Array.Empty<byte>(),
             TimeSpan.FromMilliseconds(probeTimeoutMs),
             Environment.TickCount64 + probeTimeoutMs,
             requestScope: null,
-            new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously))
+            new TaskCompletionSource<TcpWorkerExchangeResult>(TaskCreationOptions.RunContinuationsAsynchronously))
         {
             AssignedTxId = probeId,
             IsInternalProbe = true
@@ -774,7 +855,7 @@ internal sealed partial class TcpServerWorker
 
         try
         {
-            // Build 24-byte RFC 8490 DSO KeepAlive message (Opcode=6, TLV=0x0001 KeepAlive, length=8) in a synchronous block.
+            // Build 24-byte RFC 8490 DSO KeepAlive message (Opcode=6, TLV=0x0001 KeepAlive, length=8).
             byte[] dsoFrame = new byte[2 + 12 + 12];
             {
                 Span<byte> s = dsoFrame.AsSpan();
@@ -794,7 +875,23 @@ internal sealed partial class TcpServerWorker
             await stream.WriteAsync(dsoFrame, cts.Token);
             await stream.FlushAsync(cts.Token);
 
-            byte[] reply = await probeItem.Completion.Task.WaitAsync(cts.Token);
+            TcpWorkerExchangeResult probeRes = await probeItem.Completion.Task.WaitAsync(cts.Token);
+            if (!probeRes.IsSuccess || probeRes.Payload is null)
+            {
+                bool broken = probeRes.Status == TcpWorkerExchangeStatus.ConnectionBroken;
+                if (broken)
+                {
+                    Log_DsoProbeClosedSocket(_endPoint, probeRes.ErrorMessage ?? "Closed socket");
+                }
+                else
+                {
+                    Log_DsoProbeRejected(_endPoint);
+                }
+                _markEndpointDsoUnsupported();
+                return (DsoSupportState.Unsupported, broken);
+            }
+
+            byte[] reply = probeRes.Payload;
             if (reply.Length >= 12)
             {
                 ushort replyFlags = BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(2, 2));
@@ -831,13 +928,7 @@ internal sealed partial class TcpServerWorker
             _markEndpointDsoUnsupported();
             return (DsoSupportState.Unsupported, false);
         }
-        catch (ConnectionBrokenException ex)
-        {
-            Log_DsoProbeClosedSocket(ex, _endPoint);
-            _markEndpointDsoUnsupported();
-            return (DsoSupportState.Unsupported, true);
-        }
-        catch (Exception ex) when (ex is IOException or SocketException or TimeoutException or OperationCanceledException)
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
         {
             if (shutdownToken.IsCancellationRequested)
             {
@@ -858,9 +949,6 @@ internal sealed partial class TcpServerWorker
     /// Sends a lightweight configured dummy DNS-over-TCP query (<c>RD=0</c>) on an idle cached TCP connection
     /// to reset upstream DNS inactivity timers, negotiate RFC 7828 keepalive parameters, and detect half-open sockets.
     /// </summary>
-    /// <param name="stream">Active upstream TCP network stream.</param>
-    /// <param name="shutdownToken">Pool cancellation token.</param>
-    /// <returns><see langword="true"/> if the socket failed or timed out and should be recycled; <see langword="false"/> if healthy.</returns>
     private async Task<bool> SendDummyQueryKeepAliveAsync(NetworkStream stream, CancellationToken shutdownToken)
     {
         using IDisposable? probeScope = _logger.BeginScope(new DnsLogScope(
@@ -874,21 +962,21 @@ internal sealed partial class TcpServerWorker
             return false;
         }
 
-        ushort qtype = DnsTypes.TryParseRecordType(_options.UpstreamTcp.DummyKeepAliveQueryType, out ushort parsedType)
+        ushort qtype = DnsTypes.TryParseRecordType(_options.Upstream.KeepAlive.DummyQueryType, out ushort parsedType)
             ? parsedType
             : (ushort)2;
-        string qname = string.IsNullOrWhiteSpace(_options.UpstreamTcp.DummyKeepAliveQueryName) ? "." : _options.UpstreamTcp.DummyKeepAliveQueryName;
+        string qname = string.IsNullOrWhiteSpace(_options.Upstream.KeepAlive.DummyQueryName) ? "." : _options.Upstream.KeepAlive.DummyQueryName;
         var dummySpec = new DnsQuerySpec(qname, qtype, QClass: 1);
 
-        long probeTimeoutMs = Math.Clamp((long)_options.UpstreamTcp.QueryTimeout.TotalMilliseconds, 1000L, 5000L);
+        long probeTimeoutMs = Math.Clamp((long)_options.Upstream.QueryTimeout.TotalMilliseconds, 1000L, 5000L);
         long startTicks = Environment.TickCount64;
 
         var probeItem = new TcpQueryWorkItem(
-            id => DnsWireProtocol.BuildTcpDnsQuery(id, dummySpec, recursionDesired: false, includeEdns: _dummyQueryUseEdns, dnssecOk: false),
+            id => DnsWireProtocol.TryBuildTcpDnsQuery(id, dummySpec, recursionDesired: false, includeEdns: _dummyQueryUseEdns, dnssecOk: false).Value,
             TimeSpan.FromMilliseconds(probeTimeoutMs),
             startTicks + probeTimeoutMs,
             requestScope: null,
-            new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously))
+            new TaskCompletionSource<TcpWorkerExchangeResult>(TaskCreationOptions.RunContinuationsAsynchronously))
         {
             AssignedTxId = probeId,
             IsInternalProbe = true
@@ -901,7 +989,12 @@ internal sealed partial class TcpServerWorker
 
         try
         {
-            byte[] payload = probeItem.BuildPayload(probeId);
+            byte[]? payload = probeItem.BuildPayload(probeId);
+            if (payload is null)
+            {
+                return false;
+            }
+
             byte[] framed = new byte[2 + payload.Length];
             BinaryPrimitives.WriteUInt16BigEndian(framed.AsSpan(0, 2), (ushort)payload.Length);
             payload.CopyTo(framed.AsSpan(2));
@@ -919,8 +1012,20 @@ internal sealed partial class TcpServerWorker
             await stream.WriteAsync(framed, cts.Token);
             await stream.FlushAsync(cts.Token);
 
-            byte[] reply = await probeItem.Completion.Task.WaitAsync(cts.Token);
-            DnsMessage parsed = DnsWireProtocol.ParseDnsResponse(reply, probeId, dummySpec, _logger);
+            TcpWorkerExchangeResult probeRes = await probeItem.Completion.Task.WaitAsync(cts.Token);
+            if (!probeRes.IsSuccess || probeRes.Payload is null)
+            {
+                Log_DummyProbeFailed(_endPoint, $"0x{probeId:X4}", probeRes.ErrorMessage ?? probeRes.Status.ToString());
+                return true;
+            }
+
+            byte[] reply = probeRes.Payload;
+            WireParseResult<DnsMessage> parseResult = DnsWireProtocol.TryParseDnsResponse(reply, probeId, dummySpec, _logger);
+            if (!parseResult.IsSuccess || parseResult.Value is not { } parsed)
+            {
+                Log_DummyProbeFailed(_endPoint, $"0x{probeId:X4}", parseResult.ErrorMessage ?? "Malformed dummy probe response.");
+                return true;
+            }
 
             uint rcode = parsed.EffectiveResponseCode;
             if (_dummyQueryUseEdns && ((parsed.EdnsInfo is null && rcode is 1 or 4) || rcode == 16))
@@ -958,9 +1063,9 @@ internal sealed partial class TcpServerWorker
         {
             return false;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
         {
-            Log_DummyProbeFailed(ex, _endPoint, $"0x{probeId:X4}", ex.Message);
+            Log_DummyProbeFailed(_endPoint, $"0x{probeId:X4}", ex.Message);
             return true;
         }
         finally
@@ -973,9 +1078,6 @@ internal sealed partial class TcpServerWorker
     /// Continuously reads length-prefixed upstream DNS-over-TCP response frames and dispatches each payload
     /// to its matching <see cref="TcpQueryWorkItem"/> inside <see cref="_inFlight"/> by 16-bit transaction ID.
     /// </summary>
-    /// <param name="stream">Connected upstream TCP network stream.</param>
-    /// <param name="deadCts">Socket-lifetime cancellation source canceled on EOF, framing corruption, or disposal.</param>
-    /// <returns>Task completing when the underlying TCP stream closes or fails.</returns>
     private async Task ReadResponseFramesLoopAsync(NetworkStream stream, CancellationTokenSource deadCts)
     {
         using IDisposable? workerScope = _logger.BeginScope(new DnsLogScope(
@@ -984,18 +1086,43 @@ internal sealed partial class TcpServerWorker
             ("UpstreamWorker", _endPoint.ToString())));
 
         byte[] lenBuf = new byte[2];
-        Exception? failure = null;
+        TcpWorkerExchangeResult? terminalFailure = null;
+        bool peerInitiatedDrop = false;
 
         try
         {
             while (!deadCts.IsCancellationRequested)
             {
-                // Read 2-byte length prefix and handle clean remote FIN/EOF distinctly from mid-frame errors.
-                bool gotHeader = await TcpStreamFraming.ReadExactOrCleanEofAsync(stream, lenBuf, deadCts.Token);
-                if (!gotHeader)
+                // Read 2-byte length prefix non-throwingly and handle clean remote FIN/EOF distinctly from mid-frame errors.
+                TcpFrameReadResult headerRead = await TcpStreamFraming.ReadExactOrCleanEofAsync(stream, lenBuf, deadCts.Token);
+                if (headerRead.Status == TcpFrameReadStatus.CleanEof)
                 {
+                    long ageMs = GetCurrentSocketAgeMs();
                     Log_UpstreamEof(_endPoint);
-                    failure = new ConnectionBrokenException($"Upstream {_endPoint} closed TCP connection (EOF).");
+                    peerInitiatedDrop = !_closingLocally && !_serverRequestedClose && !_poolShutdownToken.IsCancellationRequested;
+                    terminalFailure = TcpWorkerExchangeResult.Failed(
+                        TcpWorkerExchangeStatus.ConnectionBroken,
+                        $"Upstream {_endPoint} closed TCP connection (EOF).",
+                        socketAgeMs: ageMs);
+                    break;
+                }
+                if (headerRead.Status == TcpFrameReadStatus.Canceled)
+                {
+                    terminalFailure = TcpWorkerExchangeResult.Failed(
+                        TcpWorkerExchangeStatus.ConnectionBroken,
+                        "TCP reader canceled.",
+                        socketAgeMs: GetCurrentSocketAgeMs());
+                    break;
+                }
+                if (headerRead.Status != TcpFrameReadStatus.Success)
+                {
+                    long ageMs = GetCurrentSocketAgeMs();
+                    peerInitiatedDrop = !_closingLocally && !_poolShutdownToken.IsCancellationRequested;
+                    terminalFailure = TcpWorkerExchangeResult.Failed(
+                        TcpWorkerExchangeStatus.ConnectionBroken,
+                        headerRead.ErrorMessage ?? $"TCP header read from {_endPoint} failed.",
+                        headerRead.SocketErrorCode,
+                        socketAgeMs: ageMs);
                     break;
                 }
 
@@ -1003,12 +1130,44 @@ internal sealed partial class TcpServerWorker
                 if (msgLen < 12)
                 {
                     Log_UpstreamInvalidFrameLength(_endPoint, msgLen);
-                    failure = new InvalidDataException($"Invalid DNS TCP response length {msgLen} from {_endPoint}.");
+                    terminalFailure = TcpWorkerExchangeResult.Failed(
+                        TcpWorkerExchangeStatus.ProtocolError,
+                        $"Invalid DNS TCP response length {msgLen} from {_endPoint}.",
+                        socketAgeMs: GetCurrentSocketAgeMs());
                     break;
                 }
 
                 byte[] payload = new byte[msgLen];
-                await TcpStreamFraming.ReadExactAsync(stream, payload, deadCts.Token);
+                TcpFrameReadResult bodyRead = await TcpStreamFraming.ReadExactAsync(stream, payload, deadCts.Token);
+                if (bodyRead.Status == TcpFrameReadStatus.Canceled)
+                {
+                    terminalFailure = TcpWorkerExchangeResult.Failed(
+                        TcpWorkerExchangeStatus.ConnectionBroken,
+                        "TCP reader canceled.",
+                        socketAgeMs: GetCurrentSocketAgeMs());
+                    break;
+                }
+                if (bodyRead.Status != TcpFrameReadStatus.Success)
+                {
+                    long ageMs = GetCurrentSocketAgeMs();
+                    peerInitiatedDrop = !_closingLocally && !_poolShutdownToken.IsCancellationRequested;
+                    string reason = bodyRead.ErrorMessage ?? $"TCP payload read from {_endPoint} failed.";
+                    if (_inFlight.IsEmpty)
+                    {
+                        Log_IdleSocketResetByPeer(_endPoint, reason);
+                    }
+                    else
+                    {
+                        Log_ReaderLoopFailedWhileInFlight(_endPoint, _inFlight.Count, bodyRead.Status.ToString(), reason);
+                    }
+
+                    terminalFailure = TcpWorkerExchangeResult.Failed(
+                        TcpWorkerExchangeStatus.ConnectionBroken,
+                        reason,
+                        bodyRead.SocketErrorCode,
+                        socketAgeMs: ageMs);
+                    break;
+                }
 
                 // Reset consecutive timeout strike counter upon any complete valid response frame.
                 Volatile.Write(ref _consecutiveTimeouts, 0);
@@ -1045,7 +1204,10 @@ internal sealed partial class TcpServerWorker
                         Log_ReceivedFrameTrace(_endPoint, $"0x{respId:X4}", payload.Length, Convert.ToHexString(payload));
                     }
 #endif
-                    item.Completion.TrySetResult(payload);
+                    item.Completion.TrySetResult(TcpWorkerExchangeResult.Succeeded(
+                        payload,
+                        item.WasReusedConnection,
+                        GetCurrentSocketAgeMs()));
                 }
                 else
                 {
@@ -1053,55 +1215,41 @@ internal sealed partial class TcpServerWorker
                 }
             }
         }
-        catch (OperationCanceledException)
-        {
-            failure = new ConnectionBrokenException("TCP reader canceled.");
-        }
-        catch (Exception ex)
-        {
-            if (_inFlight.IsEmpty)
-            {
-                Log_IdleSocketResetByPeer(_endPoint, ex.Message);
-            }
-            else
-            {
-                Log_ReaderLoopFailedWhileInFlight(_endPoint, _inFlight.Count, ex.GetType().Name, ex.Message);
-            }
-
-            failure = ex is InvalidDataException
-                ? ex
-                : new ConnectionBrokenException($"TCP read from {_endPoint} failed.", ex);
-        }
         finally
         {
+            if (peerInitiatedDrop && _inFlight.IsEmpty && terminalFailure is { } failInfo)
+            {
+                _healthManager.RecordTcpTransportFault(
+                    _endPoint,
+                    failInfo.Status,
+                    failInfo.SocketErrorCode,
+                    failInfo.SocketAgeMs);
+            }
+
             try { deadCts.Cancel(); } catch (ObjectDisposedException) { }
-            FailAllInFlight(failure ?? new ConnectionBrokenException($"TCP reader for {_endPoint} exited."));
+            FailAllInFlight(terminalFailure ?? TcpWorkerExchangeResult.Failed(
+                TcpWorkerExchangeStatus.ConnectionBroken,
+                $"TCP reader for {_endPoint} exited.",
+                socketAgeMs: GetCurrentSocketAgeMs()));
         }
     }
 
-    /// <summary>
-    /// Cryptographically allocates a collision-free 16-bit upstream transaction ID and registers <paramref name="item"/> in <see cref="_inFlight"/>.
-    /// </summary>
-    /// <param name="item">Query work item being dispatched.</param>
-    /// <returns>Registered non-zero 16-bit transaction ID.</returns>
-    private ushort AllocateTxId(TcpQueryWorkItem item)
+    private bool TryAllocateTxId(TcpQueryWorkItem item, out ushort txId)
     {
         for (int attempt = 0; attempt < 256; attempt++)
         {
             ushort id = (ushort)RandomNumberGenerator.GetInt32(1, ushort.MaxValue + 1);
             if (_inFlight.TryAdd(id, item))
             {
-                return id;
+                txId = id;
+                return true;
             }
         }
 
-        throw new InvalidOperationException($"Too many concurrent in-flight queries on worker {_endPoint}.");
+        txId = 0;
+        return false;
     }
 
-    /// <summary>
-    /// Allocates an unused 16-bit transaction ID for an internal DSO or dummy keep-alive probe.
-    /// </summary>
-    /// <returns>Unused non-zero 16-bit ID, or <c>0</c> if contention prevents allocation.</returns>
     private ushort AllocateKeepAliveTxId()
     {
         for (int attempt = 0; attempt < 64; attempt++)
@@ -1112,11 +1260,7 @@ internal sealed partial class TcpServerWorker
         return 0;
     }
 
-    /// <summary>
-    /// Fails every non-canceled, non-timed-out entry currently registered in <see cref="_inFlight"/> with <paramref name="ex"/>.
-    /// </summary>
-    /// <param name="ex">Terminal transport exception.</param>
-    private void FailAllInFlight(Exception ex)
+    private void FailAllInFlight(TcpWorkerExchangeResult failure)
     {
         foreach (ushort id in _inFlight.Keys.ToArray())
         {
@@ -1126,18 +1270,11 @@ internal sealed partial class TcpServerWorker
                     ? _logger.BeginScope(item.RequestScope)
                     : null;
 
-                item.Completion.TrySetException(ex);
+                item.Completion.TrySetResult(failure with { WasReusedConnection = item.WasReusedConnection });
             }
         }
     }
 
-    /// <summary>
-    /// Cancels the reader loop, disposes the TCP client socket cleanly, and awaits reader task completion.
-    /// </summary>
-    /// <param name="client">Socket client instance to close, or <see langword="null"/>.</param>
-    /// <param name="readerCts">Socket-lifetime cancellation source, or <see langword="null"/>.</param>
-    /// <param name="readerTask">Active reader loop task to await, or <see langword="null"/>.</param>
-    /// <returns>Completed task once cleanup finishes.</returns>
     private static async Task CleanupSocketAsync(
         TcpClient? client,
         CancellationTokenSource? readerCts,
@@ -1152,9 +1289,14 @@ internal sealed partial class TcpServerWorker
         try { readerCts?.Dispose(); } catch (ObjectDisposedException) { }
     }
 
-    /// <summary>
-    /// Tracks whether the remote upstream endpoint has confirmed or rejected RFC 8490 DSO KeepAlive.
-    /// </summary>
+    private readonly record struct TcpSocketOpenResult(
+        bool IsSuccess,
+        TcpClient? Client,
+        NetworkStream? Stream,
+        TcpWorkerExchangeStatus FailureStatus,
+        SocketError? SocketErrorCode,
+        string? ErrorMessage);
+
     private enum DsoSupportState
     {
         Untested,
@@ -1162,9 +1304,6 @@ internal sealed partial class TcpServerWorker
         Unsupported
     }
 
-    /// <summary>
-    /// Selects which application-layer keep-alive probe runs while the cached TCP connection is idle.
-    /// </summary>
     private enum KeepAliveProbeMode
     {
         None,
@@ -1173,136 +1312,104 @@ internal sealed partial class TcpServerWorker
     }
 
 #if DEBUG
-    /// <summary>Logs outbound upstream TCP frame bytes at trace verbosity.</summary>
     [LoggerMessage(
         Level = LogLevel.Trace,
         Message = "Writing upstream TCP DNS frame (UpstreamTxId={TxId}, Reused={Reused}, Length={Length}): {Hex}")]
     private partial void Log_WritingFrameTrace(string txId, bool reused, int length, string hex);
 
-    /// <summary>Logs inbound upstream TCP response frame bytes at trace verbosity.</summary>
     [LoggerMessage(
         Level = LogLevel.Trace,
         Message = "Received upstream TCP response frame from {EndPoint} (UpstreamTxId={TxId}, Length={Length}): {Hex}")]
     private partial void Log_ReceivedFrameTrace(IPEndPoint endPoint, string txId, int length, string hex);
 #endif
 
-    /// <summary>Logs awaiting closure of a draining predecessor worker before opening a replacement socket.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Waiting for predecessor TCP worker on {EndPoint} to close its socket...")]
     private partial void Log_WaitingForPredecessor(IPEndPoint endPoint);
 
-    /// <summary>Logs skipping an already-canceled queued query work item.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Skipping already canceled queued query item for {EndPoint}.")]
     private partial void Log_SkippingCanceledQuery(IPEndPoint endPoint);
 
-    /// <summary>Logs expiration of a queued query item prior to TCP dispatch.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Expired queued query item before TCP dispatch to {EndPoint}.")]
     private partial void Log_ExpiredQueuedQuery(IPEndPoint endPoint);
 
-    /// <summary>Logs an upstream TCP socket connect failure at informational severity without noisy stack traces.</summary>
-    [LoggerMessage(Level = LogLevel.Information, Message = "Failed to open upstream TCP socket to {EndPoint} ({ErrorType}): {Message}")]
-    private partial void Log_OpenSocketFailed(IPEndPoint endPoint, string errorType, string message);
+    [LoggerMessage(Level = LogLevel.Information, Message = "Failed to open upstream TCP socket to {EndPoint} ({Status}): {Message}")]
+    private partial void Log_OpenSocketFailed(IPEndPoint endPoint, string status, string message);
 
-    /// <summary>Logs recycling a cached TCP connection after consecutive query timeouts.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "Resetting suspect upstream TCP connection to {EndPoint} after {Timeouts} consecutive query timeouts.")]
     private partial void Log_ResettingSuspectConnection(IPEndPoint endPoint, int timeouts);
 
-    /// <summary>Logs normal worker exit when no live socket or pending work remains.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Exiting upstream TCP worker for {EndPoint} (no open socket and no pending work).")]
     private partial void Log_ExitingNoSocket(IPEndPoint endPoint);
 
-    /// <summary>Logs idle shutdown of an upstream TCP worker after exceeding configured inactivity timeout.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Shutting down idle upstream TCP worker for {EndPoint} after {IdleMs}ms inactivity.")]
     private partial void Log_ExitingIdle(IPEndPoint endPoint, long idleMs);
 
-    /// <summary>Logs closure of a cached TCP socket detected broken by an application-layer keep-alive probe.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Keep-alive probe detected dead/broken cached TCP socket to {EndPoint}; closing socket.")]
     private partial void Log_KeepAliveDetectedBrokenSocket(IPEndPoint endPoint);
 
-    /// <summary>Logs sweeping of an expired in-flight DNS-over-TCP query.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Swept expired in-flight query TxId={TxId} from {EndPoint} (ConsecutiveTimeouts={Timeouts}).")]
     private partial void Log_SweptExpiredInFlight(string txId, IPEndPoint endPoint, int timeouts);
 
-    /// <summary>Logs initiation of an outbound TCP connect attempt.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Opening upstream TCP connection to {EndPoint} (ConnectTimeout={TimeoutMs}ms)...")]
     private partial void Log_OpeningSocket(IPEndPoint endPoint, long timeoutMs);
 
-    /// <summary>Logs OS lack of support for granular TCP keep-alive socket parameters.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "TCP keepalive socket option parameters unsupported on this OS.")]
     private partial void Log_KeepAliveOptionsUnsupported(Exception ex);
 
-    /// <summary>Logs successful establishment of an outbound upstream TCP connection.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Connected upstream TCP socket {LocalEndPoint} -> {RemoteEndPoint}.")]
     private partial void Log_ConnectedSocket(EndPoint? localEndPoint, IPEndPoint remoteEndPoint);
 
-    /// <summary>Logs failure writing an outbound DNS-over-TCP frame at informational severity.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "Failed writing upstream TCP DNS frame (TxId={TxId}) to {EndPoint} ({ErrorType}): {Message}")]
     private partial void Log_WriteFrameFailed(string txId, IPEndPoint endPoint, string errorType, string message);
 
-    /// <summary>Logs dispatch of an RFC 8490 DSO KeepAlive probe.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Sending RFC 8490 DSO KeepAlive probe (TxId={TxId}) to idle upstream {EndPoint}.")]
     private partial void Log_SendingDsoProbe(string txId, IPEndPoint endPoint);
 
-    /// <summary>Logs upstream confirmation of RFC 8490 DSO KeepAlive parameters.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream {EndPoint} confirmed RFC 8490 DSO KeepAlive (ServerIdleMs={ServerIdleMs}, DsoIntervalMs={IntervalMs}).")]
     private partial void Log_DsoProbeConfirmed(IPEndPoint endPoint, long serverIdleMs, long intervalMs);
 
-    /// <summary>Logs upstream rejection or non-support of RFC 8490 DSO KeepAlive.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream {EndPoint} rejected/does not support RFC 8490 DSO KeepAlive; caching DSO-unsupported status.")]
     private partial void Log_DsoProbeRejected(IPEndPoint endPoint);
 
-    /// <summary>Logs remote socket closure during an RFC 8490 DSO probe.</summary>
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream {EndPoint} closed socket during DSO KeepAlive probe; caching DSO-unsupported status.")]
-    private partial void Log_DsoProbeClosedSocket(Exception ex, IPEndPoint endPoint);
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream {EndPoint} closed socket during DSO KeepAlive probe ({Reason}); caching DSO-unsupported status.")]
+    private partial void Log_DsoProbeClosedSocket(IPEndPoint endPoint, string reason);
 
-    /// <summary>Logs timeout or socket failure during an RFC 8490 DSO probe.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "DSO KeepAlive probe to {EndPoint} failed/timed out; caching DSO-unsupported status.")]
     private partial void Log_DsoProbeFailed(Exception ex, IPEndPoint endPoint);
 
-    /// <summary>Logs dispatch of a configured dummy DNS-over-TCP keep-alive probe.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Sending dummy keep-alive DNS query (TxId={TxId}, Name={QName}, Type={QType}, RD=false, EDNS={Edns}) to idle upstream {EndPoint}.")]
     private partial void Log_SendingDummyProbe(string txId, string qName, string qType, bool edns, IPEndPoint endPoint);
 
-    /// <summary>Logs disabling EDNS0 on future dummy keep-alive probes for an endpoint after FORMERR/NOTIMP/BADVERS.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Disabling EDNS0 on future dummy keep-alive queries for {EndPoint} after RCode={RCode}.")]
     private partial void Log_DisablingDummyEdns(IPEndPoint endPoint, string rCode);
 
-    /// <summary>Logs upstream RFC 7828 zero-timeout close notice received on a dummy keep-alive response.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream {EndPoint} signaled RFC 7828 keepalive timeout=0 on dummy keep-alive reply; draining worker.")]
     private partial void Log_DummyRfc7828Close(IPEndPoint endPoint);
 
-    /// <summary>Logs a healthy response to a dummy DNS-over-TCP keep-alive query.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Dummy keep-alive DNS reply from {EndPoint} (TxId={TxId}): RCode={RCode}, ResponseBytes={Bytes}, ServerIdleMs={ServerIdleMs}, ElapsedMs={ElapsedMs}.")]
     private partial void Log_DummyProbeReply(IPEndPoint endPoint, string txId, string rCode, int bytes, long serverIdleMs, long elapsedMs);
 
-    /// <summary>Logs failure or timeout of a dummy keep-alive query probe.</summary>
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Dummy keep-alive DNS query failed/timed out on cached TCP socket to {EndPoint} (TxId={TxId}): {Message}")]
-    private partial void Log_DummyProbeFailed(Exception ex, IPEndPoint endPoint, string txId, string message);
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Dummy keep-alive DNS query failed/timed out on cached TCP socket to {EndPoint} (TxId={TxId}): {Reason}")]
+    private partial void Log_DummyProbeFailed(IPEndPoint endPoint, string txId, string reason);
 
-    /// <summary>Logs clean remote FIN/EOF on an upstream TCP socket.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream {EndPoint} closed TCP connection cleanly (EOF).")]
     private partial void Log_UpstreamEof(IPEndPoint endPoint);
 
-    /// <summary>Logs receipt of a malformed sub-12-byte DNS-over-TCP frame from an upstream peer.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "Upstream {EndPoint} sent invalid DNS TCP frame length {MsgLen} (< 12 bytes).")]
     private partial void Log_UpstreamInvalidFrameLength(IPEndPoint endPoint, ushort msgLen);
 
-    /// <summary>Logs ignoring a non-response upstream DNS frame.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Ignored server-initiated upstream request frame (Opcode={Opcode}, TxId={TxId}) from {EndPoint}.")]
     private partial void Log_IgnoredServerRequest(byte opcode, string txId, IPEndPoint endPoint);
 
-    /// <summary>Logs dropping an unsolicited or timed-out upstream response frame.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Dropped unsolicited/timed-out upstream TCP response (TxId={TxId}, Length={Length}) from {EndPoint}.")]
     private partial void Log_DroppedUnsolicitedFrame(string txId, int length, IPEndPoint endPoint);
 
-    /// <summary>Logs idle upstream socket reset when no client queries are in flight.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Idle upstream TCP connection to {EndPoint} reset/closed by peer: {Message}")]
     private partial void Log_IdleSocketResetByPeer(IPEndPoint endPoint, string message);
 
-    /// <summary>Logs upstream reader loop disconnect/error while queries were in flight at informational severity.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "Upstream TCP reader loop for {EndPoint} failed while {Count} queries were in flight ({ErrorType}): {Message}")]
     private partial void Log_ReaderLoopFailedWhileInFlight(IPEndPoint endPoint, int count, string errorType, string message);
 
-    /// <summary>Logs benign predecessor completion exceptions observed during worker chaining.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Predecessor TCP worker completion threw benign exception.")]
     private partial void Log_PredecessorWaitException(Exception ex);
 }

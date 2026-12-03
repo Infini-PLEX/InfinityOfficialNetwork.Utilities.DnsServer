@@ -5,6 +5,24 @@ using InfinityOfficialNetwork.Utilities.DnsServer.Models;
 namespace InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
 
 /// <summary>
+/// Categorizes the completion outcome of a non-recursive background domain scrape for failure-streak requeue and deferral logic.
+/// </summary>
+internal enum DnsScrapeOutcome
+{
+    /// <summary>At least one uncached RR type resolved cleanly (NOERROR, NODATA, or Validated response).</summary>
+    Success = 0,
+
+    /// <summary>The domain returned a domain-wide <c>NXDOMAIN</c> proof, short-circuiting remaining RR types.</summary>
+    NxDomain = 1,
+
+    /// <summary>Every attempted RR-type query failed upstream or timed out without usable DNS answers.</summary>
+    Failed = 2,
+
+    /// <summary>No uncached eligible RR types remained to scrape (e.g., special-use domain or already fully cached).</summary>
+    Skipped = 3
+}
+
+/// <summary>
 /// Abstraction for resolving DNS queries either locally (<c>RD=0</c> cache/referral or RFC 6761/7686 special-use),
 /// recursively (<c>RD=1</c>) via upstream UDP-first (500ms fallback to persistent TCP) or TCP-only connections with DNSSEC validation and namespace harvesting,
 /// or proactively refreshing expiring priority domain records in the background.
@@ -72,8 +90,8 @@ internal interface IDnsRecursiveResolver
     /// <param name="qclass">16-bit DNS class code (typically <c>1</c> = IN).</param>
     /// <param name="dnssecOk">Effective DNSSEC partition flag.</param>
     /// <param name="cancellationToken">Scrubber shutdown cancellation token.</param>
-    /// <returns>A task representing completion of the non-recursive domain scrape.</returns>
-    Task ScrapeDomainAllTypesAsync(
+    /// <returns>A <see cref="DnsScrapeOutcome"/> classifying whether the scrape succeeded, hit NXDOMAIN, skipped, or completely failed.</returns>
+    Task<DnsScrapeOutcome> ScrapeDomainAllTypesAsync(
         string domainName,
         ushort qclass,
         bool dnssecOk,

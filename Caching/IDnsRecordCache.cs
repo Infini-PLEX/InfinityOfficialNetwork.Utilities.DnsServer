@@ -133,11 +133,10 @@ internal interface IDnsRecordCache
 
     /// <summary>
     /// Inspects all domains on the Priority Domain List and returns targets whose cached TTL has expired
-    /// or will expire within <paramref name="leadTimeSeconds"/>, subject to deduplication and short-TTL cooldowns.
+    /// or reached the configured 75%/10-minute proactive refresh threshold, subject to deduplication and cooldowns.
     /// </summary>
-    /// <param name="leadTimeSeconds">Pre-expiration threshold window in seconds (default <c>60</c>).</param>
     /// <returns>List of priority refresh targets eligible for background refresh.</returns>
-    IReadOnlyList<PriorityDomainRefreshTarget> GetPriorityRefreshTargets(int leadTimeSeconds);
+    IReadOnlyList<PriorityDomainRefreshTarget> GetPriorityRefreshTargets();
 
     /// <summary>
     /// Records the attempt timestamp and refreshed expiration generation for a priority domain target so repeated
@@ -162,14 +161,21 @@ internal interface IDnsRecordCache
 
     /// <summary>
     /// Enqueues <paramref name="domainName"/> into the cache-managed background scrape queue for asynchronous
-    /// non-recursive all-record-type population by the cache scrubber worker, deduplicating recent/active entries.
+    /// non-recursive all-record-type population by the cache scrubber worker, deduplicating recent/active entries
+    /// unless <paramref name="forceRequeue"/> is <see langword="true"/>.
     /// </summary>
     /// <param name="domainName">Normalized target domain name.</param>
     /// <param name="qclass">16-bit DNS class code.</param>
     /// <param name="dnssecOk">Effective DNSSEC partition flag.</param>
     /// <param name="bypassMaximizeCheck">When <see langword="true"/>, allows enqueueing even if <c>Cache.MaximizeNamespaceResponses</c> is disabled (used for startup <c>PRIORITY_DOMAINS.txt</c> pre-warming).</param>
+    /// <param name="forceRequeue">When <see langword="true"/>, bypasses the scrape deduplication cooldown so a failed priority scrape is placed at the tail of the queue.</param>
     /// <returns><see langword="true"/> if newly queued; <see langword="false"/> if suppressed by deduplication or capacity.</returns>
-    bool EnqueueDomainScrape(string domainName, ushort qclass, bool dnssecOk, bool bypassMaximizeCheck = false);
+    bool EnqueueDomainScrape(
+        string domainName,
+        ushort qclass,
+        bool dnssecOk,
+        bool bypassMaximizeCheck = false,
+        bool forceRequeue = false);
 
     /// <summary>
     /// Returns an asynchronous stream yielding queued <see cref="DomainScrapeTarget"/> items as they arrive

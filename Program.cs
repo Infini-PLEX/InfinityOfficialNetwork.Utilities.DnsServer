@@ -116,14 +116,14 @@ internal static partial class Program
         builder.Logging.AddProvider(loggerProvider);
 
 #if DEBUG
-        builder.Logging.SetMinimumLevel(effectiveVerbose ? LogLevel.Trace : LogLevel.Trace);
+        builder.Logging.SetMinimumLevel(effectiveVerbose ? LogLevel.Trace : LogLevel.Debug);
 #else
         builder.Logging.SetMinimumLevel(effectiveVerbose ? LogLevel.Debug : LogLevel.Information);
 #endif
         builder.Logging.AddFilter("Microsoft", LogLevel.Warning);
         builder.Logging.AddFilter("System", LogLevel.Warning);
 
-        // Register strongly-typed DNS configuration, validator, routing matcher, TCP-only pool, cache, resolver, and hosted services.
+        // Register strongly-typed DNS configuration, validator, routing matcher, health manager, transport executor, pool, cache, resolver, and hosted services.
         builder.Services
             .AddOptions<DnsServerOptions>()
             .BindConfiguration("DnsServer")
@@ -143,7 +143,9 @@ internal static partial class Program
         builder.Services.AddSingleton<DnsRoutingMatcher>();
         builder.Services.AddSingleton<IDnsRecordCache, DnsRecordCache>();
         builder.Services.AddSingleton<IDnssecValidator, DnssecValidator>();
+        builder.Services.AddSingleton<UpstreamServerHealthManager>();
         builder.Services.AddSingleton<IDnsTcpConnectionPool, DnsTcpConnectionPool>();
+        builder.Services.AddSingleton<UpstreamTransportExecutor>();
         builder.Services.AddSingleton<IDnsRecursiveResolver, DnsRecursiveResolver>();
 
         builder.Services.AddHostedService<DnsServerHost>();
@@ -167,6 +169,10 @@ internal static partial class Program
                 ? string.Join(", ", opts.Resolution.PredefinedUpstreamServers)
                 : "IANA-Root-Hints";
 
+            string transportLabel = opts.Upstream.EnableUdp
+                ? $"UDP-{(int)Math.Round(opts.Upstream.UdpFallbackDelay.TotalMilliseconds)}ms-TCP"
+                : "TCP-Only";
+
             Log_ServerStarting(
                 logger,
                 opts.Listener.BindHost,
@@ -177,21 +183,23 @@ internal static partial class Program
                 upstreamSummary,
                 opts.Routing.Rules.Count,
                 opts.EnableIPv6,
-                opts.Resolution.EnableUpstreamUdp ? "UDP-500ms-TCP" : "TCP-Only",
-                opts.Resolution.EnableUpstreamHedging,
-                (int)opts.Resolution.UpstreamHedgingDelay.TotalMilliseconds,
+                transportLabel,
+                opts.Upstream.Retry.MaxRetries,
                 opts.Dnssec.Enabled,
                 opts.Cache.MaximizeNamespaceResponses,
                 opts.Cache.PriorityDomainRequestThreshold,
+                opts.Cache.PriorityRefetchTtlPercentElapsed,
+                opts.Cache.PriorityRefetchMaxLeadTimeSeconds,
+                opts.Cache.MaxScrapeRequestsPerUpstreamPerMinute,
                 opts.Cache.ScrubberIntervalSeconds,
                 opts.Cache.StatsIntervalSeconds,
                 opts.Cache.MaxRecordCacheEntries,
                 opts.Cache.FallbackNegativeTtlSeconds,
-                opts.UpstreamTcp.EnableDsoKeepAliveProbe,
-                opts.UpstreamTcp.EnableDummyKeepAliveQuery,
-                (int)opts.UpstreamTcp.DummyKeepAliveQueryInterval.TotalMilliseconds,
-                opts.UpstreamTcp.DummyKeepAliveQueryName,
-                opts.UpstreamTcp.DummyKeepAliveQueryType,
+                opts.Upstream.KeepAlive.EnableDsoProbe,
+                opts.Upstream.KeepAlive.EnableDummyQuery,
+                (int)opts.Upstream.KeepAlive.DummyQueryInterval.TotalMilliseconds,
+                opts.Upstream.KeepAlive.DummyQueryName,
+                opts.Upstream.KeepAlive.DummyQueryType,
                 opts.Logging.Verbose,
                 opts.Logging.EnableRequestLogging,
                 opts.Resolution.MinimalResponses,
@@ -240,8 +248,8 @@ internal static partial class Program
         Level = LogLevel.Information,
         Message = "Starting DnsServer on UDP {UdpBindHost}:{UdpPort} and TCP {TcpBindHost}:{TcpPort} " +
                   "(ResolutionMode={ResolutionMode}, Upstream={Upstream}, RoutingRules={RoutingRules}, EnableIPv6={EnableIPv6}, UpstreamTransport={UpstreamTransport}, " +
-                  "Hedging={Hedging}/{HedgeDelayMs}ms, Dnssec={DnssecValidation}, MaximizeNamespace={MaximizeNamespace}, " +
-                  "PriorityThreshold={PriorityThreshold}, ScrubberInterval={ScrubberInterval}s, CacheStatsInterval={CacheStatsInterval}s, " +
+                  "MaxRetries={MaxRetries}, Dnssec={DnssecValidation}, MaximizeNamespace={MaximizeNamespace}, " +
+                  "PriorityThreshold={PriorityThreshold}, PriorityRefetch={PriorityRefetchPct}%/{PriorityRefetchLead}s, ScrapeRpmPerUpstream={ScrapeRpm}, ScrubberInterval={ScrubberInterval}s, CacheStatsInterval={CacheStatsInterval}s, " +
                   "MaxCacheEntries={MaxCacheEntries}, FallbackNegTtl={FallbackNegTtl}s, KeepAliveDso={DsoKeepAlive}, " +
                   "DummyKeepAlive={DummyKeepAlive}/{DummyIntervalMs}ms [{DummyQName} {DummyQType}], " +
                   "Verbose={Verbose}, RequestLogging={RequestLogging}, MinimalResponses={MinimalResponses}, " +
@@ -258,11 +266,13 @@ internal static partial class Program
         int routingRules,
         bool enableIPv6,
         string upstreamTransport,
-        bool hedging,
-        int hedgeDelayMs,
+        int maxRetries,
         bool dnssecValidation,
         bool maximizeNamespace,
         int priorityThreshold,
+        int priorityRefetchPct,
+        int priorityRefetchLead,
+        int scrapeRpm,
         int scrubberInterval,
         int cacheStatsInterval,
         int maxCacheEntries,

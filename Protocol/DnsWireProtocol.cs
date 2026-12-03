@@ -14,8 +14,81 @@ using Microsoft.Extensions.Logging;
 namespace InfinityOfficialNetwork.Utilities.DnsServer.Protocol;
 
 /// <summary>
+/// Categorizes non-throwing DNS wire validation, encoding, and decoding outcomes returned by <see cref="DnsWireProtocol"/>.
+/// </summary>
+internal enum WireParseStatus
+{
+    /// <summary>Wire encoding or decoding completed strictly within RFC packet and label bounds.</summary>
+    Success = 0,
+
+    /// <summary>Message is shorter than the mandatory 12-byte RFC 1035 DNS header.</summary>
+    TruncatedHeader,
+
+    /// <summary>Unexpected DNS header orientation or flags (e.g., <c>QR=1</c> or <c>TC=1</c> on a client query, or <c>QR=0</c> on a response).</summary>
+    InvalidHeaderFlags,
+
+    /// <summary>Total declared section RR count exceeds safe parser amplification bounds.</summary>
+    TooManyRecords,
+
+    /// <summary>Standard query (<c>Opcode=0</c>) violates required <c>QDCOUNT=1</c> / empty Answer+Authority section constraints.</summary>
+    InvalidSectionCount,
+
+    /// <summary>Packet ended prematurely inside a question, RR header, RDATA field, or EDNS0 TLV option.</summary>
+    TruncatedData,
+
+    /// <summary>DNS domain name decompression encountered out-of-bounds offsets, forward pointers (in queries), unknown label types, or pointer cycles.</summary>
+    CompressionError,
+
+    /// <summary>Invalid EDNS0 <c>OPT</c> placement, duplicate <c>OPT</c>, non-root owner name, or malformed option length.</summary>
+    InvalidOpt,
+
+    /// <summary>Standard query packet contains unparsed trailing bytes after the Additional section.</summary>
+    TrailingBytes,
+
+    /// <summary>Upstream response 16-bit transaction ID does not match the outgoing query ID.</summary>
+    TransactionIdMismatch,
+
+    /// <summary>Upstream response Question tuple mismatches the issued query per RFC 5452 §9.1.</summary>
+    QuestionMismatch,
+
+    /// <summary>Malformed RDATA payload or RDLENGTH mismatch for a known RR type.</summary>
+    CorruptRData,
+
+    /// <summary>Domain name string could not be encoded within RFC 1035 label/length/escape constraints.</summary>
+    InvalidDomainName
+}
+
+/// <summary>
+/// Non-throwing wire parse or encode outcome wrapping either a valid <typeparamref name="T"/> result
+/// or a structured <see cref="WireParseStatus"/> and diagnostic message.
+/// </summary>
+/// <typeparam name="T">Decoded or encoded wire artifact type.</typeparam>
+/// <param name="Status">Structured parse/encode outcome code.</param>
+/// <param name="Value">Produced value when <see cref="Status"/> is <see cref="WireParseStatus.Success"/>; otherwise <see langword="default"/>.</param>
+/// <param name="ErrorMessage">Diagnostic failure detail when <see cref="Status"/> is not <see cref="WireParseStatus.Success"/>.</param>
+internal readonly record struct WireParseResult<T>(
+    WireParseStatus Status,
+    T? Value,
+    string? ErrorMessage)
+{
+    /// <summary>Gets <see langword="true"/> when encoding/decoding succeeded and <see cref="Value"/> is non-null.</summary>
+    public bool IsSuccess => Status == WireParseStatus.Success && Value is not null;
+
+    /// <summary>Constructs a successful <see cref="WireParseResult{T}"/>.</summary>
+    /// <param name="value">Valid decoded or encoded result.</param>
+    /// <returns>Successful <see cref="WireParseResult{T}"/>.</returns>
+    public static WireParseResult<T> Ok(T value) => new(WireParseStatus.Success, value, null);
+
+    /// <summary>Constructs a failed <see cref="WireParseResult{T}"/> without throwing exceptions.</summary>
+    /// <param name="status">Structured failure reason.</param>
+    /// <param name="errorMessage">Human-readable failure detail.</param>
+    /// <returns>Failed <see cref="WireParseResult{T}"/>.</returns>
+    public static WireParseResult<T> Fail(WireParseStatus status, string errorMessage) => new(status, default, errorMessage);
+}
+
+/// <summary>
 /// RFC-compliant binary DNS wire codec handling incoming client query validation, outgoing compressed
-/// response serialization with atomic RFC 2181 §9 RRSet truncation, outgoing DNS-over-TCP query encoding,
+/// response serialization with atomic RFC 2181 §9 RRSet truncation, outgoing DNS-over-TCP/UDP query encoding,
 /// and strict upstream response parsing (RFC 1035 / 2181 / 3597 / 4034 / 4035 / 5452 / 6891 / 7828 / 9460).
 /// </summary>
 /// <remarks>
@@ -24,8 +97,9 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Protocol;
 /// external DNS libraries or unsafe memory operations.
 /// </para>
 /// <para>
-/// <b>Contract:</b> Rejects malformed wire packets, compression loops, forward pointers in queries,
-/// misplaced <c>OPT</c> records, and mismatched upstream question sections by throwing <see cref="InvalidDataException"/>.
+/// <b>Contract:</b> All hot-path parsing and query encoding entry points return explicit non-throwing
+/// <see cref="WireParseResult{T}"/> outcomes when rejecting malformed packets, compression loops, forward pointers,
+/// misplaced <c>OPT</c> records, invalid domain names, or mismatched upstream question sections.
 /// All methods are synchronous (no <c>ref</c> spans cross async boundaries) and thread-safe.
 /// </para>
 /// </remarks>
@@ -35,18 +109,20 @@ internal static partial class DnsWireProtocol
     private const string Base32HexAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
 
     /// <summary>
-    /// Validates and decodes a raw client DNS wire query packet into an <see cref="IncomingDnsQuery"/>.
+    /// Attempts to validate and decode a raw client DNS wire query packet into an <see cref="IncomingDnsQuery"/>
+    /// without throwing exceptions on malformed inputs.
     /// </summary>
     /// <param name="packet">Raw DNS wire packet bytes (excluding the 2-byte TCP length prefix).</param>
     /// <param name="logger">Optional logger for trace-level packet parse diagnostics.</param>
-    /// <returns>Parsed <see cref="IncomingDnsQuery"/> containing header flags, first question, and optional EDNS0 state.</returns>
-    /// <exception cref="InvalidDataException">Thrown on truncated headers, <c>QR=1</c>, <c>TC=1</c>, forward compression pointers, misplaced OPT, or trailing bytes.</exception>
-    public static IncomingDnsQuery ParseIncomingQuery(ReadOnlySpan<byte> packet, ILogger? logger = null)
+    /// <returns>Non-throwing <see cref="WireParseResult{T}"/> containing header flags, first question, and optional EDNS0 state.</returns>
+    public static WireParseResult<IncomingDnsQuery> TryParseIncomingQuery(ReadOnlySpan<byte> packet, ILogger? logger = null)
     {
         // Enforce minimum 12-byte RFC 1035 DNS header and verify request orientation (QR=0, TC=0).
         if (packet.Length < 12)
         {
-            throw new InvalidDataException("Incoming DNS query shorter than 12 bytes.");
+            return WireParseResult<IncomingDnsQuery>.Fail(
+                WireParseStatus.TruncatedHeader,
+                "Incoming DNS query shorter than 12 bytes.");
         }
 
         ushort id = BinaryPrimitives.ReadUInt16BigEndian(packet[0..2]);
@@ -54,12 +130,16 @@ internal static partial class DnsWireProtocol
         bool isResponse = (rawFlags & 0x8000) != 0;
         if (isResponse)
         {
-            throw new InvalidDataException("Incoming packet on server socket has QR=1.");
+            return WireParseResult<IncomingDnsQuery>.Fail(
+                WireParseStatus.InvalidHeaderFlags,
+                "Incoming packet on server socket has QR=1.");
         }
 
         if ((rawFlags & 0x0200) != 0)
         {
-            throw new InvalidDataException("Incoming DNS query has invalid TC=1 truncation flag set.");
+            return WireParseResult<IncomingDnsQuery>.Fail(
+                WireParseStatus.InvalidHeaderFlags,
+                "Incoming DNS query has invalid TC=1 truncation flag set.");
         }
 
         byte opcode = (byte)((rawFlags >> 11) & 0x0F);
@@ -75,7 +155,9 @@ internal static partial class DnsWireProtocol
         // Protect parser against excessive RR count amplification bombs.
         if (qdCount + anCount + nsCount + arCount > MaxRRsPerMessage)
         {
-            throw new InvalidDataException($"Incoming DNS query exceeds max RR count ({MaxRRsPerMessage}).");
+            return WireParseResult<IncomingDnsQuery>.Fail(
+                WireParseStatus.TooManyRecords,
+                $"Incoming DNS query exceeds max RR count ({MaxRRsPerMessage}).");
         }
 
         // Standard queries (Opcode 0) must carry exactly 1 Question and empty Answer/Authority sections.
@@ -83,11 +165,15 @@ internal static partial class DnsWireProtocol
         {
             if (qdCount != 1)
             {
-                throw new InvalidDataException($"Standard query must have QDCOUNT=1 (got {qdCount}).");
+                return WireParseResult<IncomingDnsQuery>.Fail(
+                    WireParseStatus.InvalidSectionCount,
+                    $"Standard query must have QDCOUNT=1 (got {qdCount}).");
             }
             if (anCount != 0 || nsCount != 0)
             {
-                throw new InvalidDataException($"Standard query must have ANCOUNT=0 and NSCOUNT=0 (got AN={anCount}, NS={nsCount}).");
+                return WireParseResult<IncomingDnsQuery>.Fail(
+                    WireParseStatus.InvalidSectionCount,
+                    $"Standard query must have ANCOUNT=0 and NSCOUNT=0 (got AN={anCount}, NS={nsCount}).");
             }
         }
 
@@ -96,10 +182,15 @@ internal static partial class DnsWireProtocol
         DnsQuestion? question = null;
         for (int i = 0; i < qdCount; i++)
         {
-            string qname = ReadDnsName(packet, ref offset, strictNoForwardPointers: true);
+            if (!TryReadDnsName(packet, ref offset, strictNoForwardPointers: true, out string qname, out WireParseStatus nameStatus, out string? nameError))
+            {
+                return WireParseResult<IncomingDnsQuery>.Fail(nameStatus, nameError ?? "Invalid question QNAME.");
+            }
             if (offset + 4 > packet.Length)
             {
-                throw new InvalidDataException("Truncated question section.");
+                return WireParseResult<IncomingDnsQuery>.Fail(
+                    WireParseStatus.TruncatedData,
+                    "Truncated question section.");
             }
             ushort qtype = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset, 2));
             ushort qclass = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset + 2, 2));
@@ -109,32 +200,58 @@ internal static partial class DnsWireProtocol
 
         // Skip Answer/Authority sections cleanly while rejecting misplaced OPT records.
         EdnsInfo? clientEdns = null;
-        SkipRawResourceRecords(packet, ref offset, anCount, rejectOpt: opcode == 0, strictNoForwardPointers: true);
-        SkipRawResourceRecords(packet, ref offset, nsCount, rejectOpt: opcode == 0, strictNoForwardPointers: true);
+        if (!TrySkipRawResourceRecords(packet, ref offset, anCount, rejectOpt: opcode == 0, strictNoForwardPointers: true, out WireParseStatus skipStatus, out string? skipError))
+        {
+            return WireParseResult<IncomingDnsQuery>.Fail(skipStatus, skipError ?? "Invalid Answer RR in incoming query.");
+        }
+        if (!TrySkipRawResourceRecords(packet, ref offset, nsCount, rejectOpt: opcode == 0, strictNoForwardPointers: true, out skipStatus, out skipError))
+        {
+            return WireParseResult<IncomingDnsQuery>.Fail(skipStatus, skipError ?? "Invalid Authority RR in incoming query.");
+        }
 
         // Parse Additional section looking for a single root-owned OPT pseudo-record per RFC 6891.
         for (int i = 0; i < arCount; i++)
         {
-            string owner = ReadDnsName(packet, ref offset, strictNoForwardPointers: true);
-            if (offset + 10 > packet.Length) throw new InvalidDataException("Truncated additional RR.");
+            if (!TryReadDnsName(packet, ref offset, strictNoForwardPointers: true, out string owner, out WireParseStatus nameStatus, out string? nameError))
+            {
+                return WireParseResult<IncomingDnsQuery>.Fail(nameStatus, nameError ?? "Invalid Additional RR owner.");
+            }
+            if (offset + 10 > packet.Length)
+            {
+                return WireParseResult<IncomingDnsQuery>.Fail(
+                    WireParseStatus.TruncatedData,
+                    "Truncated additional RR.");
+            }
             ushort rrType = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset, 2));
             ushort rrClass = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset + 2, 2));
             uint ttl = BinaryPrimitives.ReadUInt32BigEndian(packet.Slice(offset + 4, 4));
             ushort rdLen = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset + 8, 2));
             offset += 10;
 
-            if (offset + rdLen > packet.Length) throw new InvalidDataException("Truncated additional RDATA.");
+            if (offset + rdLen > packet.Length)
+            {
+                return WireParseResult<IncomingDnsQuery>.Fail(
+                    WireParseStatus.TruncatedData,
+                    "Truncated additional RDATA.");
+            }
             if (rrType == 41)
             {
                 if (clientEdns is not null)
                 {
-                    throw new InvalidDataException("Multiple OPT RRs in incoming DNS query violate RFC 6891 §6.1.1.");
+                    return WireParseResult<IncomingDnsQuery>.Fail(
+                        WireParseStatus.InvalidOpt,
+                        "Multiple OPT RRs in incoming DNS query violate RFC 6891 §6.1.1.");
                 }
                 if (owner != ".")
                 {
-                    throw new InvalidDataException($"OPT RR owner must be '.' (got '{owner}') per RFC 6891 §6.1.2.");
+                    return WireParseResult<IncomingDnsQuery>.Fail(
+                        WireParseStatus.InvalidOpt,
+                        $"OPT RR owner must be '.' (got '{owner}') per RFC 6891 §6.1.2.");
                 }
-                clientEdns = ParseOptRecord(packet.Slice(offset, rdLen), rrClass, ttl, strictClientChecks: true, logger);
+                if (!TryParseOptRecord(packet.Slice(offset, rdLen), rrClass, ttl, strictClientChecks: true, logger, out clientEdns, out WireParseStatus optStatus, out string? optError))
+                {
+                    return WireParseResult<IncomingDnsQuery>.Fail(optStatus, optError ?? "Invalid EDNS0 OPT record.");
+                }
             }
             offset += rdLen;
         }
@@ -142,7 +259,9 @@ internal static partial class DnsWireProtocol
         // Standard queries must not contain trailing unparsed garbage bytes.
         if (opcode == 0 && offset != packet.Length)
         {
-            throw new InvalidDataException($"Incoming DNS query contains {packet.Length - offset} trailing unparsed bytes.");
+            return WireParseResult<IncomingDnsQuery>.Fail(
+                WireParseStatus.TrailingBytes,
+                $"Incoming DNS query contains {packet.Length - offset} trailing unparsed bytes.");
         }
 
 #if DEBUG
@@ -162,35 +281,55 @@ internal static partial class DnsWireProtocol
         }
 #endif
 
-        return new IncomingDnsQuery(id, opcode, rd, cd, question, clientEdns, ad);
+        return WireParseResult<IncomingDnsQuery>.Ok(
+            new IncomingDnsQuery(id, opcode, rd, cd, question, clientEdns, ad));
     }
 
     /// <summary>
-    /// Validates and skips over non-question RRs in incoming query packets while optionally rejecting misplaced <c>OPT</c> RRs.
+    /// Attempts to validate and skip over non-question RRs in incoming query packets while optionally rejecting misplaced <c>OPT</c> RRs.
     /// </summary>
-    /// <param name="packet">Raw DNS packet span.</param>
-    /// <param name="offset">Current byte cursor advanced past the skipped records.</param>
-    /// <param name="count">Number of resource records to scan and skip.</param>
-    /// <param name="rejectOpt"><see langword="true"/> to reject OPT (41) encountered outside Additional section.</param>
-    /// <param name="strictNoForwardPointers"><see langword="true"/> to forbid forward name compression pointers.</param>
-    private static void SkipRawResourceRecords(
+    private static bool TrySkipRawResourceRecords(
         ReadOnlySpan<byte> packet,
         ref int offset,
         ushort count,
         bool rejectOpt,
-        bool strictNoForwardPointers)
+        bool strictNoForwardPointers,
+        out WireParseStatus errorStatus,
+        out string? errorMessage)
     {
         for (int i = 0; i < count; i++)
         {
-            _ = ReadDnsName(packet, ref offset, strictNoForwardPointers);
-            if (offset + 10 > packet.Length) throw new InvalidDataException("Truncated RR header in incoming query.");
+            if (!TryReadDnsName(packet, ref offset, strictNoForwardPointers, out _, out errorStatus, out errorMessage))
+            {
+                return false;
+            }
+            if (offset + 10 > packet.Length)
+            {
+                errorStatus = WireParseStatus.TruncatedData;
+                errorMessage = "Truncated RR header in incoming query.";
+                return false;
+            }
             ushort rrType = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset, 2));
-            if (rejectOpt && rrType == 41) throw new InvalidDataException("OPT RR misplaced outside Additional section.");
+            if (rejectOpt && rrType == 41)
+            {
+                errorStatus = WireParseStatus.InvalidOpt;
+                errorMessage = "OPT RR misplaced outside Additional section.";
+                return false;
+            }
             ushort rdLen = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset + 8, 2));
             offset += 10;
-            if (offset + rdLen > packet.Length) throw new InvalidDataException("Truncated RR RDATA in incoming query.");
+            if (offset + rdLen > packet.Length)
+            {
+                errorStatus = WireParseStatus.TruncatedData;
+                errorMessage = "Truncated RR RDATA in incoming query.";
+                return false;
+            }
             offset += rdLen;
         }
+
+        errorStatus = WireParseStatus.Success;
+        errorMessage = null;
+        return true;
     }
 
     /// <summary>
@@ -250,7 +389,10 @@ internal static partial class DnsWireProtocol
         ushort qType = 0;
         if (request.Question is { } q)
         {
-            writer.WriteDomainNameCompressed(q.Name);
+            if (!writer.TryWriteDomainNameCompressed(q.Name))
+            {
+                writer.WriteByte(0x00);
+            }
             writer.WriteUInt16(q.QType);
             writer.WriteUInt16(q.QClass);
             qdCount = 1;
@@ -285,32 +427,36 @@ internal static partial class DnsWireProtocol
             {
                 DnsPacketWriter.WriterCheckpoint checkpoint = writer.CreateCheckpoint();
                 ushort addedInSet = 0;
-                bool setFit = true;
+                WriteRrOutcome outcome = WriteRrOutcome.Written;
 
                 foreach (DnsResourceRecord rr in rrSet)
                 {
-                    if (!writer.TryWriteResourceRecord(rr, rrBudget))
+                    outcome = writer.TryWriteResourceRecord(rr, rrBudget);
+                    if (outcome != WriteRrOutcome.Written)
                     {
-                        setFit = false;
                         break;
                     }
                     addedInSet++;
                 }
 
-                if (!setFit)
+                if (outcome != WriteRrOutcome.Written)
                 {
                     writer.RollbackTo(checkpoint);
-                    truncated = true;
-                    if (logger is not null)
+                    if (outcome == WriteRrOutcome.Overflow)
                     {
-                        Log_TruncatedSectionBeforeRrSet(
-                            logger,
-                            "Answer",
-                            rrSet.Key.Name,
-                            DnsTypes.FormatRecordType(rrSet.Key.Type),
-                            maxBytes);
+                        truncated = true;
+                        if (logger is not null)
+                        {
+                            Log_TruncatedSectionBeforeRrSet(
+                                logger,
+                                "Answer",
+                                rrSet.Key.Name,
+                                DnsTypes.FormatRecordType(rrSet.Key.Type),
+                                maxBytes);
+                        }
+                        break;
                     }
-                    break;
+                    continue;
                 }
 
                 anCount += addedInSet;
@@ -333,32 +479,36 @@ internal static partial class DnsWireProtocol
                 {
                     DnsPacketWriter.WriterCheckpoint checkpoint = writer.CreateCheckpoint();
                     ushort addedInSet = 0;
-                    bool setFit = true;
+                    WriteRrOutcome outcome = WriteRrOutcome.Written;
 
                     foreach (DnsResourceRecord rr in rrSet)
                     {
-                        if (!writer.TryWriteResourceRecord(rr, rrBudget))
+                        outcome = writer.TryWriteResourceRecord(rr, rrBudget);
+                        if (outcome != WriteRrOutcome.Written)
                         {
-                            setFit = false;
                             break;
                         }
                         addedInSet++;
                     }
 
-                    if (!setFit)
+                    if (outcome != WriteRrOutcome.Written)
                     {
                         writer.RollbackTo(checkpoint);
-                        truncated = true;
-                        if (logger is not null)
+                        if (outcome == WriteRrOutcome.Overflow)
                         {
-                            Log_TruncatedSectionBeforeRrSet(
-                                logger,
-                                "Authority",
-                                rrSet.Key.Name,
-                                DnsTypes.FormatRecordType(rrSet.Key.Type),
-                                maxBytes);
+                            truncated = true;
+                            if (logger is not null)
+                            {
+                                Log_TruncatedSectionBeforeRrSet(
+                                    logger,
+                                    "Authority",
+                                    rrSet.Key.Name,
+                                    DnsTypes.FormatRecordType(rrSet.Key.Type),
+                                    maxBytes);
+                            }
+                            break;
                         }
-                        break;
+                        continue;
                     }
 
                     nsCount += addedInSet;
@@ -376,22 +526,22 @@ internal static partial class DnsWireProtocol
                 {
                     DnsPacketWriter.WriterCheckpoint checkpoint = writer.CreateCheckpoint();
                     ushort addedInSet = 0;
-                    bool setFit = true;
+                    WriteRrOutcome outcome = WriteRrOutcome.Written;
 
                     foreach (DnsResourceRecord rr in rrSet)
                     {
-                        if (!writer.TryWriteResourceRecord(rr, rrBudget))
+                        outcome = writer.TryWriteResourceRecord(rr, rrBudget);
+                        if (outcome != WriteRrOutcome.Written)
                         {
-                            setFit = false;
                             break;
                         }
                         addedInSet++;
                     }
 
-                    if (!setFit)
+                    if (outcome != WriteRrOutcome.Written)
                     {
                         writer.RollbackTo(checkpoint);
-                        if (logger is not null)
+                        if (outcome == WriteRrOutcome.Overflow && logger is not null)
                         {
                             Log_OmittedAdditionalRrSet(
                                 logger,
@@ -455,12 +605,6 @@ internal static partial class DnsWireProtocol
     /// Filters outgoing client resource records for disabled IPv6 (<c>AAAA</c>), globally disabled DNSSEC,
     /// or unrequested DNSSEC RR types (<c>RRSIG</c>, <c>NSEC</c>, <c>NSEC3</c>) when <c>DO=0</c>.
     /// </summary>
-    /// <param name="rr">Candidate resource record.</param>
-    /// <param name="clientQType">Client QTYPE code.</param>
-    /// <param name="clientDnssecOk"><see langword="true"/> if client set <c>DO=1</c> and DNSSEC is enabled.</param>
-    /// <param name="enableIPv6"><see langword="true"/> when IPv6 responses are enabled.</param>
-    /// <param name="dnssecEnabled"><see langword="true"/> when server DNSSEC support is enabled.</param>
-    /// <returns><see langword="true"/> if the record should be serialized to the client.</returns>
     private static bool ShouldIncludeRecordForClient(
         DnsResourceRecord rr,
         ushort clientQType,
@@ -476,8 +620,8 @@ internal static partial class DnsWireProtocol
     }
 
     /// <summary>
-    /// Builds an uncompressed upstream DNS-over-TCP query payload (excluding the 2-byte TCP frame length prefix)
-    /// optionally including an EDNS0 <c>OPT</c> record requesting RFC 7828 TCP keepalive.
+    /// Attempts to build an uncompressed upstream DNS-over-TCP query payload (excluding the 2-byte TCP frame length prefix)
+    /// optionally including an EDNS0 <c>OPT</c> record requesting RFC 7828 TCP keepalive, without throwing on invalid QNAMEs.
     /// </summary>
     /// <param name="transactionId">Unique in-flight 16-bit upstream transaction ID.</param>
     /// <param name="spec">Target DNS question (<c>QNAME</c>, <c>QTYPE</c>, <c>QCLASS</c>).</param>
@@ -485,8 +629,8 @@ internal static partial class DnsWireProtocol
     /// <param name="includeEdns"><see langword="true"/> to append EDNS0 OPT with RFC 7828 empty keepalive option.</param>
     /// <param name="dnssecOk"><see langword="true"/> to set EDNS0 <c>DO=1</c>.</param>
     /// <param name="checkingDisabled"><see langword="true"/> to set the DNS header Checking Disabled (<c>CD=1</c>) flag.</param>
-    /// <returns>Complete DNS wire query message ready for 2-byte length-prefixed framing.</returns>
-    public static byte[] BuildTcpDnsQuery(
+    /// <returns>Non-throwing <see cref="WireParseResult{T}"/> containing wire query bytes or an <see cref="WireParseStatus.InvalidDomainName"/> failure.</returns>
+    public static WireParseResult<byte[]> TryBuildTcpDnsQuery(
         ushort transactionId,
         DnsQuerySpec spec,
         bool recursionDesired,
@@ -494,8 +638,13 @@ internal static partial class DnsWireProtocol
         bool dnssecOk,
         bool checkingDisabled = false)
     {
-        // Encode QNAME uncompressed and pre-allocate exact buffer size for header + question + optional EDNS OPT.
-        byte[] qname = EncodeDomainName(spec.DomainName);
+        WireParseResult<byte[]> qnameResult = TryEncodeDomainName(spec.DomainName);
+        if (!qnameResult.IsSuccess)
+        {
+            return qnameResult;
+        }
+
+        byte[] qname = qnameResult.Value!;
         int optLength = includeEdns ? 15 : 0;
         byte[] packet = new byte[12 + qname.Length + 4 + optLength];
         Span<byte> span = packet.AsSpan();
@@ -508,7 +657,6 @@ internal static partial class DnsWireProtocol
         BinaryPrimitives.WriteUInt16BigEndian(span[8..10], 0);
         BinaryPrimitives.WriteUInt16BigEndian(span[10..12], includeEdns ? (ushort)1 : (ushort)0);
 
-        // Copy encoded QNAME followed by QTYPE and QCLASS.
         qname.CopyTo(span[12..]);
         int offset = 12 + qname.Length;
         BinaryPrimitives.WriteUInt16BigEndian(span.Slice(offset, 2), spec.QType);
@@ -529,12 +677,12 @@ internal static partial class DnsWireProtocol
             BinaryPrimitives.WriteUInt16BigEndian(span.Slice(offset + 2, 2), 0);
         }
 
-        return packet;
+        return WireParseResult<byte[]>.Ok(packet);
     }
 
     /// <summary>
-    /// Builds an uncompressed upstream DNS-over-UDP query datagram without the RFC 7828 TCP keepalive option
-    /// (per RFC 7828 §3.2, <c>edns-tcp-keepalive</c> is strictly forbidden over UDP).
+    /// Attempts to build an uncompressed upstream DNS-over-UDP query datagram without the RFC 7828 TCP keepalive option
+    /// (per RFC 7828 §3.2, <c>edns-tcp-keepalive</c> is strictly forbidden over UDP), without throwing on invalid QNAMEs.
     /// </summary>
     /// <param name="transactionId">Unique 16-bit upstream transaction ID.</param>
     /// <param name="spec">Target DNS question (<c>QNAME</c>, <c>QTYPE</c>, <c>QCLASS</c>).</param>
@@ -543,8 +691,8 @@ internal static partial class DnsWireProtocol
     /// <param name="dnssecOk"><see langword="true"/> to set EDNS0 <c>DO=1</c>.</param>
     /// <param name="checkingDisabled"><see langword="true"/> to set the <c>CD=1</c> header flag.</param>
     /// <param name="udpPayloadSize">Advertised requester UDP payload size (default 1232 bytes).</param>
-    /// <returns>Complete DNS wire query datagram ready for UDP socket transmission.</returns>
-    public static byte[] BuildUdpDnsQuery(
+    /// <returns>Non-throwing <see cref="WireParseResult{T}"/> containing datagram bytes or an <see cref="WireParseStatus.InvalidDomainName"/> failure.</returns>
+    public static WireParseResult<byte[]> TryBuildUdpDnsQuery(
         ushort transactionId,
         DnsQuerySpec spec,
         bool recursionDesired,
@@ -553,7 +701,13 @@ internal static partial class DnsWireProtocol
         bool checkingDisabled = false,
         ushort udpPayloadSize = 1232)
     {
-        byte[] qname = EncodeDomainName(spec.DomainName);
+        WireParseResult<byte[]> qnameResult = TryEncodeDomainName(spec.DomainName);
+        if (!qnameResult.IsSuccess)
+        {
+            return qnameResult;
+        }
+
+        byte[] qname = qnameResult.Value!;
         int optLength = includeEdns ? 11 : 0;
         byte[] packet = new byte[12 + qname.Length + 4 + optLength];
         Span<byte> span = packet.AsSpan();
@@ -581,20 +735,34 @@ internal static partial class DnsWireProtocol
             BinaryPrimitives.WriteUInt16BigEndian(span.Slice(offset + 8, 2), 0);
         }
 
-        return packet;
+        return WireParseResult<byte[]>.Ok(packet);
     }
 
     /// <summary>
-    /// Encodes a domain name string into uncompressed RFC 1035 wire label format ending with <c>0x00</c>.
+    /// Attempts to encode a domain name string into uncompressed RFC 1035 wire label format ending with <c>0x00</c> without throwing.
     /// </summary>
     /// <param name="domainName">Input domain name (or <c>"."</c> for root).</param>
-    /// <returns>Uncompressed wire-encoded domain name bytes.</returns>
-    public static byte[] EncodeDomainName(string domainName)
+    /// <returns>Non-throwing <see cref="WireParseResult{T}"/> wrapping wire-encoded label bytes or an invalid domain name status.</returns>
+    public static WireParseResult<byte[]> TryEncodeDomainName(string domainName)
     {
-        byte[][] labels = DnsNameUtil.ParseWireLabels(domainName);
-        if (labels.Length == 0) return new byte[] { 0x00 };
+        if (!DnsNameUtil.TryParseWireLabels(domainName, out byte[][] labels, out string? error))
+        {
+            return WireParseResult<byte[]>.Fail(
+                WireParseStatus.InvalidDomainName,
+                error ?? $"Invalid domain name '{domainName}'.");
+        }
 
-        int totalLen = 1 + labels.Sum(l => 1 + l.Length);
+        if (labels.Length == 0)
+        {
+            return WireParseResult<byte[]>.Ok(new byte[] { 0x00 });
+        }
+
+        int totalLen = 1;
+        foreach (byte[] l in labels)
+        {
+            totalLen += 1 + l.Length;
+        }
+
         byte[] result = new byte[totalLen];
         int pos = 0;
         foreach (byte[] label in labels)
@@ -604,36 +772,48 @@ internal static partial class DnsWireProtocol
             pos += label.Length;
         }
         result[pos] = 0x00;
-        return result;
+        return WireParseResult<byte[]>.Ok(result);
     }
 
     /// <summary>
-    /// Parses and validates an upstream DNS response payload against expected transaction ID and Question section.
+    /// Attempts to parse and validate an upstream DNS response payload against expected transaction ID and Question section
+    /// without throwing exceptions on corrupt wire payloads or mismatches.
     /// </summary>
     /// <param name="packet">Raw DNS response wire bytes.</param>
     /// <param name="expectedTransactionId">Expected 16-bit upstream transaction ID sent in the query.</param>
     /// <param name="expectedSpec">Expected question specification sent upstream.</param>
     /// <param name="logger">Optional logger for trace-level per-RR logging and RFC 2181 TTL warnings.</param>
-    /// <returns>Decoded <see cref="DnsMessage"/> with parsed RDATA records and effective 12-bit RCODE.</returns>
-    /// <exception cref="InvalidDataException">Thrown on header errors, TxId mismatch, Question mismatch, or corrupt RDATA.</exception>
-    public static DnsMessage ParseDnsResponse(
+    /// <returns>Non-throwing <see cref="WireParseResult{T}"/> holding decoded <see cref="DnsMessage"/> or failure classification.</returns>
+    public static WireParseResult<DnsMessage> TryParseDnsResponse(
         ReadOnlySpan<byte> packet,
         ushort expectedTransactionId,
         DnsQuerySpec expectedSpec,
         ILogger? logger = null)
     {
         // Validate minimum length, exact transaction ID match, and QR=1 response bit.
-        if (packet.Length < 12) throw new InvalidDataException($"DNS response too short ({packet.Length} bytes).");
+        if (packet.Length < 12)
+        {
+            return WireParseResult<DnsMessage>.Fail(
+                WireParseStatus.TruncatedHeader,
+                $"DNS response too short ({packet.Length} bytes).");
+        }
 
         ushort id = BinaryPrimitives.ReadUInt16BigEndian(packet[0..2]);
         if (id != expectedTransactionId)
         {
-            throw new InvalidDataException($"Transaction ID mismatch (expected 0x{expectedTransactionId:X4}, got 0x{id:X4}).");
+            return WireParseResult<DnsMessage>.Fail(
+                WireParseStatus.TransactionIdMismatch,
+                $"Transaction ID mismatch (expected 0x{expectedTransactionId:X4}, got 0x{id:X4}).");
         }
 
         ushort rawFlags = BinaryPrimitives.ReadUInt16BigEndian(packet[2..4]);
         bool isResponse = (rawFlags & 0x8000) != 0;
-        if (!isResponse) throw new InvalidDataException("Received packet has QR=0 instead of QR=1.");
+        if (!isResponse)
+        {
+            return WireParseResult<DnsMessage>.Fail(
+                WireParseStatus.InvalidHeaderFlags,
+                "Received packet has QR=0 instead of QR=1.");
+        }
 
         var header = new DnsHeader(
             Id: id,
@@ -656,7 +836,9 @@ internal static partial class DnsWireProtocol
         if (header.QuestionCount > 16 ||
             header.QuestionCount + header.AnswerCount + header.AuthorityCount + header.AdditionalCount > MaxRRsPerMessage)
         {
-            throw new InvalidDataException("Upstream DNS response exceeds safe RR count limits.");
+            return WireParseResult<DnsMessage>.Fail(
+                WireParseStatus.TooManyRecords,
+                "Upstream DNS response exceeds safe RR count limits.");
         }
 
         // Decode Question section.
@@ -664,8 +846,16 @@ internal static partial class DnsWireProtocol
         var questions = new List<DnsQuestion>(header.QuestionCount);
         for (int i = 0; i < header.QuestionCount; i++)
         {
-            string qname = ReadDnsName(packet, ref offset, strictNoForwardPointers: false);
-            if (offset + 4 > packet.Length) throw new InvalidDataException("Truncated DNS question section.");
+            if (!TryReadDnsName(packet, ref offset, strictNoForwardPointers: false, out string qname, out WireParseStatus qnameStatus, out string? qnameErr))
+            {
+                return WireParseResult<DnsMessage>.Fail(qnameStatus, qnameErr ?? "Invalid question QNAME.");
+            }
+            if (offset + 4 > packet.Length)
+            {
+                return WireParseResult<DnsMessage>.Fail(
+                    WireParseStatus.TruncatedData,
+                    "Truncated DNS question section.");
+            }
             ushort qtype = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset, 2));
             ushort qclass = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset + 2, 2));
             offset += 4;
@@ -674,9 +864,18 @@ internal static partial class DnsWireProtocol
 
         // Decode Answer, Authority, and Additional sections including EDNS0 OPT validation.
         EdnsInfo? ednsInfo = null;
-        List<DnsResourceRecord> answers = ReadResourceRecords(packet, ref offset, header.AnswerCount, "Answer", ref ednsInfo, logger);
-        List<DnsResourceRecord> authorities = ReadResourceRecords(packet, ref offset, header.AuthorityCount, "Authority", ref ednsInfo, logger);
-        List<DnsResourceRecord> additionals = ReadResourceRecords(packet, ref offset, header.AdditionalCount, "Additional", ref ednsInfo, logger);
+        if (!TryReadResourceRecords(packet, ref offset, header.AnswerCount, "Answer", ref ednsInfo, logger, out List<DnsResourceRecord> answers, out WireParseStatus secStatus, out string? secErr))
+        {
+            return WireParseResult<DnsMessage>.Fail(secStatus, secErr ?? "Invalid Answer section.");
+        }
+        if (!TryReadResourceRecords(packet, ref offset, header.AuthorityCount, "Authority", ref ednsInfo, logger, out List<DnsResourceRecord> authorities, out secStatus, out secErr))
+        {
+            return WireParseResult<DnsMessage>.Fail(secStatus, secErr ?? "Invalid Authority section.");
+        }
+        if (!TryReadResourceRecords(packet, ref offset, header.AdditionalCount, "Additional", ref ednsInfo, logger, out List<DnsResourceRecord> additionals, out secStatus, out secErr))
+        {
+            return WireParseResult<DnsMessage>.Fail(secStatus, secErr ?? "Invalid Additional section.");
+        }
 
         uint effectiveRcode = ednsInfo is not null
             ? ((uint)ednsInfo.ExtendedRcode << 4) | header.HeaderResponseCode
@@ -690,43 +889,53 @@ internal static partial class DnsWireProtocol
                 respQ.QType != expectedSpec.QType ||
                 respQ.QClass != expectedSpec.QClass)
             {
-                throw new InvalidDataException(
+                return WireParseResult<DnsMessage>.Fail(
+                    WireParseStatus.QuestionMismatch,
                     $"Upstream response question mismatch: expected ({expectedSpec.DomainName}, {expectedSpec.QType}, {expectedSpec.QClass}), " +
                     $"got ({respQ.Name}, {respQ.QType}, {respQ.QClass}).");
             }
         }
         else if (effectiveRcode == 0)
         {
-            throw new InvalidDataException("Upstream NOERROR response missing Question section.");
+            return WireParseResult<DnsMessage>.Fail(
+                WireParseStatus.QuestionMismatch,
+                "Upstream NOERROR response missing Question section.");
         }
 
-        return new DnsMessage(header, effectiveRcode, ednsInfo, questions, answers, authorities, additionals);
+        return WireParseResult<DnsMessage>.Ok(
+            new DnsMessage(header, effectiveRcode, ednsInfo, questions, answers, authorities, additionals));
     }
 
     /// <summary>
-    /// Parses <paramref name="count"/> DNS resource records from <paramref name="packet"/> starting at <paramref name="offset"/>,
+    /// Attempts to parse <paramref name="count"/> DNS resource records from <paramref name="packet"/> starting at <paramref name="offset"/>,
     /// clamping MSB-set TTLs to 0 per RFC 2181 §8 and extracting the single EDNS0 OPT record from Additional.
     /// </summary>
-    /// <param name="packet">Full DNS response buffer (for pointer decompression).</param>
-    /// <param name="offset">Current cursor position updated after reading all records in this section.</param>
-    /// <param name="count">Expected RR count for this section.</param>
-    /// <param name="sectionName">Section name (<c>Answer</c>, <c>Authority</c>, or <c>Additional</c>) for error reporting and OPT validation.</param>
-    /// <param name="ednsInfo">Receives parsed EDNS0 OPT metadata if present in Additional.</param>
-    /// <param name="logger">Optional logger for trace/debug diagnostics.</param>
-    /// <returns>List of decoded <see cref="DnsResourceRecord"/> objects.</returns>
-    private static List<DnsResourceRecord> ReadResourceRecords(
+    private static bool TryReadResourceRecords(
         ReadOnlySpan<byte> packet,
         ref int offset,
         ushort count,
         string sectionName,
         ref EdnsInfo? ednsInfo,
-        ILogger? logger)
+        ILogger? logger,
+        out List<DnsResourceRecord> records,
+        out WireParseStatus errorStatus,
+        out string? errorMessage)
     {
         var list = new List<DnsResourceRecord>(count);
         for (int i = 0; i < count; i++)
         {
-            string name = ReadDnsName(packet, ref offset, strictNoForwardPointers: false);
-            if (offset + 10 > packet.Length) throw new InvalidDataException($"Truncated RR header in {sectionName}.");
+            if (!TryReadDnsName(packet, ref offset, strictNoForwardPointers: false, out string name, out errorStatus, out errorMessage))
+            {
+                records = list;
+                return false;
+            }
+            if (offset + 10 > packet.Length)
+            {
+                records = list;
+                errorStatus = WireParseStatus.TruncatedData;
+                errorMessage = $"Truncated RR header in {sectionName}.";
+                return false;
+            }
 
             ushort rrType = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset, 2));
             ushort rrClass = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset + 2, 2));
@@ -736,7 +945,10 @@ internal static partial class DnsWireProtocol
 
             if (offset + rdLength > packet.Length)
             {
-                throw new InvalidDataException($"RDATA ({rdLength} bytes) exceeds packet bounds in {sectionName}.");
+                records = list;
+                errorStatus = WireParseStatus.TruncatedData;
+                errorMessage = $"RDATA ({rdLength} bytes) exceeds packet bounds in {sectionName}.";
+                return false;
             }
 
             byte[] rawRData = packet.Slice(offset, rdLength).ToArray();
@@ -748,17 +960,30 @@ internal static partial class DnsWireProtocol
             {
                 if (sectionName != "Additional")
                 {
-                    throw new InvalidDataException($"Misplaced OPT RR in {sectionName} section.");
+                    records = list;
+                    errorStatus = WireParseStatus.InvalidOpt;
+                    errorMessage = $"Misplaced OPT RR in {sectionName} section.";
+                    return false;
                 }
                 if (ednsInfo is not null)
                 {
-                    throw new InvalidDataException("Duplicate OPT RR in Additional section.");
+                    records = list;
+                    errorStatus = WireParseStatus.InvalidOpt;
+                    errorMessage = "Duplicate OPT RR in Additional section.";
+                    return false;
                 }
                 if (name != ".")
                 {
-                    throw new InvalidDataException($"OPT RR owner must be '.' (got '{name}').");
+                    records = list;
+                    errorStatus = WireParseStatus.InvalidOpt;
+                    errorMessage = $"OPT RR owner must be '.' (got '{name}').";
+                    return false;
                 }
-                ednsInfo = ParseOptRecord(rawRData, rrClass, ttl, strictClientChecks: false, logger);
+                if (!TryParseOptRecord(rawRData, rrClass, ttl, strictClientChecks: false, logger, out ednsInfo, out errorStatus, out errorMessage))
+                {
+                    records = list;
+                    return false;
+                }
                 rdataDisplay = ednsInfo.OptionsSummary.Count > 0 ? string.Join("; ", ednsInfo.OptionsSummary) : "<EDNS0 OPT>";
             }
             else
@@ -772,7 +997,11 @@ internal static partial class DnsWireProtocol
                     ttl = 0;
                 }
 
-                (rdataDisplay, parsedData) = ParseRData(packet, offset, rdLength, rrType, rrClass);
+                if (!TryParseRData(packet, offset, rdLength, rrType, rrClass, out rdataDisplay, out parsedData, out errorStatus, out errorMessage))
+                {
+                    records = list;
+                    return false;
+                }
             }
 
 #if DEBUG
@@ -793,25 +1022,25 @@ internal static partial class DnsWireProtocol
             list.Add(new DnsResourceRecord(name, rrType, rrClass, ttl, rdLength, rdataDisplay, rawRData, parsedData));
         }
 
-        return list;
+        records = list;
+        errorStatus = WireParseStatus.Success;
+        errorMessage = null;
+        return true;
     }
 
     /// <summary>
-    /// Decodes an RFC 6891 EDNS0 <c>OPT</c> pseudo-record's extended RCODE, version, <c>DO</c> flag,
+    /// Attempts to decode an RFC 6891 EDNS0 <c>OPT</c> pseudo-record's extended RCODE, version, <c>DO</c> flag,
     /// and TLV options (NSID, COOKIE, RFC 7828 keepalive, RFC 8914 EDE).
     /// </summary>
-    /// <param name="rdata">Raw OPT RDATA option stream.</param>
-    /// <param name="udpPayloadSize">UDP payload size value carried in the OPT CLASS field.</param>
-    /// <param name="rawTtl">32-bit packed OPT TTL holding extended RCODE, version, and flags.</param>
-    /// <param name="strictClientChecks"><see langword="true"/> when validating client queries (enforces strict COOKIE/EDE option lengths).</param>
-    /// <param name="logger">Optional logger for non-standard upstream option length warnings.</param>
-    /// <returns>Decoded <see cref="EdnsInfo"/> record.</returns>
-    private static EdnsInfo ParseOptRecord(
+    private static bool TryParseOptRecord(
         ReadOnlySpan<byte> rdata,
         ushort udpPayloadSize,
         uint rawTtl,
         bool strictClientChecks,
-        ILogger? logger)
+        ILogger? logger,
+        out EdnsInfo ednsInfo,
+        out WireParseStatus errorStatus,
+        out string? errorMessage)
     {
         byte extRcode = (byte)((rawTtl >> 24) & 0xFF);
         byte version = (byte)((rawTtl >> 16) & 0xFF);
@@ -825,11 +1054,23 @@ internal static partial class DnsWireProtocol
         // Walk EDNS0 (OptionCode, OptionLength, OptionData) TLV records within RDATA bounds.
         while (pos < rdata.Length)
         {
-            if (pos + 4 > rdata.Length) throw new InvalidDataException("Truncated EDNS0 option header.");
+            if (pos + 4 > rdata.Length)
+            {
+                ednsInfo = default!;
+                errorStatus = WireParseStatus.InvalidOpt;
+                errorMessage = "Truncated EDNS0 option header.";
+                return false;
+            }
             ushort optCode = BinaryPrimitives.ReadUInt16BigEndian(rdata.Slice(pos, 2));
             ushort optLen = BinaryPrimitives.ReadUInt16BigEndian(rdata.Slice(pos + 2, 2));
             pos += 4;
-            if (pos + optLen > rdata.Length) throw new InvalidDataException($"EDNS0 option {optCode} exceeds OPT RDATA.");
+            if (pos + optLen > rdata.Length)
+            {
+                ednsInfo = default!;
+                errorStatus = WireParseStatus.InvalidOpt;
+                errorMessage = $"EDNS0 option {optCode} exceeds OPT RDATA.";
+                return false;
+            }
 
             ReadOnlySpan<byte> optData = rdata.Slice(pos, optLen);
             pos += optLen;
@@ -844,7 +1085,10 @@ internal static partial class DnsWireProtocol
                     {
                         if (strictClientChecks)
                         {
-                            throw new InvalidDataException($"Invalid RFC 7873 DNS COOKIE option length {optLen}.");
+                            ednsInfo = default!;
+                            errorStatus = WireParseStatus.InvalidOpt;
+                            errorMessage = $"Invalid RFC 7873 DNS COOKIE option length {optLen}.";
+                            return false;
                         }
                         if (logger is not null)
                         {
@@ -866,7 +1110,10 @@ internal static partial class DnsWireProtocol
                     }
                     else
                     {
-                        throw new InvalidDataException($"Invalid RFC 7828 keepalive option length {optLen}.");
+                        ednsInfo = default!;
+                        errorStatus = WireParseStatus.InvalidOpt;
+                        errorMessage = $"Invalid RFC 7828 keepalive option length {optLen}.";
+                        return false;
                     }
                     break;
                 case 15:
@@ -874,7 +1121,10 @@ internal static partial class DnsWireProtocol
                     {
                         if (strictClientChecks)
                         {
-                            throw new InvalidDataException($"Invalid RFC 8914 EDE option length {optLen}.");
+                            ednsInfo = default!;
+                            errorStatus = WireParseStatus.InvalidOpt;
+                            errorMessage = $"Invalid RFC 8914 EDE option length {optLen}.";
+                            return false;
                         }
                         summary.Add($"EDE=(0x{Convert.ToHexString(optData)})");
                     }
@@ -891,20 +1141,31 @@ internal static partial class DnsWireProtocol
             }
         }
 
-        return new EdnsInfo(extRcode, version, udpPayloadSize, dnssecOk, keepaliveCs, keepaliveRequested, summary);
+        ednsInfo = new EdnsInfo(extRcode, version, udpPayloadSize, dnssecOk, keepaliveCs, keepaliveRequested, summary);
+        errorStatus = WireParseStatus.Success;
+        errorMessage = null;
+        return true;
     }
 
     /// <summary>
-    /// Decompresses a wire-format DNS domain name starting at <paramref name="offset"/> with cycle protection,
+    /// Attempts to decompress a wire-format DNS domain name starting at <paramref name="offset"/> with cycle protection,
     /// 255-byte total wire-length enforcement, and optional forward-pointer prohibition.
     /// </summary>
-    /// <param name="packet">Complete DNS message buffer.</param>
-    /// <param name="offset">Input start offset; updated upon return to the byte immediately after the un-jumped label sequence.</param>
-    /// <param name="strictNoForwardPointers"><see langword="true"/> to forbid compression pointers targeting <c>&gt;= currentOffset</c>.</param>
-    /// <returns>Escaped presentation domain string (or <c>"."</c> for root).</returns>
-    private static string ReadDnsName(ReadOnlySpan<byte> packet, ref int offset, bool strictNoForwardPointers)
+    private static bool TryReadDnsName(
+        ReadOnlySpan<byte> packet,
+        ref int offset,
+        bool strictNoForwardPointers,
+        out string domainName,
+        out WireParseStatus errorStatus,
+        out string? errorMessage)
     {
-        if (offset < 0 || offset >= packet.Length) throw new InvalidDataException("DNS name offset out of bounds.");
+        if (offset < 0 || offset >= packet.Length)
+        {
+            domainName = string.Empty;
+            errorStatus = WireParseStatus.CompressionError;
+            errorMessage = "DNS name offset out of bounds.";
+            return false;
+        }
 
         var labels = new List<string>();
         int currentOffset = offset;
@@ -916,66 +1177,121 @@ internal static partial class DnsWireProtocol
         // Follow label lengths and compression pointers until hitting root zero octet (0x00).
         while (true)
         {
-            if (currentOffset >= packet.Length) throw new InvalidDataException("Unexpected end of packet in DNS name.");
+            if (currentOffset >= packet.Length)
+            {
+                domainName = string.Empty;
+                errorStatus = WireParseStatus.TruncatedData;
+                errorMessage = "Unexpected end of packet in DNS name.";
+                return false;
+            }
             byte len = packet[currentOffset];
 
             if (len == 0)
             {
                 totalWireBytes += 1;
-                if (totalWireBytes > 255) throw new InvalidDataException("Decompressed DNS name exceeds 255 bytes.");
+                if (totalWireBytes > 255)
+                {
+                    domainName = string.Empty;
+                    errorStatus = WireParseStatus.CompressionError;
+                    errorMessage = "Decompressed DNS name exceeds 255 bytes.";
+                    return false;
+                }
                 if (endOffset == -1) endOffset = currentOffset + 1;
                 break;
             }
 
             if ((len & 0xC0) == 0xC0)
             {
-                if (currentOffset + 1 >= packet.Length) throw new InvalidDataException("Truncated compression pointer.");
+                if (currentOffset + 1 >= packet.Length)
+                {
+                    domainName = string.Empty;
+                    errorStatus = WireParseStatus.TruncatedData;
+                    errorMessage = "Truncated compression pointer.";
+                    return false;
+                }
                 int ptr = ((len & 0x3F) << 8) | packet[currentOffset + 1];
-                if (ptr < 12) throw new InvalidDataException("Compression pointer targets DNS header.");
-                if (ptr >= packet.Length) throw new InvalidDataException("Compression pointer out of bounds.");
+                if (ptr < 12)
+                {
+                    domainName = string.Empty;
+                    errorStatus = WireParseStatus.CompressionError;
+                    errorMessage = "Compression pointer targets DNS header.";
+                    return false;
+                }
+                if (ptr >= packet.Length)
+                {
+                    domainName = string.Empty;
+                    errorStatus = WireParseStatus.CompressionError;
+                    errorMessage = "Compression pointer out of bounds.";
+                    return false;
+                }
                 if (strictNoForwardPointers && ptr >= currentOffset)
                 {
-                    throw new InvalidDataException("Forward compression pointer violates RFC 1035 §4.1.4.");
+                    domainName = string.Empty;
+                    errorStatus = WireParseStatus.CompressionError;
+                    errorMessage = "Forward compression pointer violates RFC 1035 §4.1.4.";
+                    return false;
                 }
                 if (!visitedPointers.Add(currentOffset) || ++jumps > 64)
                 {
-                    throw new InvalidDataException("Compression pointer loop.");
+                    domainName = string.Empty;
+                    errorStatus = WireParseStatus.CompressionError;
+                    errorMessage = "Compression pointer loop.";
+                    return false;
                 }
                 if (endOffset == -1) endOffset = currentOffset + 2;
                 currentOffset = ptr;
                 continue;
             }
 
-            if ((len & 0xC0) != 0) throw new InvalidDataException($"Unsupported DNS label type 0x{len:X2}.");
+            if ((len & 0xC0) != 0)
+            {
+                domainName = string.Empty;
+                errorStatus = WireParseStatus.CompressionError;
+                errorMessage = $"Unsupported DNS label type 0x{len:X2}.";
+                return false;
+            }
 
             currentOffset++;
-            if (currentOffset + len > packet.Length) throw new InvalidDataException("DNS label extends past packet.");
+            if (currentOffset + len > packet.Length)
+            {
+                domainName = string.Empty;
+                errorStatus = WireParseStatus.TruncatedData;
+                errorMessage = "DNS label extends past packet.";
+                return false;
+            }
             totalWireBytes += 1 + len;
-            if (totalWireBytes > 255) throw new InvalidDataException("Decompressed DNS name exceeds 255 bytes.");
+            if (totalWireBytes > 255)
+            {
+                domainName = string.Empty;
+                errorStatus = WireParseStatus.CompressionError;
+                errorMessage = "Decompressed DNS name exceeds 255 bytes.";
+                return false;
+            }
 
             labels.Add(EscapeDnsLabel(packet.Slice(currentOffset, len)));
             currentOffset += len;
         }
 
         offset = endOffset;
-        return labels.Count == 0 ? "." : string.Join('.', labels);
+        domainName = labels.Count == 0 ? "." : string.Join('.', labels);
+        errorStatus = WireParseStatus.Success;
+        errorMessage = null;
+        return true;
     }
 
     /// <summary>
-    /// Decodes RDATA bytes into both a presentation display string and an optional structured <see cref="DnsRDataDetails"/> model.
+    /// Attempts to decode RDATA bytes into both a presentation display string and an optional structured <see cref="DnsRDataDetails"/> model.
     /// </summary>
-    /// <param name="packet">Full DNS message span (needed to resolve compressed domain pointers inside RDATA).</param>
-    /// <param name="offset">Start offset of RDATA within <paramref name="packet"/>.</param>
-    /// <param name="rdLength">Exact byte length of this RR's RDATA.</param>
-    /// <param name="rrType">16-bit RR type code.</param>
-    /// <param name="rrClass">16-bit RR class code.</param>
-    /// <returns>Tuple of presentation text and optional structured <see cref="DnsRDataDetails"/>.</returns>
-    private static (string Display, DnsRDataDetails? Structured) ParseRData(
+    private static bool TryParseRData(
         ReadOnlySpan<byte> packet,
         int offset,
         ushort rdLength,
         ushort rrType,
-        ushort rrClass)
+        ushort rrClass,
+        out string display,
+        out DnsRDataDetails? structured,
+        out WireParseStatus errorStatus,
+        out string? errorMessage)
     {
         ReadOnlySpan<byte> rdata = packet.Slice(offset, rdLength);
         int end = offset + rdLength;
@@ -983,21 +1299,43 @@ internal static partial class DnsWireProtocol
         // Per RFC 3597 §5, class-specific types in non-IN classes must be treated as opaque hexadecimal.
         if (rrClass != 1 && rrType is 1 or 28 or 33 or 64 or 65)
         {
-            return (rdata.Length == 0 ? "\\# 0" : $"\\# {rdata.Length} {Convert.ToHexString(rdata)}", null);
+            display = rdata.Length == 0 ? "\\# 0" : $"\\# {rdata.Length} {Convert.ToHexString(rdata)}";
+            structured = null;
+            errorStatus = WireParseStatus.Success;
+            errorMessage = null;
+            return true;
         }
 
         // Parse known types into display strings and structured records while validating exact lengths.
         switch (rrType)
         {
             case 1:
-                if (rdLength != 4) throw new InvalidDataException($"Invalid A length {rdLength}.");
+                if (rdLength != 4)
+                {
+                    display = string.Empty;
+                    structured = null;
+                    errorStatus = WireParseStatus.CorruptRData;
+                    errorMessage = $"Invalid A length {rdLength}.";
+                    return false;
+                }
                 var ipv4 = new IPAddress(rdata);
-                return (ipv4.ToString(), new AddressRecordData(ipv4));
+                display = ipv4.ToString();
+                structured = new AddressRecordData(ipv4);
+                break;
 
             case 28:
-                if (rdLength != 16) throw new InvalidDataException($"Invalid AAAA length {rdLength}.");
+                if (rdLength != 16)
+                {
+                    display = string.Empty;
+                    structured = null;
+                    errorStatus = WireParseStatus.CorruptRData;
+                    errorMessage = $"Invalid AAAA length {rdLength}.";
+                    return false;
+                }
                 var ipv6 = new IPAddress(rdata);
-                return (ipv6.ToString(), new AddressRecordData(ipv6));
+                display = ipv6.ToString();
+                structured = new AddressRecordData(ipv6);
+                break;
 
             case 2:
             case 3:
@@ -1010,34 +1348,75 @@ internal static partial class DnsWireProtocol
             case 39:
                 {
                     int pos = offset;
-                    string target = ReadDnsName(packet, ref pos, strictNoForwardPointers: false);
-                    if (pos != end) throw new InvalidDataException($"Invalid {DnsTypes.FormatRecordType(rrType)} RDATA.");
-                    return (target, new DomainTargetRecordData(target));
+                    if (!TryReadDnsName(packet, ref pos, strictNoForwardPointers: false, out string target, out errorStatus, out errorMessage))
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        return false;
+                    }
+                    if (pos != end)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = $"Invalid {DnsTypes.FormatRecordType(rrType)} RDATA.";
+                        return false;
+                    }
+                    display = target;
+                    structured = new DomainTargetRecordData(target);
+                    break;
                 }
 
             case 6:
                 {
                     int pos = offset;
-                    string mname = ReadDnsName(packet, ref pos, strictNoForwardPointers: false);
-                    string rname = ReadDnsName(packet, ref pos, strictNoForwardPointers: false);
-                    if (pos + 20 != end) throw new InvalidDataException("Invalid SOA RDATA.");
+                    if (!TryReadDnsName(packet, ref pos, strictNoForwardPointers: false, out string mname, out errorStatus, out errorMessage) ||
+                        !TryReadDnsName(packet, ref pos, strictNoForwardPointers: false, out string rname, out errorStatus, out errorMessage))
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        return false;
+                    }
+                    if (pos + 20 != end)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid SOA RDATA.";
+                        return false;
+                    }
                     uint serial = BinaryPrimitives.ReadUInt32BigEndian(packet.Slice(pos, 4));
                     uint refresh = BinaryPrimitives.ReadUInt32BigEndian(packet.Slice(pos + 4, 4));
                     uint retry = BinaryPrimitives.ReadUInt32BigEndian(packet.Slice(pos + 8, 4));
                     uint expire = BinaryPrimitives.ReadUInt32BigEndian(packet.Slice(pos + 12, 4));
                     uint minimum = BinaryPrimitives.ReadUInt32BigEndian(packet.Slice(pos + 16, 4));
-                    return ($"{mname} {rname} {serial} {refresh} {retry} {expire} {minimum}",
-                        new SoaRecordData(mname, rname, serial, refresh, retry, expire, minimum));
+                    display = $"{mname} {rname} {serial} {refresh} {retry} {expire} {minimum}";
+                    structured = new SoaRecordData(mname, rname, serial, refresh, retry, expire, minimum);
+                    break;
                 }
 
             case 14:
             case 17:
                 {
                     int pos = offset;
-                    string first = ReadDnsName(packet, ref pos, strictNoForwardPointers: false);
-                    string second = ReadDnsName(packet, ref pos, strictNoForwardPointers: false);
-                    if (pos != end) throw new InvalidDataException($"Invalid {DnsTypes.FormatRecordType(rrType)} RDATA.");
-                    return ($"{first} {second}", new TwoDomainRecordData(first, second));
+                    if (!TryReadDnsName(packet, ref pos, strictNoForwardPointers: false, out string first, out errorStatus, out errorMessage) ||
+                        !TryReadDnsName(packet, ref pos, strictNoForwardPointers: false, out string second, out errorStatus, out errorMessage))
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        return false;
+                    }
+                    if (pos != end)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = $"Invalid {DnsTypes.FormatRecordType(rrType)} RDATA.";
+                        return false;
+                    }
+                    display = $"{first} {second}";
+                    structured = new TwoDomainRecordData(first, second);
+                    break;
                 }
 
             case 15:
@@ -1045,12 +1424,33 @@ internal static partial class DnsWireProtocol
             case 21:
             case 36:
                 {
-                    if (rdLength < 3) throw new InvalidDataException($"Invalid {DnsTypes.FormatRecordType(rrType)} RDATA.");
+                    if (rdLength < 3)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = $"Invalid {DnsTypes.FormatRecordType(rrType)} RDATA.";
+                        return false;
+                    }
                     ushort pref = BinaryPrimitives.ReadUInt16BigEndian(rdata[0..2]);
                     int pos = offset + 2;
-                    string host = ReadDnsName(packet, ref pos, strictNoForwardPointers: false);
-                    if (pos != end) throw new InvalidDataException($"Invalid {DnsTypes.FormatRecordType(rrType)} RDATA.");
-                    return ($"{pref} {host}", new PrefDomainRecordData(pref, host));
+                    if (!TryReadDnsName(packet, ref pos, strictNoForwardPointers: false, out string host, out errorStatus, out errorMessage))
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        return false;
+                    }
+                    if (pos != end)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = $"Invalid {DnsTypes.FormatRecordType(rrType)} RDATA.";
+                        return false;
+                    }
+                    display = $"{pref} {host}";
+                    structured = new PrefDomainRecordData(pref, host);
+                    break;
                 }
 
             case 16:
@@ -1058,140 +1458,317 @@ internal static partial class DnsWireProtocol
                 {
                     var parts = new List<string>();
                     int pos = offset;
-                    while (pos < end) parts.Add($"\"{ReadCharacterString(packet, ref pos, end)}\"");
-                    return (parts.Count == 0 ? "\"\"" : string.Join(' ', parts), null);
+                    while (pos < end)
+                    {
+                        if (!TryReadCharacterString(packet, ref pos, end, out string text, out errorStatus, out errorMessage))
+                        {
+                            display = string.Empty;
+                            structured = null;
+                            return false;
+                        }
+                        parts.Add($"\"{text}\"");
+                    }
+                    display = parts.Count == 0 ? "\"\"" : string.Join(' ', parts);
+                    structured = null;
+                    break;
                 }
 
             case 33:
                 {
-                    if (rdLength < 7) throw new InvalidDataException("Invalid SRV RDATA.");
+                    if (rdLength < 7)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid SRV RDATA.";
+                        return false;
+                    }
                     ushort priority = BinaryPrimitives.ReadUInt16BigEndian(rdata[0..2]);
                     ushort weight = BinaryPrimitives.ReadUInt16BigEndian(rdata[2..4]);
                     ushort port = BinaryPrimitives.ReadUInt16BigEndian(rdata[4..6]);
                     int pos = offset + 6;
-                    string target = ReadDnsName(packet, ref pos, strictNoForwardPointers: false);
-                    if (pos != end) throw new InvalidDataException("Invalid SRV RDATA.");
-                    return ($"{priority} {weight} {port} {target}", new SrvRecordData(priority, weight, port, target));
+                    if (!TryReadDnsName(packet, ref pos, strictNoForwardPointers: false, out string target, out errorStatus, out errorMessage))
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        return false;
+                    }
+                    if (pos != end)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid SRV RDATA.";
+                        return false;
+                    }
+                    display = $"{priority} {weight} {port} {target}";
+                    structured = new SrvRecordData(priority, weight, port, target);
+                    break;
                 }
 
             case 35:
                 {
-                    if (rdLength < 8) throw new InvalidDataException("Invalid NAPTR RDATA.");
+                    if (rdLength < 8)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid NAPTR RDATA.";
+                        return false;
+                    }
                     ushort order = BinaryPrimitives.ReadUInt16BigEndian(rdata[0..2]);
                     ushort pref = BinaryPrimitives.ReadUInt16BigEndian(rdata[2..4]);
                     int pos = offset + 4;
-                    byte[] flags = ReadRawCharString(packet, ref pos, end);
-                    byte[] services = ReadRawCharString(packet, ref pos, end);
-                    byte[] regexp = ReadRawCharString(packet, ref pos, end);
-                    string replacement = ReadDnsName(packet, ref pos, strictNoForwardPointers: false);
-                    if (pos != end) throw new InvalidDataException("Invalid NAPTR RDATA.");
-                    return ($"{order} {pref} \"{Encoding.UTF8.GetString(flags)}\" \"{Encoding.UTF8.GetString(services)}\" \"{Encoding.UTF8.GetString(regexp)}\" {replacement}",
-                        new NaptrRecordData(order, pref, flags, services, regexp, replacement));
+                    if (!TryReadRawCharString(packet, ref pos, end, out byte[] flags, out errorStatus, out errorMessage) ||
+                        !TryReadRawCharString(packet, ref pos, end, out byte[] services, out errorStatus, out errorMessage) ||
+                        !TryReadRawCharString(packet, ref pos, end, out byte[] regexp, out errorStatus, out errorMessage) ||
+                        !TryReadDnsName(packet, ref pos, strictNoForwardPointers: false, out string replacement, out errorStatus, out errorMessage))
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        return false;
+                    }
+                    if (pos != end)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid NAPTR RDATA.";
+                        return false;
+                    }
+                    display = $"{order} {pref} \"{Encoding.UTF8.GetString(flags)}\" \"{Encoding.UTF8.GetString(services)}\" \"{Encoding.UTF8.GetString(regexp)}\" {replacement}";
+                    structured = new NaptrRecordData(order, pref, flags, services, regexp, replacement);
+                    break;
                 }
 
             case 46:
                 {
-                    if (rdLength < 19) throw new InvalidDataException("Invalid RRSIG RDATA.");
+                    if (rdLength < 19)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid RRSIG RDATA.";
+                        return false;
+                    }
                     byte[] header18 = rdata[0..18].ToArray();
                     ushort typeCovered = BinaryPrimitives.ReadUInt16BigEndian(header18.AsSpan(0, 2));
                     int pos = offset + 18;
-                    string signer = ReadDnsName(packet, ref pos, strictNoForwardPointers: false);
-                    if (pos > end) throw new InvalidDataException("Invalid RRSIG RDATA.");
+                    if (!TryReadDnsName(packet, ref pos, strictNoForwardPointers: false, out string signer, out errorStatus, out errorMessage))
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        return false;
+                    }
+                    if (pos > end)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid RRSIG RDATA.";
+                        return false;
+                    }
                     byte[] sigBytes = packet[pos..end].ToArray();
-                    return ($"{DnsTypes.FormatRecordType(typeCovered)} signer={signer} ({sigBytes.Length}B sig)",
-                        new RrsigRecordData(header18, signer, sigBytes));
+                    display = $"{DnsTypes.FormatRecordType(typeCovered)} signer={signer} ({sigBytes.Length}B sig)";
+                    structured = new RrsigRecordData(header18, signer, sigBytes);
+                    break;
                 }
 
             case 47:
                 {
                     int pos = offset;
-                    string nextDomain = ReadDnsName(packet, ref pos, strictNoForwardPointers: false);
-                    if (pos > end) throw new InvalidDataException("Invalid NSEC RDATA: NextDomain exceeds RDLENGTH.");
+                    if (!TryReadDnsName(packet, ref pos, strictNoForwardPointers: false, out string nextDomain, out errorStatus, out errorMessage))
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        return false;
+                    }
+                    if (pos > end)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid NSEC RDATA: NextDomain exceeds RDLENGTH.";
+                        return false;
+                    }
                     byte[] bitmaps = packet[pos..end].ToArray();
-                    string types = DecodeTypeBitMaps(bitmaps);
-                    return (string.IsNullOrEmpty(types) ? nextDomain : $"{nextDomain} {types}",
-                        new NsecRecordData(nextDomain, bitmaps));
+                    if (!TryDecodeTypeBitMaps(bitmaps, out string types, out errorStatus, out errorMessage))
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        return false;
+                    }
+                    display = string.IsNullOrEmpty(types) ? nextDomain : $"{nextDomain} {types}";
+                    structured = new NsecRecordData(nextDomain, bitmaps);
+                    break;
                 }
 
             case 43:
             case 59:
             case 32769:
                 {
-                    if (rdLength < 5) throw new InvalidDataException("Invalid DS/CDS/DLV RDATA.");
+                    if (rdLength < 5)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid DS/CDS/DLV RDATA.";
+                        return false;
+                    }
                     ushort keyTag = BinaryPrimitives.ReadUInt16BigEndian(rdata[0..2]);
                     byte alg = rdata[2];
                     byte digestType = rdata[3];
                     byte[] digest = rdata[4..].ToArray();
-                    return ($"{keyTag} {alg} {digestType} {Convert.ToHexString(digest)}",
-                        new DsRecordData(keyTag, alg, digestType, digest));
+                    display = $"{keyTag} {alg} {digestType} {Convert.ToHexString(digest)}";
+                    structured = new DsRecordData(keyTag, alg, digestType, digest);
+                    break;
                 }
 
             case 48:
             case 60:
                 {
-                    if (rdLength < 5) throw new InvalidDataException("Invalid DNSKEY RDATA.");
+                    if (rdLength < 5)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid DNSKEY RDATA.";
+                        return false;
+                    }
                     ushort keyFlags = BinaryPrimitives.ReadUInt16BigEndian(rdata[0..2]);
                     byte protocol = rdata[2];
                     byte alg = rdata[3];
                     byte[] pubKey = rdata[4..].ToArray();
                     ushort keyTag = DnssecCryptoVerifier.ComputeKeyTag(rdata);
-                    return ($"{keyFlags} {protocol} {alg} {Convert.ToBase64String(pubKey)}",
-                        new DnskeyRecordData(keyFlags, protocol, alg, pubKey, keyTag));
+                    display = $"{keyFlags} {protocol} {alg} {Convert.ToBase64String(pubKey)}";
+                    structured = new DnskeyRecordData(keyFlags, protocol, alg, pubKey, keyTag);
+                    break;
                 }
 
             case 50:
                 {
-                    if (rdLength < 6) throw new InvalidDataException("Invalid NSEC3 RDATA.");
+                    if (rdLength < 6)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid NSEC3 RDATA.";
+                        return false;
+                    }
                     byte hashAlg = rdata[0];
                     byte nsec3Flags = rdata[1];
                     ushort iterations = BinaryPrimitives.ReadUInt16BigEndian(rdata[2..4]);
                     byte saltLen = rdata[4];
                     int pos = 5 + saltLen;
-                    if (pos + 1 > rdLength) throw new InvalidDataException("Invalid NSEC3 salt.");
+                    if (pos + 1 > rdLength)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid NSEC3 salt.";
+                        return false;
+                    }
                     byte[] salt = rdata.Slice(5, saltLen).ToArray();
                     byte hashLen = rdata[pos++];
-                    if (pos + hashLen > rdLength) throw new InvalidDataException("Invalid NSEC3 hash.");
+                    if (pos + hashLen > rdLength)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid NSEC3 hash.";
+                        return false;
+                    }
                     byte[] nextHashBytes = rdata.Slice(pos, hashLen).ToArray();
                     string nextHash = ToBase32Hex(nextHashBytes);
                     pos += hashLen;
                     byte[] bitMaps = rdata[pos..].ToArray();
-                    string types = DecodeTypeBitMaps(bitMaps);
-                    return ($"{hashAlg} {nsec3Flags} {iterations} {nextHash} {types}",
-                        new Nsec3RecordData(hashAlg, nsec3Flags, iterations, salt, nextHashBytes, bitMaps));
+                    if (!TryDecodeTypeBitMaps(bitMaps, out string types, out errorStatus, out errorMessage))
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        return false;
+                    }
+                    display = $"{hashAlg} {nsec3Flags} {iterations} {nextHash} {types}";
+                    structured = new Nsec3RecordData(hashAlg, nsec3Flags, iterations, salt, nextHashBytes, bitMaps);
+                    break;
                 }
 
             case 64:
             case 65:
                 {
-                    if (rdLength < 3) throw new InvalidDataException("Invalid SVCB/HTTPS RDATA.");
+                    if (rdLength < 3)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid SVCB/HTTPS RDATA.";
+                        return false;
+                    }
                     ushort prio = BinaryPrimitives.ReadUInt16BigEndian(rdata[0..2]);
                     int pos = offset + 2;
-                    string target = ReadDnsName(packet, ref pos, strictNoForwardPointers: false);
-                    if (pos > end) throw new InvalidDataException("Invalid SVCB/HTTPS RDATA: TargetName exceeds RDLENGTH.");
+                    if (!TryReadDnsName(packet, ref pos, strictNoForwardPointers: false, out string target, out errorStatus, out errorMessage))
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        return false;
+                    }
+                    if (pos > end)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid SVCB/HTTPS RDATA: TargetName exceeds RDLENGTH.";
+                        return false;
+                    }
                     byte[] svcParams = packet[pos..end].ToArray();
-                    return ($"{prio} {target} ({svcParams.Length}B params)",
-                        new SvcbRecordData(prio, target, svcParams));
+                    display = $"{prio} {target} ({svcParams.Length}B params)";
+                    structured = new SvcbRecordData(prio, target, svcParams);
+                    break;
                 }
 
             case 257:
                 {
-                    if (rdLength < 2) throw new InvalidDataException("Invalid CAA RDATA.");
+                    if (rdLength < 2)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid CAA RDATA.";
+                        return false;
+                    }
                     byte tagLen = rdata[1];
-                    if (2 + tagLen > rdLength) throw new InvalidDataException("Invalid CAA tag.");
-                    return ($"{rdata[0]} {Encoding.ASCII.GetString(rdata.Slice(2, tagLen))} \"{Encoding.UTF8.GetString(rdata[(2 + tagLen)..])}\"", null);
+                    if (2 + tagLen > rdLength)
+                    {
+                        display = string.Empty;
+                        structured = null;
+                        errorStatus = WireParseStatus.CorruptRData;
+                        errorMessage = "Invalid CAA tag.";
+                        return false;
+                    }
+                    display = $"{rdata[0]} {Encoding.ASCII.GetString(rdata.Slice(2, tagLen))} \"{Encoding.UTF8.GetString(rdata[(2 + tagLen)..])}\"";
+                    structured = null;
+                    break;
                 }
 
             default:
-                return (rdata.Length == 0 ? "\\# 0" : $"\\# {rdata.Length} {Convert.ToHexString(rdata)}", null);
+                display = rdata.Length == 0 ? "\\# 0" : $"\\# {rdata.Length} {Convert.ToHexString(rdata)}";
+                structured = null;
+                break;
         }
+
+        errorStatus = WireParseStatus.Success;
+        errorMessage = null;
+        return true;
     }
 
     /// <summary>
-    /// Decodes RFC 4034/5155 NSEC/NSEC3 Type Bit Maps windows into space-delimited RR type mnemonics.
+    /// Attempts to decode RFC 4034/5155 NSEC/NSEC3 Type Bit Maps windows into space-delimited RR type mnemonics.
     /// </summary>
-    /// <param name="span">Raw bitmap window sequence bytes.</param>
-    /// <returns>Space-separated string of RR type names present in the bitmap.</returns>
-    private static string DecodeTypeBitMaps(ReadOnlySpan<byte> span)
+    private static bool TryDecodeTypeBitMaps(
+        ReadOnlySpan<byte> span,
+        out string typesText,
+        out WireParseStatus errorStatus,
+        out string? errorMessage)
     {
         var types = new List<string>();
         int pos = 0;
@@ -1199,13 +1776,22 @@ internal static partial class DnsWireProtocol
 
         while (pos < span.Length)
         {
-            if (pos + 2 > span.Length) throw new InvalidDataException("Truncated TypeBitMaps.");
+            if (pos + 2 > span.Length)
+            {
+                typesText = string.Empty;
+                errorStatus = WireParseStatus.CorruptRData;
+                errorMessage = "Truncated TypeBitMaps.";
+                return false;
+            }
             byte window = span[pos];
             byte mapLen = span[pos + 1];
             pos += 2;
             if (mapLen is 0 or > 32 || window <= prevWindow || pos + mapLen > span.Length)
             {
-                throw new InvalidDataException("Invalid TypeBitMaps.");
+                typesText = string.Empty;
+                errorStatus = WireParseStatus.CorruptRData;
+                errorMessage = "Invalid TypeBitMaps.";
+                return false;
             }
             prevWindow = window;
 
@@ -1223,42 +1809,67 @@ internal static partial class DnsWireProtocol
             }
             pos += mapLen;
         }
-        return string.Join(' ', types);
+
+        typesText = string.Join(' ', types);
+        errorStatus = WireParseStatus.Success;
+        errorMessage = null;
+        return true;
     }
 
-    /// <summary>
-    /// Reads one length-prefixed DNS character-string decoded as UTF-8.
-    /// </summary>
-    /// <param name="packet">Packet buffer span.</param>
-    /// <param name="pos">Cursor position advanced past the character-string.</param>
-    /// <param name="end">Exclusive end bound of the enclosing RDATA.</param>
-    /// <returns>Decoded string text.</returns>
-    private static string ReadCharacterString(ReadOnlySpan<byte> packet, ref int pos, int end) =>
-        Encoding.UTF8.GetString(ReadRawCharString(packet, ref pos, end));
-
-    /// <summary>
-    /// Reads one raw length-prefixed DNS character-string octet array within <paramref name="end"/> bounds.
-    /// </summary>
-    /// <param name="packet">Packet buffer span.</param>
-    /// <param name="pos">Cursor position advanced past the character-string.</param>
-    /// <param name="end">Exclusive end bound of the enclosing RDATA.</param>
-    /// <returns>Raw character-string payload bytes without the leading length octet.</returns>
-    private static byte[] ReadRawCharString(ReadOnlySpan<byte> packet, ref int pos, int end)
+    /// <summary>Attempts to read one length-prefixed DNS character-string decoded as UTF-8.</summary>
+    private static bool TryReadCharacterString(
+        ReadOnlySpan<byte> packet,
+        ref int pos,
+        int end,
+        out string text,
+        out WireParseStatus errorStatus,
+        out string? errorMessage)
     {
-        if (pos >= end) throw new InvalidDataException("Expected character-string length.");
+        if (!TryReadRawCharString(packet, ref pos, end, out byte[] raw, out errorStatus, out errorMessage))
+        {
+            text = string.Empty;
+            return false;
+        }
+
+        text = Encoding.UTF8.GetString(raw);
+        return true;
+    }
+
+    /// <summary>Attempts to read one raw length-prefixed DNS character-string octet array within <paramref name="end"/> bounds.</summary>
+    private static bool TryReadRawCharString(
+        ReadOnlySpan<byte> packet,
+        ref int pos,
+        int end,
+        out byte[] bytes,
+        out WireParseStatus errorStatus,
+        out string? errorMessage)
+    {
+        if (pos >= end)
+        {
+            bytes = Array.Empty<byte>();
+            errorStatus = WireParseStatus.CorruptRData;
+            errorMessage = "Expected character-string length.";
+            return false;
+        }
         byte len = packet[pos++];
-        if (pos + len > end) throw new InvalidDataException("Character-string exceeds RDATA.");
-        byte[] bytes = packet.Slice(pos, len).ToArray();
+        if (pos + len > end)
+        {
+            bytes = Array.Empty<byte>();
+            errorStatus = WireParseStatus.CorruptRData;
+            errorMessage = "Character-string exceeds RDATA.";
+            return false;
+        }
+        bytes = packet.Slice(pos, len).ToArray();
         pos += len;
-        return bytes;
+        errorStatus = WireParseStatus.Success;
+        errorMessage = null;
+        return true;
     }
 
     /// <summary>
     /// Escapes raw wire label bytes into unambiguous RFC 4343 presentation text, escaping spaces (<c>0x20</c>),
     /// control bytes, dots, and backslashes so <c>Trim()</c> cannot strip label whitespace.
     /// </summary>
-    /// <param name="labelBytes">Raw octets of a single DNS wire label.</param>
-    /// <returns>Presentation-escaped label string.</returns>
     private static string EscapeDnsLabel(ReadOnlySpan<byte> labelBytes)
     {
         var sb = new StringBuilder(labelBytes.Length);
@@ -1271,11 +1882,7 @@ internal static partial class DnsWireProtocol
         return sb.ToString();
     }
 
-    /// <summary>
-    /// Formats printable ASCII bytes verbatim or falls back to prefixed uppercase hex for binary bytes.
-    /// </summary>
-    /// <param name="data">Option payload bytes (e.g., NSID).</param>
-    /// <returns>Formatted ASCII or <c>0xHEX</c> string.</returns>
+    /// <summary>Formats printable ASCII bytes verbatim or falls back to prefixed uppercase hex for binary bytes.</summary>
     private static string FormatAsciiOrHex(ReadOnlySpan<byte> data)
     {
         foreach (byte b in data)
@@ -1285,11 +1892,7 @@ internal static partial class DnsWireProtocol
         return Encoding.ASCII.GetString(data);
     }
 
-    /// <summary>
-    /// Encodes binary hash bytes using RFC 4648 §7 Base32Hex encoding without padding for NSEC3 display.
-    /// </summary>
-    /// <param name="data">Raw salt or hash digest bytes.</param>
-    /// <returns>Uppercase Base32Hex string.</returns>
+    /// <summary>Encodes binary hash bytes using RFC 4648 §7 Base32Hex encoding without padding for NSEC3 display.</summary>
     private static string ToBase32Hex(ReadOnlySpan<byte> data)
     {
         if (data.IsEmpty) return string.Empty;
@@ -1309,6 +1912,13 @@ internal static partial class DnsWireProtocol
         return sb.ToString();
     }
 
+    private enum WriteRrOutcome
+    {
+        Written,
+        Overflow,
+        InvalidData
+    }
+
     /// <summary>
     /// Stateful DNS wire serializer supporting RFC 1035 domain name compression and transactional
     /// checkpoint rollback for atomic RRSet packing.
@@ -1322,21 +1932,13 @@ internal static partial class DnsWireProtocol
         /// <summary>Gets the current written packet byte count.</summary>
         public int Length => (int)_stream.Position;
 
-        /// <summary>
-        /// Snapshot of stream position and compression dictionary cardinality enabling atomic RRSet rollback.
-        /// </summary>
-        /// <param name="StreamPos">Saved stream write cursor position.</param>
-        /// <param name="CompressionKeyCount">Count of compression suffixes registered before the checkpoint.</param>
+        /// <summary>Snapshot of stream position and compression dictionary cardinality enabling atomic RRSet rollback.</summary>
         public readonly record struct WriterCheckpoint(long StreamPos, int CompressionKeyCount);
 
         /// <summary>Captures a rollback checkpoint at the current stream position.</summary>
-        /// <returns>Immutable <see cref="WriterCheckpoint"/> snapshot.</returns>
         public WriterCheckpoint CreateCheckpoint() => new(_stream.Position, _compressionKeyOrder.Count);
 
-        /// <summary>
-        /// Rewinds stream position and removes any compression pointer offsets registered after <paramref name="checkpoint"/>.
-        /// </summary>
-        /// <param name="checkpoint">Previously captured checkpoint state.</param>
+        /// <summary>Rewinds stream position and removes any compression pointer offsets registered after <paramref name="checkpoint"/>.</summary>
         public void RollbackTo(WriterCheckpoint checkpoint)
         {
             _stream.Position = checkpoint.StreamPos;
@@ -1350,18 +1952,15 @@ internal static partial class DnsWireProtocol
         }
 
         /// <summary>Writes <paramref name="count"/> zero bytes (used to reserve the 12-byte DNS header).</summary>
-        /// <param name="count">Number of zero octets to append.</param>
         public void WriteZeros(int count)
         {
             for (int i = 0; i < count; i++) _stream.WriteByte(0);
         }
 
         /// <summary>Appends a single octet to the packet stream.</summary>
-        /// <param name="b">Byte value to write.</param>
         public void WriteByte(byte b) => _stream.WriteByte(b);
 
         /// <summary>Writes an unsigned 16-bit integer in big-endian network byte order.</summary>
-        /// <param name="value">16-bit unsigned integer.</param>
         public void WriteUInt16(ushort value)
         {
             Span<byte> buf = stackalloc byte[2];
@@ -1370,7 +1969,6 @@ internal static partial class DnsWireProtocol
         }
 
         /// <summary>Writes an unsigned 32-bit integer in big-endian network byte order.</summary>
-        /// <param name="value">32-bit unsigned integer.</param>
         public void WriteUInt32(uint value)
         {
             Span<byte> buf = stackalloc byte[4];
@@ -1379,31 +1977,30 @@ internal static partial class DnsWireProtocol
         }
 
         /// <summary>Writes raw payload bytes verbatim to the packet stream.</summary>
-        /// <param name="bytes">Read-only byte span to append.</param>
         public void WriteBytes(ReadOnlySpan<byte> bytes) => _stream.Write(bytes);
 
-        /// <summary>Writes a domain name allowing RFC 1035 compression pointers.</summary>
-        /// <param name="domainName">Domain name to serialize.</param>
-        public void WriteDomainNameCompressed(string domainName) =>
-            WriteDomainNameInternal(domainName, allowCompression: true);
+        /// <summary>Attempts to write a domain name allowing RFC 1035 compression pointers.</summary>
+        public bool TryWriteDomainNameCompressed(string domainName) =>
+            TryWriteDomainNameInternal(domainName, allowCompression: true);
 
-        /// <summary>Writes a domain name without emitting compression pointers (per RFC 3597 / 4034 / 9460).</summary>
-        /// <param name="domainName">Domain name to serialize verbatim.</param>
-        public void WriteDomainNameUncompressed(string domainName) =>
-            WriteDomainNameInternal(domainName, allowCompression: false);
+        /// <summary>Attempts to write a domain name without emitting compression pointers (per RFC 3597 / 4034 / 9460).</summary>
+        public bool TryWriteDomainNameUncompressed(string domainName) =>
+            TryWriteDomainNameInternal(domainName, allowCompression: false);
 
         /// <summary>
-        /// Encodes domain labels incrementally, emitting 2-byte compression pointers when suffixes match earlier offsets &lt; 16384.
+        /// Attempts to encode domain labels incrementally, emitting 2-byte compression pointers when suffixes match earlier offsets &lt; 16384.
         /// </summary>
-        /// <param name="domainName">Domain name string.</param>
-        /// <param name="allowCompression"><see langword="true"/> to permit compression pointers.</param>
-        private void WriteDomainNameInternal(string domainName, bool allowCompression)
+        private bool TryWriteDomainNameInternal(string domainName, bool allowCompression)
         {
-            byte[][] labels = DnsNameUtil.ParseWireLabels(domainName);
+            if (!DnsNameUtil.TryParseWireLabels(domainName, out byte[][] labels, out _))
+            {
+                return false;
+            }
+
             if (labels.Length == 0)
             {
                 _stream.WriteByte(0x00);
-                return;
+                return true;
             }
 
             for (int i = 0; i < labels.Length; i++)
@@ -1412,7 +2009,7 @@ internal static partial class DnsWireProtocol
                 if (allowCompression && _compressionOffsets.TryGetValue(suffixKey, out ushort existingOffset))
                 {
                     WriteUInt16((ushort)(0xC000 | existingOffset));
-                    return;
+                    return true;
                 }
 
                 long pos = _stream.Position;
@@ -1428,20 +2025,22 @@ internal static partial class DnsWireProtocol
             }
 
             _stream.WriteByte(0x00);
+            return true;
         }
 
         /// <summary>
         /// Attempts to append a resource record while keeping total packet length within <paramref name="maxLength"/>,
-        /// rolling back cleanly if the record overflows.
+        /// rolling back cleanly if the record overflows or contains an unencodable domain name.
         /// </summary>
-        /// <param name="rr">Resource record to serialize.</param>
-        /// <param name="maxLength">Maximum allowable wire stream length in bytes.</param>
-        /// <returns><see langword="true"/> if the record fit and was committed; <see langword="false"/> if rolled back.</returns>
-        public bool TryWriteResourceRecord(DnsResourceRecord rr, int maxLength)
+        public WriteRrOutcome TryWriteResourceRecord(DnsResourceRecord rr, int maxLength)
         {
             WriterCheckpoint checkpoint = CreateCheckpoint();
 
-            WriteDomainNameCompressed(rr.Name);
+            if (!TryWriteDomainNameCompressed(rr.Name))
+            {
+                RollbackTo(checkpoint);
+                return WriteRrOutcome.InvalidData;
+            }
             WriteUInt16(rr.Type);
             WriteUInt16(rr.RawClass);
             WriteUInt32(rr.Ttl);
@@ -1451,82 +2050,51 @@ internal static partial class DnsWireProtocol
             long rdataStart = _stream.Position;
 
             // Dispatch RDATA serialization using strict RFC 3597 / 4034 / 9460 compression eligibility rules.
-            switch (rr.ParsedData)
+            bool encodedOk = rr.ParsedData switch
             {
-                case DomainTargetRecordData d when rr.Type is 2 or 3 or 4 or 5 or 7 or 8 or 9 or 12:
-                    WriteDomainNameCompressed(d.TargetDomain);
-                    break;
+                DomainTargetRecordData d when rr.Type is 2 or 3 or 4 or 5 or 7 or 8 or 9 or 12 =>
+                    TryWriteDomainNameCompressed(d.TargetDomain),
 
-                case DomainTargetRecordData d:
-                    WriteDomainNameUncompressed(d.TargetDomain);
-                    break;
+                DomainTargetRecordData d =>
+                    TryWriteDomainNameUncompressed(d.TargetDomain),
 
-                case TwoDomainRecordData td when rr.Type == 14:
-                    WriteDomainNameCompressed(td.First);
-                    WriteDomainNameCompressed(td.Second);
-                    break;
+                TwoDomainRecordData td when rr.Type == 14 =>
+                    TryWriteDomainNameCompressed(td.First) && TryWriteDomainNameCompressed(td.Second),
 
-                case TwoDomainRecordData td:
-                    WriteDomainNameUncompressed(td.First);
-                    WriteDomainNameUncompressed(td.Second);
-                    break;
+                TwoDomainRecordData td =>
+                    TryWriteDomainNameUncompressed(td.First) && TryWriteDomainNameUncompressed(td.Second),
 
-                case PrefDomainRecordData pd when rr.Type == 15:
-                    WriteUInt16(pd.Preference);
-                    WriteDomainNameCompressed(pd.TargetDomain);
-                    break;
+                PrefDomainRecordData pd when rr.Type == 15 =>
+                    WriteUInt16AndName(pd.Preference, pd.TargetDomain, compressed: true),
 
-                case PrefDomainRecordData pd:
-                    WriteUInt16(pd.Preference);
-                    WriteDomainNameUncompressed(pd.TargetDomain);
-                    break;
+                PrefDomainRecordData pd =>
+                    WriteUInt16AndName(pd.Preference, pd.TargetDomain, compressed: false),
 
-                case SoaRecordData soa:
-                    WriteDomainNameCompressed(soa.MName);
-                    WriteDomainNameCompressed(soa.RName);
-                    WriteUInt32(soa.Serial);
-                    WriteUInt32(soa.Refresh);
-                    WriteUInt32(soa.Retry);
-                    WriteUInt32(soa.Expire);
-                    WriteUInt32(soa.Minimum);
-                    break;
+                SoaRecordData soa =>
+                    WriteSoa(soa),
 
-                case SrvRecordData srv:
-                    WriteUInt16(srv.Priority);
-                    WriteUInt16(srv.Weight);
-                    WriteUInt16(srv.Port);
-                    WriteDomainNameUncompressed(srv.Target);
-                    break;
+                SrvRecordData srv =>
+                    WriteSrv(srv),
 
-                case NaptrRecordData naptr:
-                    WriteUInt16(naptr.Order);
-                    WriteUInt16(naptr.Preference);
-                    WriteCharString(naptr.Flags);
-                    WriteCharString(naptr.Services);
-                    WriteCharString(naptr.Regexp);
-                    WriteDomainNameUncompressed(naptr.Replacement);
-                    break;
+                NaptrRecordData naptr =>
+                    WriteNaptr(naptr),
 
-                case RrsigRecordData rrsig:
-                    WriteBytes(rrsig.Header18);
-                    WriteDomainNameUncompressed(rrsig.Signer);
-                    WriteBytes(rrsig.Signature);
-                    break;
+                RrsigRecordData rrsig =>
+                    WriteRrsig(rrsig),
 
-                case NsecRecordData nsec:
-                    WriteDomainNameUncompressed(nsec.NextDomain);
-                    WriteBytes(nsec.TypeBitMaps);
-                    break;
+                NsecRecordData nsec =>
+                    WriteNsec(nsec),
 
-                case SvcbRecordData svcb:
-                    WriteUInt16(svcb.Priority);
-                    WriteDomainNameUncompressed(svcb.Target);
-                    WriteBytes(svcb.SvcParams);
-                    break;
+                SvcbRecordData svcb =>
+                    WriteSvcb(svcb),
 
-                default:
-                    WriteBytes(rr.RawRData);
-                    break;
+                _ => WriteRawRData(rr.RawRData)
+            };
+
+            if (!encodedOk)
+            {
+                RollbackTo(checkpoint);
+                return WriteRrOutcome.InvalidData;
             }
 
             // Roll back cleanly if total size or RDLENGTH bounds were exceeded.
@@ -1534,7 +2102,7 @@ internal static partial class DnsWireProtocol
             if (endPos > maxLength || (endPos - rdataStart) > ushort.MaxValue)
             {
                 RollbackTo(checkpoint);
-                return false;
+                return WriteRrOutcome.Overflow;
             }
 
             // Backfill actual RDLENGTH at rdLenPos and restore end cursor.
@@ -1542,11 +2110,86 @@ internal static partial class DnsWireProtocol
             _stream.Position = rdLenPos;
             WriteUInt16(rdLen);
             _stream.Position = endPos;
+            return WriteRrOutcome.Written;
+        }
+
+        private bool WriteUInt16AndName(ushort value, string name, bool compressed)
+        {
+            WriteUInt16(value);
+            return compressed ? TryWriteDomainNameCompressed(name) : TryWriteDomainNameUncompressed(name);
+        }
+
+        private bool WriteSoa(SoaRecordData soa)
+        {
+            if (!TryWriteDomainNameCompressed(soa.MName) || !TryWriteDomainNameCompressed(soa.RName))
+            {
+                return false;
+            }
+            WriteUInt32(soa.Serial);
+            WriteUInt32(soa.Refresh);
+            WriteUInt32(soa.Retry);
+            WriteUInt32(soa.Expire);
+            WriteUInt32(soa.Minimum);
+            return true;
+        }
+
+        private bool WriteSrv(SrvRecordData srv)
+        {
+            WriteUInt16(srv.Priority);
+            WriteUInt16(srv.Weight);
+            WriteUInt16(srv.Port);
+            return TryWriteDomainNameUncompressed(srv.Target);
+        }
+
+        private bool WriteNaptr(NaptrRecordData naptr)
+        {
+            WriteUInt16(naptr.Order);
+            WriteUInt16(naptr.Preference);
+            WriteCharString(naptr.Flags);
+            WriteCharString(naptr.Services);
+            WriteCharString(naptr.Regexp);
+            return TryWriteDomainNameUncompressed(naptr.Replacement);
+        }
+
+        private bool WriteRrsig(RrsigRecordData rrsig)
+        {
+            WriteBytes(rrsig.Header18);
+            if (!TryWriteDomainNameUncompressed(rrsig.Signer))
+            {
+                return false;
+            }
+            WriteBytes(rrsig.Signature);
+            return true;
+        }
+
+        private bool WriteNsec(NsecRecordData nsec)
+        {
+            if (!TryWriteDomainNameUncompressed(nsec.NextDomain))
+            {
+                return false;
+            }
+            WriteBytes(nsec.TypeBitMaps);
+            return true;
+        }
+
+        private bool WriteSvcb(SvcbRecordData svcb)
+        {
+            WriteUInt16(svcb.Priority);
+            if (!TryWriteDomainNameUncompressed(svcb.Target))
+            {
+                return false;
+            }
+            WriteBytes(svcb.SvcParams);
+            return true;
+        }
+
+        private bool WriteRawRData(byte[] rawRData)
+        {
+            WriteBytes(rawRData);
             return true;
         }
 
         /// <summary>Writes a 1-byte length prefix followed by raw character-string bytes.</summary>
-        /// <param name="bytes">Character-string bytes (0..255 bytes).</param>
         private void WriteCharString(byte[] bytes)
         {
             _stream.WriteByte((byte)bytes.Length);
@@ -1554,13 +2197,6 @@ internal static partial class DnsWireProtocol
         }
 
         /// <summary>Materializes the packet byte array and stamps the 12-byte big-endian DNS header.</summary>
-        /// <param name="id">DNS transaction ID.</param>
-        /// <param name="flags">Encoded 16-bit header flags/opcode/rcode word.</param>
-        /// <param name="qd">Question count.</param>
-        /// <param name="an">Answer RR count.</param>
-        /// <param name="ns">Authority RR count.</param>
-        /// <param name="ar">Additional RR count.</param>
-        /// <returns>Complete serialized DNS wire packet.</returns>
         public byte[] ToPacketWithHeader(ushort id, ushort flags, ushort qd, ushort an, ushort ns, ushort ar)
         {
             byte[] packet = _stream.ToArray();

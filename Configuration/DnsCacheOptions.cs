@@ -4,16 +4,19 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Configuration;
 
 /// <summary>
 /// Configuration options governing positive/negative DNS record caching, priority domain promotion,
-/// channel-backed zone scraping, background scrubbing intervals, and LRU capacity ceilings.
+/// 75%/10-minute proactive prefetching, rate-limited channel-backed zone scraping, failure requeuing/deferral,
+/// background scrubbing intervals, and LRU capacity ceilings.
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Purpose:</b> Consolidates all cache sizing, TTL ceiling, negative fallback, priority refresh,
-/// and domain scraping parameters under the nested <c>DnsServer:Cache</c> configuration section.
+/// <b>Purpose:</b> Consolidates all cache sizing, TTL ceiling, negative fallback, priority refetch,
+/// and throttled domain scraping parameters under the nested <c>DnsServer:Cache</c> configuration section.
 /// </para>
 /// <para>
 /// <b>Contract:</b> <see cref="MaxRecordCacheEntries"/> enforces a minimum floor of <c>5,000</c> entries (default <c>20,000</c>);
-/// <see cref="FallbackNegativeTtlSeconds"/> caches non-referral SOA-less negative answers when greater than <c>0</c>.
+/// priority domain prefetching triggers at <see cref="PriorityRefetchTtlPercentElapsed"/>% of TTL elapsed or
+/// <see cref="PriorityRefetchMaxLeadTimeSeconds"/>s prior to expiry (whichever occurs first, or strictly percentage-based
+/// when total TTL is shorter than <see cref="PriorityRefetchMaxLeadTimeSeconds"/>s).
 /// </para>
 /// </remarks>
 internal sealed class DnsCacheOptions
@@ -33,13 +36,28 @@ internal sealed class DnsCacheOptions
         "CDS", "CDNSKEY", "SMIMEA", "OPENPGPKEY", "CERT", "NSEC3PARAM", "CSYNC", "ZONEMD"
     };
 
+    /// <summary>
+    /// Maximum number of background domain-scrape queries dispatched per upstream endpoint per minute
+    /// (<c>0</c> disables scrape rate-limiting). Never throttles normal client queries.
+    /// </summary>
+    public int MaxScrapeRequestsPerUpstreamPerMinute { get; set; } = 120;
+
+    /// <summary>Consecutive full-scrape failures before a priority domain is deferred by <see cref="ScrapeFailureDeferralDuration"/>.</summary>
+    public int MaxConsecutiveScrapeFailures { get; set; } = 10;
+
+    /// <summary>Delay applied before re-queuing a priority domain after <see cref="MaxConsecutiveScrapeFailures"/> consecutive scrape failures (default 10 minutes).</summary>
+    public TimeSpan ScrapeFailureDeferralDuration { get; set; } = TimeSpan.FromMinutes(10);
+
     /// <summary>Lifetime request count threshold above which a requested domain enters the Priority Domain List and triggers background scraping.</summary>
     public int PriorityDomainRequestThreshold { get; set; } = 10;
 
-    /// <summary>TTL remaining window in seconds triggering proactive background refresh for priority-listed domains.</summary>
-    public int PriorityRefreshLeadTimeSeconds { get; set; } = 60;
+    /// <summary>Percentage of a priority record's TTL that must elapse before proactive background refresh triggers (<c>1..99</c>, default <c>75</c>).</summary>
+    public int PriorityRefetchTtlPercentElapsed { get; set; } = 75;
 
-    /// <summary>Cadence in seconds at which the background cache scrubber evicts expired entries and refreshes expiring priority domains.</summary>
+    /// <summary>Maximum lead-time window in seconds before expiration triggering priority refresh when TTL meets or exceeds this duration (default <c>600</c>s = 10 minutes).</summary>
+    public int PriorityRefetchMaxLeadTimeSeconds { get; set; } = 600;
+
+    /// <summary>Cadence in seconds at which the background cache scrubber evicts expired entries, checks deferred scrapes, and refreshes expiring priority domains.</summary>
     public int ScrubberIntervalSeconds { get; set; } = 10;
 
     /// <summary>Cadence in seconds at which unconditional cache summary stats are logged (default <c>60</c>s = 1 minute).</summary>

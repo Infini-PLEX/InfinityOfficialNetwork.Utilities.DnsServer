@@ -23,7 +23,7 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Hosting;
 /// <para>
 /// <b>Contract:</b> Emits periodic aggregate telemetry when <see cref="DnsLoggingOptions.TelemetryIntervalSeconds"/>
 /// is positive and <see cref="DnsLoggingOptions.Verbose"/> (or <see cref="LogLevel.Debug"/>) is active,
-/// and unconditionally emits per-upstream-server health tickers (<see cref="UpstreamEndpointStats"/>) every 60 seconds
+/// and unconditionally emits per-upstream-server health tickers (<see cref="Models.UpstreamEndpointStats"/>) every 60 seconds
 /// at <see cref="LogLevel.Information"/>.
 /// </para>
 /// </remarks>
@@ -38,7 +38,7 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
     /// <summary>
     /// Initializes a new <see cref="DnsServerTelemetryService"/> bound to cache, TCP pool, resolver, options, and logger dependencies.
     /// </summary>
-    /// <param name="pool">Upstream TCP-only connection pool supplying active worker snapshots.</param>
+    /// <param name="pool">Upstream persistent TCP connection pool supplying active worker snapshots.</param>
     /// <param name="cache">DNS record and delegation cache supplying occupancy counters.</param>
     /// <param name="resolver">Recursive resolver reporting currently backed-off upstream endpoints and per-server health tickers.</param>
     /// <param name="options">Configured server options controlling telemetry cadence and verbosity.</param>
@@ -132,14 +132,17 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
                     lastUpstreamStatsTicks = nowTicks;
 
                     IReadOnlyList<Models.UpstreamEndpointStats> endpointStats = _resolver.GetUpstreamEndpointStatsSnapshot();
-                    foreach (Models.UpstreamEndpointStats epStat in endpointStats)
+                    if (endpointStats.Count > 0)
                     {
-                        Log_UpstreamServerStats(
-                            epStat.EndPoint,
-                            epStat.SuccessfulRequests,
-                            epStat.FailedRequests,
-                            epStat.TotalRequests,
-                            epStat.SuccessRate);
+                        string summary = string.Join(
+                            "; ",
+                            endpointStats.Select(ep =>
+                                $"{ep.EndPoint}={ep.SuccessfulRequests}/{ep.TotalRequests} ({ep.SuccessRate:0.#}%) [fail={ep.FailedRequests}]"));
+                        Log_UpstreamServersStatsSummary(endpointStats.Count, summary);
+                    }
+                    else
+                    {
+                        Log_UpstreamServersStatsEmpty();
                     }
                 }
             }
@@ -159,21 +162,19 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
         Message = "Telemetry service active (IntervalSeconds={IntervalSeconds}, Verbose={Verbose}).")]
     private partial void Log_TelemetryServiceActive(int intervalSeconds, bool verbose);
 
-    /// <summary>Logs per-upstream-server cumulative request success and failure statistics every minute.</summary>
-    /// <param name="endPoint">Remote upstream IP endpoint.</param>
-    /// <param name="successCount">Cumulative valid response count.</param>
-    /// <param name="failureCount">Cumulative transport timeout, drop, or rejection count.</param>
-    /// <param name="totalCount">Total attributed requests for this upstream server.</param>
-    /// <param name="successRatePct">Success percentage across attributed requests.</param>
+    /// <summary>Logs combined per-upstream-server request health metrics in one single line every minute.</summary>
+    /// <param name="serverCount">Number of upstream endpoints reported.</param>
+    /// <param name="summary">Formatted semicolon-delimited success/total/rate/failure counters for each endpoint.</param>
     [LoggerMessage(
         Level = LogLevel.Information,
-        Message = "Upstream Stats: Server={EndPoint}, Success={SuccessCount}, Failed={FailureCount}, Total={TotalCount}, SuccessRate={SuccessRatePct:0.#}%")]
-    private partial void Log_UpstreamServerStats(
-        System.Net.IPEndPoint endPoint,
-        long successCount,
-        long failureCount,
-        long totalCount,
-        double successRatePct);
+        Message = "Upstream Stats ({ServerCount} servers): {Summary}")]
+    private partial void Log_UpstreamServersStatsSummary(int serverCount, string summary);
+
+    /// <summary>Logs that no upstream queries have been recorded yet during the 1-minute upstream stats interval.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "Upstream Stats (0 servers): No upstream server requests recorded yet.")]
+    private partial void Log_UpstreamServersStatsEmpty();
 
     /// <summary>Logs aggregate server cache, worker pool, and endpoint backoff metrics.</summary>
     /// <param name="mode">Active DNS resolution mode.</param>

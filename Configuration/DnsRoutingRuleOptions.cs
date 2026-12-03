@@ -4,7 +4,7 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Configuration;
 
 /// <summary>
 /// Configuration entry defining a conditional DNS routing override directing matching forward domain subtrees
-/// or reverse DNS (<c>.in-addr.arpa</c> / <c>.ip6.arpa</c> / IPv4-or-IPv6 CIDR) queries to dedicated TCP upstream servers.
+/// or reverse DNS (<c>.in-addr.arpa</c> / <c>.ip6.arpa</c> / IPv4-or-IPv6 CIDR) queries to dedicated upstream DNS servers.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -14,7 +14,7 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Configuration;
 /// <para>
 /// <b>Contract:</b> <see cref="Zone"/> must be a valid DNS domain name (or reverse <c>.in-addr.arpa</c>/<c>.ip6.arpa</c> suffix)
 /// or an IPv4/IPv6 CIDR prefix or single IP address. All <see cref="Nameservers"/> entries must be valid <c>IP</c> or
-/// <c>IP:Port</c> strings contacted strictly over pooled TCP connections.
+/// <c>IP:Port</c> strings queried using the server's configured upstream transports.
 /// </para>
 /// </remarks>
 internal sealed class DnsRoutingRuleOptions
@@ -25,7 +25,7 @@ internal sealed class DnsRoutingRuleOptions
     /// </summary>
     public string Zone { get; set; } = string.Empty;
 
-    /// <summary>List of dedicated upstream DNS server endpoints (<c>IP</c> or <c>IP:Port</c>) contacted exclusively over TCP.</summary>
+    /// <summary>List of dedicated upstream DNS server endpoints (<c>IP</c> or <c>IP:Port</c>).</summary>
     public List<string> Nameservers { get; set; } = new();
 
     /// <summary>

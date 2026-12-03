@@ -6,21 +6,22 @@ using InfinityOfficialNetwork.Utilities.DnsServer.Models;
 namespace InfinityOfficialNetwork.Utilities.DnsServer.Transport;
 
 /// <summary>
-/// TCP-only upstream transport connection pool managing cached persistent TCP connections
-/// across predefined, root, TLD, and authoritative nameserver endpoints.
+/// Upstream persistent TCP connection pool managing strictly one active OS TCP socket
+/// and dedicated <see cref="TcpServerWorker"/> per remote <see cref="IPEndPoint"/>.
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Contract:</b> All upstream DNS exchanges strictly use TCP (RFC 1035 §4.2.2 / RFC 7766); UDP is never used upstream.
-/// Maintains one active OS TCP socket per remote <see cref="IPEndPoint"/>, supports EDNS0 RFC 6891 §6.2.2 fallback,
-/// reconnect retries on broken idle sockets, and keeps connections alive via socket + RFC 8490 DSO / dummy DNS queries.
+/// <b>Contract:</b> Provides persistent pooled DNS-over-TCP fallback and RFC 7766 TCP transport with
+/// transparent EDNS0 RFC 6891 §6.2.2 fallback, non-throwing <see cref="UpstreamExchangeResult"/> error reporting,
+/// reconnect retries on broken idle sockets, and adaptive keep-alive probing coordinated with
+/// <see cref="Resolution.UpstreamServerHealthManager"/>.
 /// </para>
 /// </remarks>
 internal interface IDnsTcpConnectionPool : IAsyncDisposable
 {
     /// <summary>
     /// Sends a DNS query over a cached or newly opened TCP connection to <paramref name="endPoint"/>
-    /// with transparent EDNS0 fallback and single-reconnect retry.
+    /// with transparent EDNS0 fallback and single-reconnect retry, returning structured transport errors without throwing.
     /// </summary>
     /// <param name="endPoint">Target upstream nameserver IP address and TCP port.</param>
     /// <param name="spec">Target DNS question (<c>QNAME</c>, <c>QTYPE</c>, <c>QCLASS</c>).</param>
@@ -28,10 +29,10 @@ internal interface IDnsTcpConnectionPool : IAsyncDisposable
     /// <param name="useEdns">Whether to advertise EDNS0 + RFC 7828 empty keepalive in the upstream query.</param>
     /// <param name="dnssecOk">Whether to set the EDNS0 <c>DO=1</c> flag.</param>
     /// <param name="queryTimeout">Total budget across retry attempts for this query exchange.</param>
-    /// <param name="cancellationToken">Caller cancellation token (e.g., per-client budget, hedge cancellation, or shutdown).</param>
+    /// <param name="cancellationToken">Caller cancellation token (e.g., per-client budget, race cancellation, or shutdown).</param>
     /// <param name="checkingDisabled">Whether to set the DNS header Checking Disabled (<c>CD=1</c>) bit upstream.</param>
-    /// <returns>Parsed <see cref="DnsQueryResult"/> from the upstream server.</returns>
-    Task<DnsQueryResult> QueryEndPointAsync(
+    /// <returns>Structured <see cref="UpstreamExchangeResult"/> containing either <see cref="DnsQueryResult"/> or fault details.</returns>
+    Task<UpstreamExchangeResult> QueryEndPointAsync(
         IPEndPoint endPoint,
         DnsQuerySpec spec,
         bool recursionDesired,
