@@ -1,0 +1,763 @@
+2026-12-02 09:56:46.928 info: InfinityOfficialNetwork.Utilities.DnsServer.Program[1323483919]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      Starting DnsServer on UDP 127.0.0.1:53 and TCP 127.0.0.1:53 (ResolutionMode=RecursiveFromRoots, Upstream=IANA-Root-Hints, RoutingRules=1, UpstreamTransport=TCP-Only, Hedging=True/450ms, Dnssec=True, MaximizeNamespace=True, PriorityThreshold=1, ScrubberInterval=10s, CacheStatsInterval=60s, MaxCacheEntries=20000, FallbackNegTtl=30s, KeepAliveDso=True, DummyKeepAlive=True/20000ms [. NS], Verbose=False, RequestLogging=True, MinimalResponses=False, SpecialUseLocalDomains=True, AllowPrivateNs=False, AllowLoopbackNs=False, TestMode=False, TestTimeout=none, LogFile=none, BuildMode=RELEASE)
+2026-12-02 09:56:46.999 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[571670284]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsServerHost.Start Service=DnsServerHost BindIp=127.0.0.1 UdpPort=53 TcpPort=53
+      Binding UDP and TCP DNS server listeners...
+2026-12-02 09:56:47.010 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[27883685]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsServerHost.Start Service=DnsServerHost BindIp=127.0.0.1 UdpPort=53 TcpPort=53
+      UDP DNS listener bound successfully on 127.0.0.1:53.
+2026-12-02 09:56:47.011 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[1839502731]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsServerHost.Start Service=DnsServerHost BindIp=127.0.0.1 UdpPort=53 TcpPort=53
+      TCP DNS listener bound successfully on 127.0.0.1:53 (backlog=512).
+2026-12-02 09:56:47.012 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[1466630254]
+      => ScopeType=Internal InternalScope=Program.Main Service=Program
+      => ScopeType=Internal InternalScope=DnsServerHost.Start Service=DnsServerHost BindIp=127.0.0.1 UdpPort=53 TcpPort=53
+      DNS UDP and TCP accept loops started.
+2026-12-02 09:56:51.831 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=1 Transport=UDP ClientEndPoint=127.0.0.1:60298
+      => DnsTxId=0x000E Opcode=0 QName=bing.com.INFINITYOFFICIAL.NET QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60298 TxId=0x000E Opcode=0 Name=bing.com.INFINITYOFFICIAL.NET Type=A Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:56:51.906 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=1 Transport=UDP ClientEndPoint=127.0.0.1:60298
+      => DnsTxId=0x000E Opcode=0 QName=bing.com.INFINITYOFFICIAL.NET QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60298 TxId=0x000E bing.com.INFINITYOFFICIAL.NET A => NXDOMAIN (AD=False, Dnssec=Indeterminate, TC=False, AN=0, NS=1, AR=0, WireBytes=106, FromCache=False, Coalesced=False, UpstreamTcpQueries=1, FinalServer=10.0.0.2:53, ElapsedMs=78)
+2026-12-02 09:56:51.907 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=2 Transport=UDP ClientEndPoint=127.0.0.1:60299
+      => DnsTxId=0x000F Opcode=0 QName=bing.com.INFINITYOFFICIAL.NET QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60299 TxId=0x000F Opcode=0 Name=bing.com.INFINITYOFFICIAL.NET Type=AAAA Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:56:51.917 info: InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache[980494790]
+      => ScopeType=Request RequestId=2 Transport=UDP ClientEndPoint=127.0.0.1:60299
+      => DnsTxId=0x000F Opcode=0 QName=bing.com.INFINITYOFFICIAL.NET QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      => ResolutionId=2 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com.INFINITYOFFICIAL.NET ResolveType=AAAA
+      Promoted domain 'bing.com.infinityofficial.net' to Priority Domain List (LifetimeRequests=2, Threshold=1).
+2026-12-02 09:56:51.919 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=2 Transport=UDP ClientEndPoint=127.0.0.1:60299
+      => DnsTxId=0x000F Opcode=0 QName=bing.com.INFINITYOFFICIAL.NET QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60299 TxId=0x000F bing.com.INFINITYOFFICIAL.NET AAAA => NXDOMAIN (AD=False, Dnssec=Indeterminate, TC=False, AN=0, NS=1, AR=0, WireBytes=106, FromCache=True, Coalesced=False, UpstreamTcpQueries=0, FinalServer=local, ElapsedMs=16)
+2026-12-02 09:56:51.920 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=3 Transport=UDP ClientEndPoint=127.0.0.1:60300
+      => DnsTxId=0x0010 Opcode=0 QName=bing.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60300 TxId=0x0010 Opcode=0 Name=bing.com Type=A Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:56:52.149 info: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[2118952487]
+      => ScopeType=Request RequestId=3 Transport=UDP ClientEndPoint=127.0.0.1:60300
+      => DnsTxId=0x0010 Opcode=0 QName=bing.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      => ResolutionId=3 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=A
+      Validated IANA Root Zone DNSKEY trust chain (3 keys, TTL=86400s).
+2026-12-02 09:56:52.238 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=3 Transport=UDP ClientEndPoint=127.0.0.1:60300
+      => DnsTxId=0x0010 Opcode=0 QName=bing.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60300 TxId=0x0010 bing.com A => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=2, NS=0, AR=0, WireBytes=58, FromCache=False, Coalesced=False, UpstreamTcpQueries=3, FinalServer=13.107.236.204:53, ElapsedMs=312)
+2026-12-02 09:56:52.240 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=4 Transport=UDP ClientEndPoint=127.0.0.1:60301
+      => DnsTxId=0x0011 Opcode=0 QName=bing.com QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60301 TxId=0x0011 Opcode=0 Name=bing.com Type=AAAA Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:56:52.240 info: InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache[980494790]
+      => ScopeType=Request RequestId=4 Transport=UDP ClientEndPoint=127.0.0.1:60301
+      => DnsTxId=0x0011 Opcode=0 QName=bing.com QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      => ResolutionId=4 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=AAAA
+      Promoted domain 'bing.com' to Priority Domain List (LifetimeRequests=2, Threshold=1).
+2026-12-02 09:56:52.260 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=4 Transport=UDP ClientEndPoint=127.0.0.1:60301
+      => DnsTxId=0x0011 Opcode=0 QName=bing.com QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60301 TxId=0x0011 bing.com AAAA => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=2, NS=0, AR=2, WireBytes=114, FromCache=False, Coalesced=False, UpstreamTcpQueries=1, FinalServer=13.107.236.204:53, ElapsedMs=31)
+2026-12-02 09:56:52.379 info: InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker[619015870]
+      => ScopeType=Internal InternalScope=TcpServerWorker.Reader UpstreamWorker=13.107.236.204:53
+      Upstream TCP reader loop for 13.107.236.204:53 failed while 4 queries were in flight (IOException): Unable to read data from the transport connection: An existing connection was forcibly closed by the remote host..
+2026-12-02 09:56:52.573 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=bing.com ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=5 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=SCRAPE
+      Marking nameserver 13.107.236.204:53 unreachable for 45s due to ConnectionBrokenException: Upstream 13.107.236.204:53 closed TCP connection (EOF).
+2026-12-02 09:56:52.573 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=bing.com ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=5 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=SCRAPE
+      Marking nameserver 13.107.236.204:53 unreachable for 45s due to ConnectionBrokenException: Upstream 13.107.236.204:53 closed TCP connection (EOF).
+2026-12-02 09:56:52.573 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=bing.com ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=5 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=SCRAPE
+      Marking nameserver 13.107.236.204:53 unreachable for 45s due to ConnectionBrokenException: Upstream 13.107.236.204:53 closed TCP connection (EOF).
+2026-12-02 09:56:52.679 info: InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker[285953450]
+      => ScopeType=Internal InternalScope=TcpServerWorker UpstreamWorker=[2603:1061:0:700::cc]:53
+      => ResolutionId=5 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=SCRAPE
+      Failed to open upstream TCP socket to [2603:1061:0:700::cc]:53 (SocketException): A socket operation was attempted to an unreachable network.
+2026-12-02 09:56:52.766 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=bing.com ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=5 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=SCRAPE
+      Marking nameserver [2603:1061:0:700::cc]:53 unreachable for 45s due to SocketException: A socket operation was attempted to an unreachable network.
+2026-12-02 09:56:52.779 info: InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker[285953450]
+      => ScopeType=Internal InternalScope=TcpServerWorker UpstreamWorker=[2603:1061:0:700::cc]:53
+      => ResolutionId=5 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=SCRAPE
+      Failed to open upstream TCP socket to [2603:1061:0:700::cc]:53 (SocketException): A socket operation was attempted to an unreachable network.
+2026-12-02 09:56:52.906 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=bing.com ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=5 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=SCRAPE
+      Marking nameserver [2603:1061:0:700::cc]:53 unreachable for 45s due to SocketException: A socket operation was attempted to an unreachable network.
+2026-12-02 09:56:52.942 info: InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker[285953450]
+      => ScopeType=Internal InternalScope=TcpServerWorker UpstreamWorker=[2603:1061:0:700::cc]:53
+      => ResolutionId=5 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=SCRAPE
+      Failed to open upstream TCP socket to [2603:1061:0:700::cc]:53 (SocketException): A socket operation was attempted to an unreachable network.
+2026-12-02 09:56:53.017 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=bing.com ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=5 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=SCRAPE
+      Marking nameserver [2603:1061:0:700::cc]:53 unreachable for 45s due to SocketException: A socket operation was attempted to an unreachable network.
+2026-12-02 09:56:53.044 info: InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker[285953450]
+      => ScopeType=Internal InternalScope=TcpServerWorker UpstreamWorker=[2603:1061:0:700::cc]:53
+      => ResolutionId=5 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=SCRAPE
+      Failed to open upstream TCP socket to [2603:1061:0:700::cc]:53 (SocketException): A socket operation was attempted to an unreachable network.
+2026-12-02 09:56:53.077 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=bing.com ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=5 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=SCRAPE
+      Marking nameserver [2603:1061:0:700::cc]:53 unreachable for 45s due to SocketException: A socket operation was attempted to an unreachable network.
+2026-12-02 09:56:53.078 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1322501849]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=bing.com ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=5 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=SCRAPE
+      All 2 initial endpoints failed for zone 'bing.com'; resolving remaining glueless NS hostnames...
+2026-12-02 09:56:53.078 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1322501849]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=bing.com ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=5 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=SCRAPE
+      All 2 initial endpoints failed for zone 'bing.com'; resolving remaining glueless NS hostnames...
+2026-12-02 09:56:53.078 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1322501849]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=bing.com ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=5 ResolutionMode=RecursiveFromRoots ResolveTarget=bing.com ResolveType=SCRAPE
+      All 2 initial endpoints failed for zone 'bing.com'; resolving remaining glueless NS hostnames...
+2026-12-02 09:56:59.313 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=5 Transport=UDP ClientEndPoint=127.0.0.1:53901
+      => DnsTxId=0x1D86 Opcode=0 QName=github.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:53901 TxId=0x1D86 Opcode=0 Name=github.com Type=A Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:56:59.351 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=6 Transport=UDP ClientEndPoint=127.0.0.1:53901
+      => DnsTxId=0x1D86 Opcode=0 QName=github.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:53901 TxId=0x1D86 Opcode=0 Name=github.com Type=A Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:56:59.352 info: InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache[980494790]
+      => ScopeType=Request RequestId=6 Transport=UDP ClientEndPoint=127.0.0.1:53901
+      => DnsTxId=0x1D86 Opcode=0 QName=github.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      => ResolutionId=7 ResolutionMode=RecursiveFromRoots ResolveTarget=github.com ResolveType=A
+      Promoted domain 'github.com' to Priority Domain List (LifetimeRequests=2, Threshold=1).
+2026-12-02 09:56:59.415 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=5 Transport=UDP ClientEndPoint=127.0.0.1:53901
+      => DnsTxId=0x1D86 Opcode=0 QName=github.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:53901 TxId=0x1D86 github.com A => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=1, NS=8, AR=0, WireBytes=267, FromCache=False, Coalesced=False, UpstreamTcpQueries=2, FinalServer=205.251.193.165:53, ElapsedMs=110)
+2026-12-02 09:56:59.416 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=6 Transport=UDP ClientEndPoint=127.0.0.1:53901
+      => DnsTxId=0x1D86 Opcode=0 QName=github.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:53901 TxId=0x1D86 github.com A => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=1, NS=8, AR=0, WireBytes=267, FromCache=False, Coalesced=True, UpstreamTcpQueries=0, FinalServer=local, ElapsedMs=78)
+2026-12-02 09:57:02.258 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=7 Transport=UDP ClientEndPoint=127.0.0.1:60302
+      => DnsTxId=0x0012 Opcode=0 QName=bing.com.INFINITYOFFICIAL.NET QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60302 TxId=0x0012 Opcode=0 Name=bing.com.INFINITYOFFICIAL.NET Type=A Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:02.258 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=7 Transport=UDP ClientEndPoint=127.0.0.1:60302
+      => DnsTxId=0x0012 Opcode=0 QName=bing.com.INFINITYOFFICIAL.NET QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60302 TxId=0x0012 bing.com.INFINITYOFFICIAL.NET A => NXDOMAIN (AD=False, Dnssec=Indeterminate, TC=False, AN=0, NS=1, AR=0, WireBytes=106, FromCache=True, Coalesced=False, UpstreamTcpQueries=0, FinalServer=local, ElapsedMs=0)
+2026-12-02 09:57:02.259 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=8 Transport=UDP ClientEndPoint=127.0.0.1:60303
+      => DnsTxId=0x0013 Opcode=0 QName=bing.com.INFINITYOFFICIAL.NET QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60303 TxId=0x0013 Opcode=0 Name=bing.com.INFINITYOFFICIAL.NET Type=AAAA Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:02.259 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=8 Transport=UDP ClientEndPoint=127.0.0.1:60303
+      => DnsTxId=0x0013 Opcode=0 QName=bing.com.INFINITYOFFICIAL.NET QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60303 TxId=0x0013 bing.com.INFINITYOFFICIAL.NET AAAA => NXDOMAIN (AD=False, Dnssec=Indeterminate, TC=False, AN=0, NS=1, AR=0, WireBytes=106, FromCache=True, Coalesced=False, UpstreamTcpQueries=0, FinalServer=local, ElapsedMs=0)
+2026-12-02 09:57:02.259 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=9 Transport=UDP ClientEndPoint=127.0.0.1:60304
+      => DnsTxId=0x0014 Opcode=0 QName=bing.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60304 TxId=0x0014 Opcode=0 Name=bing.com Type=A Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:02.260 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=9 Transport=UDP ClientEndPoint=127.0.0.1:60304
+      => DnsTxId=0x0014 Opcode=0 QName=bing.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60304 TxId=0x0014 bing.com A => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=2, NS=8, AR=4, WireBytes=434, FromCache=True, Coalesced=False, UpstreamTcpQueries=0, FinalServer=local, ElapsedMs=0)
+2026-12-02 09:57:02.261 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=10 Transport=UDP ClientEndPoint=127.0.0.1:60305
+      => DnsTxId=0x0015 Opcode=0 QName=bing.com QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60305 TxId=0x0015 Opcode=0 Name=bing.com Type=AAAA Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:02.262 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=10 Transport=UDP ClientEndPoint=127.0.0.1:60305
+      => DnsTxId=0x0015 Opcode=0 QName=bing.com QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60305 TxId=0x0015 bing.com AAAA => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=2, NS=8, AR=4, WireBytes=434, FromCache=True, Coalesced=False, UpstreamTcpQueries=0, FinalServer=local, ElapsedMs=0)
+2026-12-02 09:57:05.522 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=11 Transport=UDP ClientEndPoint=127.0.0.1:60306
+      => DnsTxId=0x0016 Opcode=0 QName=www.bing.com.INFINITYOFFICIAL.NET QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60306 TxId=0x0016 Opcode=0 Name=www.bing.com.INFINITYOFFICIAL.NET Type=A Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:05.525 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=11 Transport=UDP ClientEndPoint=127.0.0.1:60306
+      => DnsTxId=0x0016 Opcode=0 QName=www.bing.com.INFINITYOFFICIAL.NET QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60306 TxId=0x0016 www.bing.com.INFINITYOFFICIAL.NET A => NXDOMAIN (AD=False, Dnssec=Indeterminate, TC=False, AN=0, NS=1, AR=0, WireBytes=110, FromCache=False, Coalesced=False, UpstreamTcpQueries=1, FinalServer=10.0.0.2:53, ElapsedMs=16)
+2026-12-02 09:57:05.526 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=12 Transport=UDP ClientEndPoint=127.0.0.1:60307
+      => DnsTxId=0x0017 Opcode=0 QName=www.bing.com.INFINITYOFFICIAL.NET QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60307 TxId=0x0017 Opcode=0 Name=www.bing.com.INFINITYOFFICIAL.NET Type=AAAA Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:05.526 info: InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache[980494790]
+      => ScopeType=Request RequestId=12 Transport=UDP ClientEndPoint=127.0.0.1:60307
+      => DnsTxId=0x0017 Opcode=0 QName=www.bing.com.INFINITYOFFICIAL.NET QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      => ResolutionId=14 ResolutionMode=RecursiveFromRoots ResolveTarget=www.bing.com.INFINITYOFFICIAL.NET ResolveType=AAAA
+      Promoted domain 'www.bing.com.infinityofficial.net' to Priority Domain List (LifetimeRequests=2, Threshold=1).
+2026-12-02 09:57:05.526 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=12 Transport=UDP ClientEndPoint=127.0.0.1:60307
+      => DnsTxId=0x0017 Opcode=0 QName=www.bing.com.INFINITYOFFICIAL.NET QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60307 TxId=0x0017 www.bing.com.INFINITYOFFICIAL.NET AAAA => NXDOMAIN (AD=False, Dnssec=Indeterminate, TC=False, AN=0, NS=1, AR=0, WireBytes=110, FromCache=True, Coalesced=False, UpstreamTcpQueries=0, FinalServer=local, ElapsedMs=0)
+2026-12-02 09:57:05.526 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=13 Transport=UDP ClientEndPoint=127.0.0.1:60308
+      => DnsTxId=0x0018 Opcode=0 QName=www.bing.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60308 TxId=0x0018 Opcode=0 Name=www.bing.com Type=A Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:06.079 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=13 Transport=UDP ClientEndPoint=127.0.0.1:60308
+      => DnsTxId=0x0018 Opcode=0 QName=www.bing.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60308 TxId=0x0018 www.bing.com A => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=12, NS=0, AR=0, WireBytes=295, FromCache=False, Coalesced=False, UpstreamTcpQueries=8, FinalServer=23.33.25.6:53, ElapsedMs=547)
+2026-12-02 09:57:06.080 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=14 Transport=UDP ClientEndPoint=127.0.0.1:60309
+      => DnsTxId=0x0019 Opcode=0 QName=www.bing.com QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60309 TxId=0x0019 Opcode=0 Name=www.bing.com Type=AAAA Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:06.080 info: InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache[980494790]
+      => ScopeType=Request RequestId=14 Transport=UDP ClientEndPoint=127.0.0.1:60309
+      => DnsTxId=0x0019 Opcode=0 QName=www.bing.com QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      => ResolutionId=16 ResolutionMode=RecursiveFromRoots ResolveTarget=www.bing.com ResolveType=AAAA
+      Promoted domain 'www.bing.com' to Priority Domain List (LifetimeRequests=2, Threshold=1).
+2026-12-02 09:57:06.097 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=14 Transport=UDP ClientEndPoint=127.0.0.1:60309
+      => DnsTxId=0x0019 Opcode=0 QName=www.bing.com QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60309 TxId=0x0019 www.bing.com AAAA => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=8, NS=0, AR=0, WireBytes=291, FromCache=False, Coalesced=False, UpstreamTcpQueries=1, FinalServer=23.33.25.6:53, ElapsedMs=16)
+2026-12-02 09:57:11.890 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=15 Transport=UDP ClientEndPoint=127.0.0.1:60310
+      => DnsTxId=0x001A Opcode=0 QName=www-www.bing.com.trafficmanager.net.INFINITYOFFICIAL.NET QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60310 TxId=0x001A Opcode=0 Name=www-www.bing.com.trafficmanager.net.INFINITYOFFICIAL.NET Type=A Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:11.892 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=15 Transport=UDP ClientEndPoint=127.0.0.1:60310
+      => DnsTxId=0x001A Opcode=0 QName=www-www.bing.com.trafficmanager.net.INFINITYOFFICIAL.NET QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60310 TxId=0x001A www-www.bing.com.trafficmanager.net.INFINITYOFFICIAL.NET A => NXDOMAIN (AD=False, Dnssec=Indeterminate, TC=False, AN=0, NS=1, AR=0, WireBytes=133, FromCache=False, Coalesced=False, UpstreamTcpQueries=1, FinalServer=10.0.0.2:53, ElapsedMs=0)
+2026-12-02 09:57:11.892 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=16 Transport=UDP ClientEndPoint=127.0.0.1:60311
+      => DnsTxId=0x001B Opcode=0 QName=www-www.bing.com.trafficmanager.net.INFINITYOFFICIAL.NET QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60311 TxId=0x001B Opcode=0 Name=www-www.bing.com.trafficmanager.net.INFINITYOFFICIAL.NET Type=AAAA Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:11.893 info: InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache[980494790]
+      => ScopeType=Request RequestId=16 Transport=UDP ClientEndPoint=127.0.0.1:60311
+      => DnsTxId=0x001B Opcode=0 QName=www-www.bing.com.trafficmanager.net.INFINITYOFFICIAL.NET QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      => ResolutionId=22 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net.INFINITYOFFICIAL.NET ResolveType=AAAA
+      Promoted domain 'www-www.bing.com.trafficmanager.net.infinityofficial.net' to Priority Domain List (LifetimeRequests=2, Threshold=1).
+2026-12-02 09:57:11.893 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=16 Transport=UDP ClientEndPoint=127.0.0.1:60311
+      => DnsTxId=0x001B Opcode=0 QName=www-www.bing.com.trafficmanager.net.INFINITYOFFICIAL.NET QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60311 TxId=0x001B www-www.bing.com.trafficmanager.net.INFINITYOFFICIAL.NET AAAA => NXDOMAIN (AD=False, Dnssec=Indeterminate, TC=False, AN=0, NS=1, AR=0, WireBytes=133, FromCache=True, Coalesced=False, UpstreamTcpQueries=0, FinalServer=local, ElapsedMs=0)
+2026-12-02 09:57:11.893 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=17 Transport=UDP ClientEndPoint=127.0.0.1:60312
+      => DnsTxId=0x001C Opcode=0 QName=www-www.bing.com.trafficmanager.net QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60312 TxId=0x001C Opcode=0 Name=www-www.bing.com.trafficmanager.net Type=A Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:11.893 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=17 Transport=UDP ClientEndPoint=127.0.0.1:60312
+      => DnsTxId=0x001C Opcode=0 QName=www-www.bing.com.trafficmanager.net QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60312 TxId=0x001C www-www.bing.com.trafficmanager.net A => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=11, NS=0, AR=0, WireBytes=269, FromCache=True, Coalesced=False, UpstreamTcpQueries=0, FinalServer=local, ElapsedMs=0)
+2026-12-02 09:57:11.894 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=18 Transport=UDP ClientEndPoint=127.0.0.1:60313
+      => DnsTxId=0x001D Opcode=0 QName=www-www.bing.com.trafficmanager.net QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60313 TxId=0x001D Opcode=0 Name=www-www.bing.com.trafficmanager.net Type=AAAA Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:11.894 info: InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache[980494790]
+      => ScopeType=Request RequestId=18 Transport=UDP ClientEndPoint=127.0.0.1:60313
+      => DnsTxId=0x001D Opcode=0 QName=www-www.bing.com.trafficmanager.net QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      => ResolutionId=24 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=AAAA
+      Promoted domain 'www-www.bing.com.trafficmanager.net' to Priority Domain List (LifetimeRequests=2, Threshold=1).
+2026-12-02 09:57:11.894 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=18 Transport=UDP ClientEndPoint=127.0.0.1:60313
+      => DnsTxId=0x001D Opcode=0 QName=www-www.bing.com.trafficmanager.net QType=AAAA QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60313 TxId=0x001D www-www.bing.com.trafficmanager.net AAAA => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=7, NS=0, AR=0, WireBytes=265, FromCache=True, Coalesced=False, UpstreamTcpQueries=0, FinalServer=local, ElapsedMs=0)
+2026-12-02 09:57:15.494 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=19 Transport=UDP ClientEndPoint=127.0.0.1:60314
+      => DnsTxId=0x001E Opcode=0 QName=4.156.200.23.in-addr.arpa QType=PTR QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60314 TxId=0x001E Opcode=0 Name=4.156.200.23.in-addr.arpa Type=PTR Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:15.601 fail: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[2037338266]
+      => ScopeType=Request RequestId=19 Transport=UDP ClientEndPoint=127.0.0.1:60314
+      => DnsTxId=0x001E Opcode=0 QName=4.156.200.23.in-addr.arpa QType=PTR QClass=IN RD=True AD=False CD=False DO=False
+      DNS Resolution Failed (Internal Error) -> returning SERVFAIL: UDP 127.0.0.1:60314 TxId=0x001E 4.156.200.23.in-addr.arpa PTR ElapsedMs=94 ErrorType=ObjectDisposedException Message=Cannot access a disposed object.
+Object name: 'DnsTcpConnectionPool'.
+      System.ObjectDisposedException: Cannot access a disposed object.
+Object name: 'DnsTcpConnectionPool'.
+   at InfinityOfficialNetwork.Utilities.DnsServer.Transport.DnsTcpConnectionPool.EnqueueToActiveOrReplacementWorker(IPEndPoint endPoint, TcpQueryWorkItem workItem) in S:\source\InfinityOfficialNetwork.Utilities.DnsServer\Transport\DnsTcpConnectionPool.cs:line 288
+   at InfinityOfficialNetwork.Utilities.DnsServer.Transport.DnsTcpConnectionPool.SendViaWorkerWithRetryAsync(IPEndPoint endPoint, DnsQuerySpec spec, Boolean recursionDesired, Boolean useEdns, Boolean dnssecOk, Boolean checkingDisabled, TimeSpan queryTimeout, CancellationToken cancellationToken) in S:\source\InfinityOfficialNetwork.Utilities.DnsServer\Transport\DnsTcpConnectionPool.cs:line 167
+   at InfinityOfficialNetwork.Utilities.DnsServer.Transport.DnsTcpConnectionPool.QueryEndPointAsync(IPEndPoint endPoint, DnsQuerySpec spec, Boolean recursionDesired, Boolean useEdns, Boolean dnssecOk, TimeSpan queryTimeout, CancellationToken cancellationToken, Boolean checkingDisabled) in S:\source\InfinityOfficialNetwork.Utilities.DnsServer\Transport\DnsTcpConnectionPool.cs:line 94
+   at InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.QueryOneEndpointAsync(IPEndPoint ep, String zoneCutLabel, DnsQuerySpec wireSpec, Boolean recursionDesired, Boolean useEdns, Boolean dnssecOk, Boolean checkingDisabled, TimeSpan perExchangeTimeout, Boolean isLastCandidate, Func`4 validateResponse, Action onSent, CancellationToken cancellationToken) in S:\source\InfinityOfficialNetwork.Utilities.DnsServer\Resolution\DnsRecursiveResolver.cs:line 2763
+   at InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.QueryCandidatesWithHedgingAsync(IReadOnlyList`1 candidates, String zoneCutLabel, DnsQuerySpec wireSpec, Boolean recursionDesired, Boolean useEdns, Boolean dnssecOk, Boolean checkingDisabled, TimeSpan perExchangeTimeout, Func`4 validateResponse, CancellationToken cancellationToken) in S:\source\InfinityOfficialNetwork.Utilities.DnsServer\Resolution\DnsRecursiveResolver.cs:line 2637
+   at InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.ExecuteIterativeLookupAsync(String qname, UInt16 qtype, UInt16 qclass, Int32 nsDepth, Boolean useEdns, Boolean dnssecOk, Boolean checkingDisabled, Boolean skipDnssecValidation, Boolean skipCacheStore, Boolean harvestSupplementary, TimeSpan perExchangeTimeout, HashSet`1 activeNsResolutions, CancellationToken cancellationToken) in S:\source\InfinityOfficialNetwork.Utilities.DnsServer\Resolution\DnsRecursiveResolver.cs:line 2093
+   at InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.RunCoalescedLookupAndCleanupAsync(SingleFlightKey sfKey, Boolean useEdns, TimeSpan perExchangeTimeout) in S:\source\InfinityOfficialNetwork.Utilities.DnsServer\Resolution\DnsRecursiveResolver.cs:line 1556
+   at InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.ResolveSingleStepCoalescedAsync(String qname, UInt16 qtype, UInt16 qclass, Int32 nsDepth, Boolean useEdns, Boolean dnssecOk, Boolean checkingDisabled, TimeSpan perExchangeTimeout, HashSet`1 activeNsResolutions, ResolutionMetrics metrics, CancellationToken callerToken) in S:\source\InfinityOfficialNetwork.Utilities.DnsServer\Resolution\DnsRecursiveResolver.cs:line 1469
+   at InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.ResolveWithChasingAsync(DnsQuerySpec initialSpec, Int32 nsDepth, Boolean useEdns, Boolean effectiveDnssecOk, Boolean clientDnssecOk, Boolean checkingDisabled, TimeSpan perExchangeTimeout, HashSet`1 activeNsResolutions, ResolutionMetrics metrics, CancellationToken cancellationToken) in S:\source\InfinityOfficialNetwork.Utilities.DnsServer\Resolution\DnsRecursiveResolver.cs:line 1029
+   at InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.ResolveAsync(DnsQuerySpec spec, Boolean useEdns, Boolean dnssecOk, TimeSpan perExchangeTimeout, TimeSpan totalBudget, CancellationToken cancellationToken, Boolean checkingDisabled) in S:\source\InfinityOfficialNetwork.Utilities.DnsServer\Resolution\DnsRecursiveResolver.cs:line 541
+   at InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost.ProcessQueryPacketAsync(Byte[] rawQuery, Boolean isTcp, EndPoint clientEndPoint, CancellationToken cancellationToken) in S:\source\InfinityOfficialNetwork.Utilities.DnsServer\Hosting\DnsServerHost.cs:line 1088
+2026-12-02 09:57:15.640 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[2058380446]
+      => ScopeType=Request RequestId=19 Transport=UDP ClientEndPoint=127.0.0.1:60314
+      => DnsTxId=0x001E Opcode=0 QName=4.156.200.23.in-addr.arpa QType=PTR QClass=IN RD=True AD=False CD=False DO=False
+      DNS Error Response: UDP 127.0.0.1:60314 TxId=0x001E => SERVFAIL (TC=False, WireBytes=43, ElapsedMs=140)
+2026-12-02 09:57:17.109 info: InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker[619015870]
+      => ScopeType=Internal InternalScope=TcpServerWorker.Reader UpstreamWorker=13.107.222.240:53
+      Upstream TCP reader loop for 13.107.222.240:53 failed while 3 queries were in flight (IOException): Unable to read data from the transport connection: An existing connection was forcibly closed by the remote host..
+2026-12-02 09:57:17.186 info: InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker[619015870]
+      => ScopeType=Internal InternalScope=TcpServerWorker.Reader UpstreamWorker=13.107.222.240:53
+      Upstream TCP reader loop for 13.107.222.240:53 failed while 3 queries were in flight (IOException): Unable to read data from the transport connection: An existing connection was forcibly closed by the remote host..
+2026-12-02 09:57:17.249 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=A
+      => ResolutionId=29 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=A
+      Marking nameserver 13.107.222.240:53 unreachable for 45s due to ConnectionBrokenException: TCP read from 13.107.222.240:53 failed.
+2026-12-02 09:57:17.260 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1322501849]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=A
+      => ResolutionId=29 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=A
+      All 1 initial endpoints failed for zone 'trafficmanager.net'; resolving remaining glueless NS hostnames...
+2026-12-02 09:57:17.265 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=AAAA
+      => ResolutionId=28 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=AAAA
+      Marking nameserver 13.107.222.240:53 unreachable for 45s due to ConnectionBrokenException: TCP read from 13.107.222.240:53 failed.
+2026-12-02 09:57:17.265 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=CNAME
+      => ResolutionId=27 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=CNAME
+      Marking nameserver 13.107.222.240:53 unreachable for 45s due to ConnectionBrokenException: TCP read from 13.107.222.240:53 failed.
+2026-12-02 09:57:17.265 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1322501849]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=AAAA
+      => ResolutionId=28 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=AAAA
+      All 1 initial endpoints failed for zone 'trafficmanager.net'; resolving remaining glueless NS hostnames...
+2026-12-02 09:57:17.265 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1322501849]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=CNAME
+      => ResolutionId=27 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=CNAME
+      All 1 initial endpoints failed for zone 'trafficmanager.net'; resolving remaining glueless NS hostnames...
+2026-12-02 09:57:17.314 info: InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker[619015870]
+      => ScopeType=Internal InternalScope=TcpServerWorker.Reader UpstreamWorker=208.84.5.4:53
+      Upstream TCP reader loop for 208.84.5.4:53 failed while 3 queries were in flight (IOException): Unable to read data from the transport connection: An existing connection was forcibly closed by the remote host..
+2026-12-02 09:57:17.388 info: InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker[619015870]
+      => ScopeType=Internal InternalScope=TcpServerWorker.Reader UpstreamWorker=208.84.5.4:53
+      Upstream TCP reader loop for 208.84.5.4:53 failed while 3 queries were in flight (IOException): Unable to read data from the transport connection: An existing connection was forcibly closed by the remote host..
+2026-12-02 09:57:17.445 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=A
+      => ResolutionId=29 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=A
+      Marking nameserver 208.84.5.4:53 unreachable for 45s due to ConnectionBrokenException: TCP read from 208.84.5.4:53 failed.
+2026-12-02 09:57:17.493 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=CNAME
+      => ResolutionId=27 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=CNAME
+      Marking nameserver 208.84.5.4:53 unreachable for 45s due to ConnectionBrokenException: TCP read from 208.84.5.4:53 failed.
+2026-12-02 09:57:17.493 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=AAAA
+      => ResolutionId=28 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=AAAA
+      Marking nameserver 208.84.5.4:53 unreachable for 45s due to ConnectionBrokenException: TCP read from 208.84.5.4:53 failed.
+2026-12-02 09:57:17.529 info: InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker[285953450]
+      => ScopeType=Internal InternalScope=TcpServerWorker UpstreamWorker=[2620:1ec:bda:700::4]:53
+      => ResolutionId=29 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=A
+      Failed to open upstream TCP socket to [2620:1ec:bda:700::4]:53 (SocketException): A socket operation was attempted to an unreachable network.
+2026-12-02 09:57:17.626 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=A
+      => ResolutionId=29 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=A
+      Marking nameserver [2620:1ec:bda:700::4]:53 unreachable for 45s due to SocketException: A socket operation was attempted to an unreachable network.
+2026-12-02 09:57:17.627 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1322501849]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=A
+      => ResolutionId=29 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=A
+      All 2 initial endpoints failed for zone 'edgedns-tm.info'; resolving remaining glueless NS hostnames...
+2026-12-02 09:57:17.643 info: InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker[285953450]
+      => ScopeType=Internal InternalScope=TcpServerWorker UpstreamWorker=[2620:1ec:bda:700::4]:53
+      => ResolutionId=27 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=CNAME
+      Failed to open upstream TCP socket to [2620:1ec:bda:700::4]:53 (SocketException): A socket operation was attempted to an unreachable network.
+2026-12-02 09:57:17.738 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=CNAME
+      => ResolutionId=27 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=CNAME
+      Marking nameserver [2620:1ec:bda:700::4]:53 unreachable for 45s due to SocketException: A socket operation was attempted to an unreachable network.
+2026-12-02 09:57:17.738 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1322501849]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=CNAME
+      => ResolutionId=27 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=CNAME
+      All 2 initial endpoints failed for zone 'edgedns-tm.info'; resolving remaining glueless NS hostnames...
+2026-12-02 09:57:17.759 info: InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker[285953450]
+      => ScopeType=Internal InternalScope=TcpServerWorker UpstreamWorker=[2620:1ec:bda:700::4]:53
+      => ResolutionId=28 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=AAAA
+      Failed to open upstream TCP socket to [2620:1ec:bda:700::4]:53 (SocketException): A socket operation was attempted to an unreachable network.
+2026-12-02 09:57:17.791 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=AAAA
+      => ResolutionId=28 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=AAAA
+      Marking nameserver [2620:1ec:bda:700::4]:53 unreachable for 45s due to SocketException: A socket operation was attempted to an unreachable network.
+2026-12-02 09:57:17.791 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1322501849]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=AAAA
+      => ResolutionId=28 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=AAAA
+      All 2 initial endpoints failed for zone 'edgedns-tm.info'; resolving remaining glueless NS hostnames...
+2026-12-02 09:57:18.659 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=20 Transport=UDP ClientEndPoint=127.0.0.1:60315
+      => DnsTxId=0x001F Opcode=0 QName=4.156.200.23.in-addr.arpa QType=PTR QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:60315 TxId=0x001F Opcode=0 Name=4.156.200.23.in-addr.arpa Type=PTR Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:18.659 info: InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache[980494790]
+      => ScopeType=Request RequestId=20 Transport=UDP ClientEndPoint=127.0.0.1:60315
+      => DnsTxId=0x001F Opcode=0 QName=4.156.200.23.in-addr.arpa QType=PTR QClass=IN RD=True AD=False CD=False DO=False
+      => ResolutionId=30 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=PTR
+      Promoted domain '4.156.200.23.in-addr.arpa' to Priority Domain List (LifetimeRequests=2, Threshold=1).
+2026-12-02 09:57:19.618 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.619 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, NSEC, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.636 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.636 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.636 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, A, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.636 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, SOA, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.652 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.652 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, AAAA, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.652 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.652 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, NS, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.667 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.667 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.667 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, MX, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.667 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, TXT, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.683 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.683 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, CNAME, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.700 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.700 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, SRV, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.716 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.716 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, HTTPS, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.731 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.731 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, CAA, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.748 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.748 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, SVCB, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.764 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.764 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, TLSA, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.780 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.780 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, SSHFP, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.795 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.795 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, URI, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.801 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.801 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, NAPTR, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.818 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.818 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, LOC, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.834 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.834 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, RP, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.850 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.850 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, AFSDB, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.862 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.862 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, HINFO, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.866 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.866 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, KX, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.882 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.882 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.882 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, RT, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.882 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, DNAME, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.899 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.899 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, SPF, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.915 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.915 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, DNSKEY, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.915 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.915 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, DS, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.930 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.930 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, CDS, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.946 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.946 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.946 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, SMIMEA, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.946 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, CDNSKEY, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.962 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.962 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, OPENPGPKEY, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.978 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.978 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.978 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, CERT, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.978 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, NSEC3PARAM, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:19.994 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:19.994 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, CSYNC, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:20.055 warn: InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator[576144023]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC negative validation failed (Bogus): invalid or missing RRSIG on SOA for 'in-addr.arpa'.
+2026-12-02 09:57:20.055 warn: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1797627372]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.DomainScrape ScrapeDomain=4.156.200.23.in-addr.arpa ScrapeQClass=IN DnssecOk=True
+      => ResolutionId=31 ResolutionMode=RecursiveFromRoots ResolveTarget=4.156.200.23.in-addr.arpa ResolveType=SCRAPE
+      DNSSEC validation returned Bogus for authoritative response (4.156.200.23.in-addr.arpa, ZONEMD, Zone='200.23.in-addr.arpa'); skipping cache store.
+2026-12-02 09:57:20.280 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=20 Transport=UDP ClientEndPoint=127.0.0.1:60315
+      => DnsTxId=0x001F Opcode=0 QName=4.156.200.23.in-addr.arpa QType=PTR QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:60315 TxId=0x001F 4.156.200.23.in-addr.arpa PTR => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=1, NS=0, AR=0, WireBytes=107, FromCache=False, Coalesced=False, UpstreamTcpQueries=4, FinalServer=96.7.50.32:53, ElapsedMs=1625)
+2026-12-02 09:57:26.354 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=21 Transport=UDP ClientEndPoint=127.0.0.1:64657
+      => DnsTxId=0xC2C2 Opcode=0 QName=firefox.settings.services.mozilla.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:64657 TxId=0xC2C2 Opcode=0 Name=firefox.settings.services.mozilla.com Type=A Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:26.387 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=22 Transport=UDP ClientEndPoint=127.0.0.1:64657
+      => DnsTxId=0xC2C2 Opcode=0 QName=firefox.settings.services.mozilla.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:64657 TxId=0xC2C2 Opcode=0 Name=firefox.settings.services.mozilla.com Type=A Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:26.387 info: InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache[980494790]
+      => ScopeType=Request RequestId=22 Transport=UDP ClientEndPoint=127.0.0.1:64657
+      => DnsTxId=0xC2C2 Opcode=0 QName=firefox.settings.services.mozilla.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      => ResolutionId=33 ResolutionMode=RecursiveFromRoots ResolveTarget=firefox.settings.services.mozilla.com ResolveType=A
+      Promoted domain 'firefox.settings.services.mozilla.com' to Priority Domain List (LifetimeRequests=2, Threshold=1).
+2026-12-02 09:57:26.957 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=21 Transport=UDP ClientEndPoint=127.0.0.1:64657
+      => DnsTxId=0xC2C2 Opcode=0 QName=firefox.settings.services.mozilla.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:64657 TxId=0xC2C2 firefox.settings.services.mozilla.com A => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=2, NS=4, AR=0, WireBytes=179, FromCache=False, Coalesced=False, UpstreamTcpQueries=6, FinalServer=104.156.80.32:53, ElapsedMs=594)
+2026-12-02 09:57:26.957 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=22 Transport=UDP ClientEndPoint=127.0.0.1:64657
+      => DnsTxId=0xC2C2 Opcode=0 QName=firefox.settings.services.mozilla.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:64657 TxId=0xC2C2 firefox.settings.services.mozilla.com A => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=2, NS=4, AR=0, WireBytes=179, FromCache=False, Coalesced=True, UpstreamTcpQueries=0, FinalServer=local, ElapsedMs=563)
+2026-12-02 09:57:26.959 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=23 Transport=UDP ClientEndPoint=127.0.0.1:55638
+      => DnsTxId=0x96DF Opcode=0 QName=mozilla.map.fastly.net QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:55638 TxId=0x96DF Opcode=0 Name=mozilla.map.fastly.net Type=A Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:26.959 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=23 Transport=UDP ClientEndPoint=127.0.0.1:55638
+      => DnsTxId=0x96DF Opcode=0 QName=mozilla.map.fastly.net QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:55638 TxId=0x96DF mozilla.map.fastly.net A => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=1, NS=4, AR=0, WireBytes=128, FromCache=True, Coalesced=False, UpstreamTcpQueries=0, FinalServer=local, ElapsedMs=0)
+2026-12-02 09:57:36.430 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=24 Transport=UDP ClientEndPoint=127.0.0.1:55638
+      => DnsTxId=0x00A1 Opcode=0 QName=push.services.mozilla.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:55638 TxId=0x00A1 Opcode=0 Name=push.services.mozilla.com Type=A Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:36.461 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[476211382]
+      => ScopeType=Request RequestId=25 Transport=UDP ClientEndPoint=127.0.0.1:55638
+      => DnsTxId=0x00A1 Opcode=0 QName=push.services.mozilla.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Request: UDP 127.0.0.1:55638 TxId=0x00A1 Opcode=0 Name=push.services.mozilla.com Type=A Class=IN RD=True AD=False CD=False EDNS=False DO=False (ClientUdpMax=512, EffectiveMax=512)
+2026-12-02 09:57:36.461 info: InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache[980494790]
+      => ScopeType=Request RequestId=25 Transport=UDP ClientEndPoint=127.0.0.1:55638
+      => DnsTxId=0x00A1 Opcode=0 QName=push.services.mozilla.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      => ResolutionId=41 ResolutionMode=RecursiveFromRoots ResolveTarget=push.services.mozilla.com ResolveType=A
+      Promoted domain 'push.services.mozilla.com' to Priority Domain List (LifetimeRequests=2, Threshold=1).
+2026-12-02 09:57:36.507 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=24 Transport=UDP ClientEndPoint=127.0.0.1:55638
+      => DnsTxId=0x00A1 Opcode=0 QName=push.services.mozilla.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:55638 TxId=0x00A1 push.services.mozilla.com A => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=1, NS=4, AR=0, WireBytes=196, FromCache=False, Coalesced=False, UpstreamTcpQueries=1, FinalServer=205.251.197.191:53, ElapsedMs=78)
+2026-12-02 09:57:36.507 info: InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost[562851674]
+      => ScopeType=Request RequestId=25 Transport=UDP ClientEndPoint=127.0.0.1:55638
+      => DnsTxId=0x00A1 Opcode=0 QName=push.services.mozilla.com QType=A QClass=IN RD=True AD=False CD=False DO=False
+      DNS Response: UDP 127.0.0.1:55638 TxId=0x00A1 push.services.mozilla.com A => NOERROR (AD=False, Dnssec=Insecure, TC=False, AN=1, NS=4, AR=0, WireBytes=196, FromCache=False, Coalesced=True, UpstreamTcpQueries=0, FinalServer=local, ElapsedMs=47)
+2026-12-02 09:57:37.260 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=A
+      => ResolutionId=45 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=A
+      Marking nameserver 13.107.206.240:53 unreachable for 45s due to ConnectionBrokenException: Upstream 13.107.206.240:53 closed TCP connection (EOF).
+2026-12-02 09:57:37.260 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=AAAA
+      => ResolutionId=43 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=AAAA
+      Marking nameserver 13.107.206.240:53 unreachable for 45s due to ConnectionBrokenException: Upstream 13.107.206.240:53 closed TCP connection (EOF).
+2026-12-02 09:57:37.434 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=A
+      => ResolutionId=45 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=A
+      Marking nameserver 13.107.222.240:53 unreachable for 45s due to ConnectionBrokenException: Upstream 13.107.222.240:53 closed TCP connection (EOF).
+2026-12-02 09:57:37.434 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=AAAA
+      => ResolutionId=43 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=AAAA
+      Marking nameserver 13.107.222.240:53 unreachable for 45s due to ConnectionBrokenException: Upstream 13.107.222.240:53 closed TCP connection (EOF).
+2026-12-02 09:57:37.434 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1322501849]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=AAAA
+      => ResolutionId=43 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=AAAA
+      All 2 initial endpoints failed for zone 'trafficmanager.net'; resolving remaining glueless NS hostnames...
+2026-12-02 09:57:37.434 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1322501849]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=A
+      => ResolutionId=45 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=A
+      All 2 initial endpoints failed for zone 'trafficmanager.net'; resolving remaining glueless NS hostnames...
+2026-12-02 09:57:37.614 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=A
+      => ResolutionId=45 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=A
+      Marking nameserver 13.107.236.9:53 unreachable for 45s due to ConnectionBrokenException: Upstream 13.107.236.9:53 closed TCP connection (EOF).
+2026-12-02 09:57:37.614 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=AAAA
+      => ResolutionId=43 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=AAAA
+      Marking nameserver 13.107.236.9:53 unreachable for 45s due to ConnectionBrokenException: Upstream 13.107.236.9:53 closed TCP connection (EOF).
+2026-12-02 09:57:37.647 info: InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker[285953450]
+      => ScopeType=Internal InternalScope=TcpServerWorker UpstreamWorker=[2603:1061:0:700::9]:53
+      => ResolutionId=45 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=A
+      Failed to open upstream TCP socket to [2603:1061:0:700::9]:53 (SocketException): A socket operation was attempted to an unreachable network.
+2026-12-02 09:57:37.686 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=A
+      => ResolutionId=45 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=A
+      Marking nameserver [2603:1061:0:700::9]:53 unreachable for 45s due to SocketException: A socket operation was attempted to an unreachable network.
+2026-12-02 09:57:37.687 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1322501849]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=A
+      => ResolutionId=45 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=A
+      All 2 initial endpoints failed for zone 'dns-tm.com'; resolving remaining glueless NS hostnames...
+2026-12-02 09:57:37.704 info: InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker[285953450]
+      => ScopeType=Internal InternalScope=TcpServerWorker UpstreamWorker=[2603:1061:0:700::9]:53
+      => ResolutionId=43 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=AAAA
+      Failed to open upstream TCP socket to [2603:1061:0:700::9]:53 (SocketException): A socket operation was attempted to an unreachable network.
+2026-12-02 09:57:37.732 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[148618466]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=AAAA
+      => ResolutionId=43 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=AAAA
+      Marking nameserver [2603:1061:0:700::9]:53 unreachable for 45s due to SocketException: A socket operation was attempted to an unreachable network.
+2026-12-02 09:57:37.732 info: InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver[1322501849]
+      => ScopeType=Internal InternalScope=DnsCacheScrubber.PriorityRefresh PriorityDomain=www-www.bing.com.trafficmanager.net PriorityQType=AAAA
+      => ResolutionId=43 ResolutionMode=RecursiveFromRoots ResolveTarget=www-www.bing.com.trafficmanager.net ResolveType=AAAA
+      All 2 initial endpoints failed for zone 'dns-tm.com'; resolving remaining glueless NS hostnames...

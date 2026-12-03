@@ -41,4 +41,15 @@ internal sealed class DnsResolutionOptions
 
     /// <summary>Enables local authoritative RFC 6761/7686 responses for <c>localhost</c>, <c>invalid</c>, and <c>onion</c>.</summary>
     public bool EnableSpecialUseLocalDomains { get; set; } = true;
+
+    /// <summary>
+    /// Enables upstream UDP transport before falling back to TCP.
+    /// When <see langword="true"/>, queries upstreams over UDP first with a 500ms fallback to TCP.
+    /// If UDP returns <c>TC=1</c> (truncated), falls back to TCP immediately. If a UDP response arrives after TCP
+    /// has started opening, the UDP response is used immediately while keeping the TCP connection opening in the background.
+    /// </summary>
+    public bool EnableUpstreamUdp { get; set; } = true;
+
+    /// <summary>Resolution-level toggle for IPv6 support.</summary>
+    public bool? EnableIPv6 { get; set; }
 }

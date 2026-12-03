@@ -189,6 +189,10 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         DnssecRecordFetchAsync fetchRecordAsync,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(originalSpec);
+        ArgumentNullException.ThrowIfNull(message);
+        ArgumentNullException.ThrowIfNull(fetchRecordAsync);
+
         if (!_options.Dnssec.Enabled)
         {
             return DnssecStatus.Indeterminate;
@@ -214,7 +218,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
 
             if (rrSets.Count == 0)
             {
-                return DnssecStatus.Bogus;
+                return originalSpec.QType == 46 ? DnssecStatus.Indeterminate : DnssecStatus.Bogus;
             }
 
             bool anySecure = false;
@@ -576,7 +580,22 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         CancellationToken cancellationToken)
     {
         DnsResourceRecord? soa = authorities.FirstOrDefault(a => a.Type == 6 && DnsNameUtil.IsSubdomainOrEqual(qname, a.Name));
-        string candidateZone = soa is not null ? DnsNameUtil.NormalizeFqdn(soa.Name) : qname;
+        string candidateZone;
+        if (soa is not null)
+        {
+            candidateZone = DnsNameUtil.NormalizeFqdn(soa.Name);
+        }
+        else
+        {
+            string? sigSigner = authorities
+                .Where(a => a.Type == 46 && a.ParsedData is RrsigRecordData)
+                .Select(a => DnsNameUtil.NormalizeFqdn(((RrsigRecordData)a.ParsedData!).Signer))
+                .FirstOrDefault(s => DnsNameUtil.IsSubdomainOrEqual(qname, s));
+
+            candidateZone = sigSigner ?? (qtype == 43 && qname != "."
+                ? (DnsNameUtil.GetParentDomain(qname) ?? ".")
+                : qname);
+        }
 
         ZoneTrustEntry zoneTrust = await EstablishChainTrustForNameAsync(candidateZone, fetchRecordAsync, cancellationToken);
         if (zoneTrust.Status == DnssecStatus.Insecure)
@@ -861,23 +880,25 @@ internal sealed partial class DnssecValidator : IDnssecValidator
     /// <param name="fetchRecordAsync">Non-validating DNSKEY fetcher.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Root <see cref="ZoneTrustEntry"/> (<see cref="DnssecStatus.Secure"/> or <see cref="DnssecStatus.Bogus"/>).</returns>
-    private Task<ZoneTrustEntry> GetOrValidateRootTrustAsync(
+    private async Task<ZoneTrustEntry> GetOrValidateRootTrustAsync(
         DnssecRecordFetchAsync fetchRecordAsync,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         long now = Environment.TickCount64;
         if (_zoneTrustCache.TryGetValue(".", out ZoneTrustEntry? cached) && now < cached.ExpiresAtTicks)
         {
-            return Task.FromResult(cached);
+            return cached;
         }
 
         Lazy<Task<ZoneTrustEntry>> lazy = _inFlightZoneChecks.GetOrAdd(
             ".",
             _ => new Lazy<Task<ZoneTrustEntry>>(
-                () => ComputeAndCacheRootTrustAsync(fetchRecordAsync, cancellationToken),
+                () => ComputeAndCacheRootTrustAsync(fetchRecordAsync),
                 LazyThreadSafetyMode.ExecutionAndPublication));
 
-        return lazy.Value;
+        return await lazy.Value.WaitAsync(cancellationToken);
     }
 
     /// <summary>
@@ -885,15 +906,15 @@ internal sealed partial class DnssecValidator : IDnssecValidator
     /// verifies the root <c>DNSKEY</c> RRSet <c>RRSIG</c>, and caches the validated keys.
     /// </summary>
     /// <param name="fetchRecordAsync">Non-validating record fetcher.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Validated root <see cref="ZoneTrustEntry"/>.</returns>
     private async Task<ZoneTrustEntry> ComputeAndCacheRootTrustAsync(
-        DnssecRecordFetchAsync fetchRecordAsync,
-        CancellationToken cancellationToken)
+        DnssecRecordFetchAsync fetchRecordAsync)
     {
+        using var internalCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        CancellationToken ct = internalCts.Token;
         try
         {
-            DnsMessage keyMsg = await fetchRecordAsync(".", 48, 1, cancellationToken);
+            DnsMessage keyMsg = await fetchRecordAsync(".", 48, 1, ct);
             List<DnsResourceRecord> keys = keyMsg.Answers
                 .Where(r => r.Type == 48 && DnsNameUtil.NormalizeFqdn(r.Name) == "." && r.ParsedData is DnskeyRecordData)
                 .ToList();
@@ -963,19 +984,21 @@ internal sealed partial class DnssecValidator : IDnssecValidator
     /// <param name="fetchRecordAsync">Non-validating chain fetcher delegate.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Trust state of <paramref name="childName"/>.</returns>
-    private Task<ZoneTrustEntry> ValidateChildStepAsync(
+    private async Task<ZoneTrustEntry> ValidateChildStepAsync(
         string childName,
         ZoneTrustEntry parentTrust,
         DnssecRecordFetchAsync fetchRecordAsync,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         Lazy<Task<ZoneTrustEntry>> lazy = _inFlightZoneChecks.GetOrAdd(
             childName,
             _ => new Lazy<Task<ZoneTrustEntry>>(
-                () => ComputeAndCacheChildStepAsync(childName, parentTrust, fetchRecordAsync, cancellationToken),
+                () => ComputeAndCacheChildStepAsync(childName, parentTrust, fetchRecordAsync),
                 LazyThreadSafetyMode.ExecutionAndPublication));
 
-        return lazy.Value;
+        return await lazy.Value.WaitAsync(cancellationToken);
     }
 
     /// <summary>
@@ -986,14 +1009,14 @@ internal sealed partial class DnssecValidator : IDnssecValidator
     /// <param name="childName">Normalized child domain name.</param>
     /// <param name="parentTrust">Validated enclosing parent zone trust entry.</param>
     /// <param name="fetchRecordAsync">Non-validating chain fetcher delegate.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Resolved <see cref="ZoneTrustEntry"/>.</returns>
     private async Task<ZoneTrustEntry> ComputeAndCacheChildStepAsync(
         string childName,
         ZoneTrustEntry parentTrust,
-        DnssecRecordFetchAsync fetchRecordAsync,
-        CancellationToken cancellationToken)
+        DnssecRecordFetchAsync fetchRecordAsync)
     {
+        using var internalCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        CancellationToken ct = internalCts.Token;
         try
         {
             long now = Environment.TickCount64;
@@ -1003,7 +1026,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             }
 
             long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            DnsMessage dsMsg = await fetchRecordAsync(childName, 43, 1, cancellationToken);
+            DnsMessage dsMsg = await fetchRecordAsync(childName, 43, 1, ct);
 
             List<DnsResourceRecord> dsRecords = dsMsg.Answers
                 .Where(r => r.Type == 43 && DnsNameUtil.NormalizeFqdn(r.Name) == childName && r.ParsedData is DsRecordData)
@@ -1041,7 +1064,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                 }
 
                 // Fetch child DNSKEY (48) and verify at least one child ZSK/KSK matches a trusted DS + signs the DNSKEY RRSet.
-                DnsMessage keyMsg = await fetchRecordAsync(childName, 48, 1, cancellationToken);
+                DnsMessage keyMsg = await fetchRecordAsync(childName, 48, 1, ct);
                 List<DnsResourceRecord> childKeys = keyMsg.Answers
                     .Where(r => r.Type == 48 && DnsNameUtil.NormalizeFqdn(r.Name) == childName && r.ParsedData is DnskeyRecordData)
                     .ToList();

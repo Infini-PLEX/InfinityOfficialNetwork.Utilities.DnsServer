@@ -21,9 +21,10 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Hosting;
 /// negotiated keep-alive timers, and endpoint penalty backoffs without mixing telemetry into client request scopes.
 /// </para>
 /// <para>
-/// <b>Contract:</b> Disabled automatically when <see cref="DnsLoggingOptions.TelemetryIntervalSeconds"/> is <c>0</c>.
-/// Emits summary entries when <see cref="DnsLoggingOptions.Verbose"/> or <see cref="LogLevel.Debug"/> is active,
-/// and writes detailed per-worker snapshots at <see cref="LogLevel.Debug"/> / <see cref="LogLevel.Trace"/>.
+/// <b>Contract:</b> Emits periodic aggregate telemetry when <see cref="DnsLoggingOptions.TelemetryIntervalSeconds"/>
+/// is positive and <see cref="DnsLoggingOptions.Verbose"/> (or <see cref="LogLevel.Debug"/>) is active,
+/// and unconditionally emits per-upstream-server health tickers (<see cref="UpstreamEndpointStats"/>) every 60 seconds
+/// at <see cref="LogLevel.Information"/>.
 /// </para>
 /// </remarks>
 internal sealed partial class DnsServerTelemetryService : BackgroundService
@@ -39,7 +40,7 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
     /// </summary>
     /// <param name="pool">Upstream TCP-only connection pool supplying active worker snapshots.</param>
     /// <param name="cache">DNS record and delegation cache supplying occupancy counters.</param>
-    /// <param name="resolver">Recursive resolver reporting currently backed-off upstream endpoints.</param>
+    /// <param name="resolver">Recursive resolver reporting currently backed-off upstream endpoints and per-server health tickers.</param>
     /// <param name="options">Configured server options controlling telemetry cadence and verbosity.</param>
     /// <param name="logger">Structured logger for emitting periodic telemetry diagnostics.</param>
     /// <exception cref="ArgumentNullException">Thrown when any required dependency is <see langword="null"/>.</exception>
@@ -58,62 +59,87 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
     }
 
     /// <summary>
-    /// Runs the periodic telemetry timer loop under an explicit <c>Internal</c> scope until host shutdown.
+    /// Runs the periodic telemetry and unconditional 60-second upstream server stats timer loop under an explicit <c>Internal</c> scope until host shutdown.
     /// </summary>
     /// <param name="stoppingToken">Cancellation token signaled when the generic host begins shutdown.</param>
     /// <returns>A task representing the background telemetry loop lifetime.</returns>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // Exit immediately when periodic telemetry is configured off.
-        if (_options.Logging.TelemetryIntervalSeconds <= 0)
-        {
-            return;
-        }
-
         // Tag every telemetry log entry with an explicit Internal scope so it is unambiguously distinguished from client request logs.
         using IDisposable? scope = _logger.BeginScope(new DnsLogScope(
             ("ScopeType", "Internal"),
             ("InternalScope", nameof(DnsServerTelemetryService)),
             ("Component", nameof(DnsServerTelemetryService))));
 
-        Log_TelemetryServiceActive(_options.Logging.TelemetryIntervalSeconds, _options.Logging.Verbose);
+        int telIntervalSeconds = _options.Logging.TelemetryIntervalSeconds;
+        int tickSeconds = telIntervalSeconds > 0 ? Math.Min(telIntervalSeconds, 60) : 60;
+        long telIntervalMs = telIntervalSeconds > 0 ? telIntervalSeconds * 1000L : long.MaxValue;
+        const long UpstreamStatsIntervalMs = 60_000L;
 
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(_options.Logging.TelemetryIntervalSeconds));
+        Log_TelemetryServiceActive(telIntervalSeconds, _options.Logging.Verbose);
+
+        long lastTelemetryTicks = Environment.TickCount64;
+        long lastUpstreamStatsTicks = Environment.TickCount64;
+
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(tickSeconds));
         try
         {
-            // Sample and emit aggregate metrics + per-worker snapshots on each configured tick when verbosity/debug is active.
             while (await timer.WaitForNextTickAsync(stoppingToken))
             {
-                if (!_options.Logging.Verbose && !_logger.IsEnabled(LogLevel.Debug))
+                long nowTicks = Environment.TickCount64;
+
+                if (telIntervalSeconds > 0 &&
+                    (nowTicks - lastTelemetryTicks) >= telIntervalMs &&
+                    (_options.Logging.Verbose || _logger.IsEnabled(LogLevel.Debug)))
                 {
-                    continue;
+                    lastTelemetryTicks = nowTicks;
+
+                    DnsRecordCacheStats stats = _cache.GetStats();
+                    IReadOnlyList<ConnectionSnapshot> workers = _pool.GetSnapshots();
+                    int backoffCount = _resolver.GetActiveBackoffCount();
+
+                    Log_ServerTelemetrySnapshot(
+                        _options.Resolution.Mode,
+                        workers.Count,
+                        stats.RecordEntries,
+                        stats.NxDomainEntries,
+                        stats.DelegationEntries,
+                        backoffCount);
+
+                    if (_logger.IsEnabled(LogLevel.Debug))
+                    {
+                        foreach (ConnectionSnapshot w in workers)
+                        {
+                            Log_WorkerSnapshot(
+                                w.RemoteEndPoint,
+                                w.IsUsable,
+                                w.ServerRequestedClose,
+                                (long)Math.Round(w.IdleElapsed.TotalMilliseconds),
+                                (long)Math.Round(w.IdleTimeout.TotalMilliseconds),
+                                w.TimeoutSource,
+                                w.QueriesCompleted,
+                                w.InFlightCount);
+                        }
+                    }
+                }
+                else if (telIntervalSeconds > 0 && (nowTicks - lastTelemetryTicks) >= telIntervalMs)
+                {
+                    lastTelemetryTicks = nowTicks;
                 }
 
-                DnsRecordCacheStats stats = _cache.GetStats();
-                IReadOnlyList<ConnectionSnapshot> workers = _pool.GetSnapshots();
-                int backoffCount = _resolver.GetActiveBackoffCount();
-
-                Log_ServerTelemetrySnapshot(
-                    _options.Resolution.Mode,
-                    workers.Count,
-                    stats.RecordEntries,
-                    stats.NxDomainEntries,
-                    stats.DelegationEntries,
-                    backoffCount);
-
-                if (_logger.IsEnabled(LogLevel.Debug))
+                if ((nowTicks - lastUpstreamStatsTicks) >= UpstreamStatsIntervalMs)
                 {
-                    foreach (ConnectionSnapshot w in workers)
+                    lastUpstreamStatsTicks = nowTicks;
+
+                    IReadOnlyList<Models.UpstreamEndpointStats> endpointStats = _resolver.GetUpstreamEndpointStatsSnapshot();
+                    foreach (Models.UpstreamEndpointStats epStat in endpointStats)
                     {
-                        Log_WorkerSnapshot(
-                            w.RemoteEndPoint,
-                            w.IsUsable,
-                            w.ServerRequestedClose,
-                            (long)Math.Round(w.IdleElapsed.TotalMilliseconds),
-                            (long)Math.Round(w.IdleTimeout.TotalMilliseconds),
-                            w.TimeoutSource,
-                            w.QueriesCompleted,
-                            w.InFlightCount);
+                        Log_UpstreamServerStats(
+                            epStat.EndPoint,
+                            epStat.SuccessfulRequests,
+                            epStat.FailedRequests,
+                            epStat.TotalRequests,
+                            epStat.SuccessRate);
                     }
                 }
             }
@@ -132,6 +158,22 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
         Level = LogLevel.Debug,
         Message = "Telemetry service active (IntervalSeconds={IntervalSeconds}, Verbose={Verbose}).")]
     private partial void Log_TelemetryServiceActive(int intervalSeconds, bool verbose);
+
+    /// <summary>Logs per-upstream-server cumulative request success and failure statistics every minute.</summary>
+    /// <param name="endPoint">Remote upstream IP endpoint.</param>
+    /// <param name="successCount">Cumulative valid response count.</param>
+    /// <param name="failureCount">Cumulative transport timeout, drop, or rejection count.</param>
+    /// <param name="totalCount">Total attributed requests for this upstream server.</param>
+    /// <param name="successRatePct">Success percentage across attributed requests.</param>
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "Upstream Stats: Server={EndPoint}, Success={SuccessCount}, Failed={FailureCount}, Total={TotalCount}, SuccessRate={SuccessRatePct:0.#}%")]
+    private partial void Log_UpstreamServerStats(
+        System.Net.IPEndPoint endPoint,
+        long successCount,
+        long failureCount,
+        long totalCount,
+        double successRatePct);
 
     /// <summary>Logs aggregate server cache, worker pool, and endpoint backoff metrics.</summary>
     /// <param name="mode">Active DNS resolution mode.</param>

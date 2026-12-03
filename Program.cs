@@ -176,6 +176,8 @@ internal static partial class Program
                 opts.Resolution.Mode,
                 upstreamSummary,
                 opts.Routing.Rules.Count,
+                opts.EnableIPv6,
+                opts.Resolution.EnableUpstreamUdp ? "UDP-500ms-TCP" : "TCP-Only",
                 opts.Resolution.EnableUpstreamHedging,
                 (int)opts.Resolution.UpstreamHedgingDelay.TotalMilliseconds,
                 opts.Dnssec.Enabled,
@@ -237,7 +239,7 @@ internal static partial class Program
     [LoggerMessage(
         Level = LogLevel.Information,
         Message = "Starting DnsServer on UDP {UdpBindHost}:{UdpPort} and TCP {TcpBindHost}:{TcpPort} " +
-                  "(ResolutionMode={ResolutionMode}, Upstream={Upstream}, RoutingRules={RoutingRules}, UpstreamTransport=TCP-Only, " +
+                  "(ResolutionMode={ResolutionMode}, Upstream={Upstream}, RoutingRules={RoutingRules}, EnableIPv6={EnableIPv6}, UpstreamTransport={UpstreamTransport}, " +
                   "Hedging={Hedging}/{HedgeDelayMs}ms, Dnssec={DnssecValidation}, MaximizeNamespace={MaximizeNamespace}, " +
                   "PriorityThreshold={PriorityThreshold}, ScrubberInterval={ScrubberInterval}s, CacheStatsInterval={CacheStatsInterval}s, " +
                   "MaxCacheEntries={MaxCacheEntries}, FallbackNegTtl={FallbackNegTtl}s, KeepAliveDso={DsoKeepAlive}, " +
@@ -254,6 +256,8 @@ internal static partial class Program
         DnsResolutionMode resolutionMode,
         string upstream,
         int routingRules,
+        bool enableIPv6,
+        string upstreamTransport,
         bool hedging,
         int hedgeDelayMs,
         bool dnssecValidation,

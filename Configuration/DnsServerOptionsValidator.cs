@@ -41,6 +41,9 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         DnsRoutingOptions routing = options.Routing;
         DnsLoggingOptions logging = options.Logging;
 
+        if (listener.EnableIPv6.HasValue) options.EnableIPv6 = listener.EnableIPv6.Value;
+        if (resolution.EnableIPv6.HasValue) options.EnableIPv6 = resolution.EnableIPv6.Value;
+
         // Validate listener bind IP address, UDP/TCP port ranges, and socket concurrency bounds.
         if (string.IsNullOrWhiteSpace(listener.BindHost) || !IPAddress.TryParse(listener.BindHost, out IPAddress? bindIp))
         {
@@ -50,6 +53,11 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         else if (bindIp.IsIPv4MappedToIPv6)
         {
             bindIp = bindIp.MapToIPv4();
+        }
+
+        if (!options.EnableIPv6 && bindIp is not null && bindIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && !bindIp.Equals(IPAddress.IPv6Any))
+        {
+            failures.Add($"Listener.BindHost '{listener.BindHost}' is an IPv6 address, but EnableIPv6 is set to false.");
         }
 
         if (listener.UdpPort is < 1 or > 65535)

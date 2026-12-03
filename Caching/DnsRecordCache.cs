@@ -248,6 +248,10 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         CredibilityRank credibility,
         DnssecStatus dnssecStatus = DnssecStatus.Indeterminate)
     {
+        ArgumentNullException.ThrowIfNull(qname);
+        ArgumentNullException.ThrowIfNull(records);
+        ArgumentNullException.ThrowIfNull(authorities);
+
         if (records.Count == 0) return;
 
         // Never store cryptographically Bogus data in the cache per RFC 4035.
@@ -351,6 +355,9 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         DnssecStatus dnssecStatus = DnssecStatus.Indeterminate,
         bool allowFallbackWithoutSoa = false)
     {
+        ArgumentNullException.ThrowIfNull(qname);
+        ArgumentNullException.ThrowIfNull(authorities);
+
         if (dnssecStatus == DnssecStatus.Bogus)
         {
             Log_RefusedCachingBogusNegative(qname);
@@ -488,6 +495,9 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     /// <param name="servers">Non-empty list of <see cref="NsTarget"/> entries.</param>
     public void StoreDelegation(string zoneCut, IReadOnlyList<NsTarget> servers)
     {
+        ArgumentNullException.ThrowIfNull(zoneCut);
+        ArgumentNullException.ThrowIfNull(servers);
+
         if (servers.Count == 0) return;
 
         // Clamp TTL against RFC 2181 MSB rule and Cache.MaxPositiveTtlSeconds.
@@ -563,10 +573,11 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     /// <param name="domainName">Normalized priority domain name.</param>
     /// <param name="qclass">16-bit DNS class code.</param>
     /// <param name="dnssecOk">Effective DNSSEC partition flag.</param>
+    /// <param name="bypassMaximizeCheck">When <see langword="true"/>, bypasses <c>Cache.MaximizeNamespaceResponses</c> gating for startup priority pre-warming.</param>
     /// <returns><see langword="true"/> if newly queued; <see langword="false"/> if skipped or deduplicated.</returns>
-    public bool EnqueueDomainScrape(string domainName, ushort qclass, bool dnssecOk)
+    public bool EnqueueDomainScrape(string domainName, ushort qclass, bool dnssecOk, bool bypassMaximizeCheck = false)
     {
-        if (!_options.Cache.MaximizeNamespaceResponses || string.IsNullOrWhiteSpace(domainName))
+        if ((!bypassMaximizeCheck && !_options.Cache.MaximizeNamespaceResponses) || string.IsNullOrWhiteSpace(domainName))
         {
             return false;
         }
@@ -880,8 +891,39 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     /// <param name="nowTicks">Current monotonic millisecond tick count.</param>
     public void MarkPriorityRefreshAttempt(PriorityDomainRefreshTarget target, long nowTicks)
     {
+        ArgumentNullException.ThrowIfNull(target);
+
         var key = new CacheKey(target.Domain, target.QType, target.QClass, target.DnssecOk);
         _priorityRefreshHistory[key] = new RefreshCooldownState(target.ExpiresAtTicks, nowTicks);
+    }
+
+    /// <summary>
+    /// Explicitly registers <paramref name="domainName"/> on the Priority Domain List (e.g., when loaded from
+    /// <c>PRIORITY_DOMAINS.txt</c> at startup) without requiring prior lifetime request count accumulation.
+    /// </summary>
+    /// <param name="domainName">Target domain name to promote.</param>
+    /// <returns><see langword="true"/> if newly registered; <see langword="false"/> if invalid, root, or already listed.</returns>
+    public bool PromoteToPriorityDomainList(string domainName)
+    {
+        if (string.IsNullOrWhiteSpace(domainName))
+        {
+            return false;
+        }
+
+        string norm = DnsNameUtil.NormalizeFqdn(domainName);
+        if (norm == ".")
+        {
+            return false;
+        }
+
+        long now = Environment.TickCount64;
+        if (_priorityDomains.TryAdd(norm, now))
+        {
+            Log_PromotedPriorityDomainFromFile(norm);
+            return true;
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -1269,6 +1311,12 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         Level = LogLevel.Information,
         Message = "Promoted domain '{Domain}' to Priority Domain List (LifetimeRequests={Count}, Threshold={Threshold}).")]
     private partial void Log_PromotedPriorityDomain(string domain, long count, int threshold);
+
+    /// <summary>Logs promotion of a domain loaded from the persisted priority domains file.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Loaded domain '{Domain}' onto Priority Domain List from persisted disk state.")]
+    private partial void Log_PromotedPriorityDomainFromFile(string domain);
 
     /// <summary>Logs queueing of a domain for background non-recursive record scraping.</summary>
     [LoggerMessage(

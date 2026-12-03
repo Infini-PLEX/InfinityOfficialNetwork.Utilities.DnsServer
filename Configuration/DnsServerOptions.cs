@@ -18,6 +18,13 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Configuration;
 /// </remarks>
 internal sealed class DnsServerOptions
 {
+    /// <summary>
+    /// Master toggle enabling or disabling IPv6 support across the entire server.
+    /// When <see langword="false"/>, IPv6 listener sockets are disabled, IPv6 root hints and referral nameservers are excluded,
+    /// client queries for <c>AAAA</c> return immediate <c>NOERROR</c> NODATA, and all <c>AAAA</c> records are stripped from outgoing responses.
+    /// </summary>
+    public bool EnableIPv6 { get; set; } = false;
+
     /// <summary>Local UDP/TCP listener socket bindings, concurrency gates, and client TCP idle policy.</summary>
     public DnsListenerOptions Listener { get; set; } = new();
 

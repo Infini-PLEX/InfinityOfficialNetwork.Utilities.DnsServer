@@ -40,6 +40,8 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
 {
     private const int MaxConcurrentPriorityRefreshes = 4;
     private const int MaxConcurrentDomainScrapes = 4;
+    private const long PriorityDomainsPersistIntervalMs = 60_000L;
+    private const string PriorityDomainsFileName = "PRIORITY_DOMAINS.txt";
 
     private readonly IDnsRecordCache _cache;
     private readonly IDnssecValidator _dnssecValidator;
@@ -93,6 +95,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         long statsIntervalMs = Math.Max(1, _options.Cache.StatsIntervalSeconds) * 1000L;
         long lastScrubTicks = Environment.TickCount64;
         long lastStatsTicks = lastScrubTicks;
+        long lastPriorityPersistTicks = lastScrubTicks;
 
         using var scrapeGate = new SemaphoreSlim(MaxConcurrentDomainScrapes, MaxConcurrentDomainScrapes);
         Task? scrapeConsumerTask = null;
@@ -106,6 +109,9 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                     () => ConsumeScrapeChannelAsync(scrapeGate, stoppingToken),
                     CancellationToken.None);
             }
+
+            // Load persisted priority domains from disk at startup and immediately schedule full individual record scrapes.
+            LoadAndScrapePriorityDomainsOnStartup();
 
             while (!stoppingToken.IsCancellationRequested)
             {
@@ -133,10 +139,19 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                     EmitCacheStats();
                 }
 
+                // Phase 4: Persist the Priority Domain List to PRIORITY_DOMAINS.txt every 60 seconds.
+                nowTicks = Environment.TickCount64;
+                if (nowTicks - lastPriorityPersistTicks >= PriorityDomainsPersistIntervalMs)
+                {
+                    lastPriorityPersistTicks = nowTicks;
+                    PersistPriorityDomainsToDisk();
+                }
+
                 nowTicks = Environment.TickCount64;
                 long scrubRemainingMs = Math.Max(0L, (lastScrubTicks + scrubIntervalMs) - nowTicks);
                 long statsRemainingMs = Math.Max(0L, (lastStatsTicks + statsIntervalMs) - nowTicks);
-                long waitMs = Math.Min(scrubRemainingMs, statsRemainingMs);
+                long persistRemainingMs = Math.Max(0L, (lastPriorityPersistTicks + PriorityDomainsPersistIntervalMs) - nowTicks);
+                long waitMs = Math.Min(scrubRemainingMs, Math.Min(statsRemainingMs, persistRemainingMs));
 
                 if (waitMs > 0)
                 {
@@ -156,9 +171,13 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                 {
                     await scrapeConsumerTask;
                 }
-                catch
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
-                    // Consumer handles cancellation cleanly.
+                    // Consumer canceled cleanly during host shutdown.
+                }
+                catch (Exception ex)
+                {
+                    Log_ScrubberShutdownWarning(ex, "scrape consumer task");
                 }
             }
 
@@ -170,9 +189,13 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                 {
                     await Task.WhenAll(activeScrapes);
                 }
-                catch
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
-                    // Individual scrape tasks handle and log their own cancellation/errors cleanly.
+                    // Individual scrape tasks canceled cleanly during host shutdown.
+                }
+                catch (Exception ex)
+                {
+                    Log_ScrubberShutdownWarning(ex, "in-flight domain scrape tasks");
                 }
             }
         }
@@ -388,6 +411,87 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         }
     }
 
+    /// <summary>
+    /// Reads persisted priority domain names from <c>PRIORITY_DOMAINS.txt</c> in the working directory at startup,
+    /// registers each valid domain on the Priority Domain List, and immediately enqueues each domain for full
+    /// individual record-type scraping in the background worker.
+    /// </summary>
+    private void LoadAndScrapePriorityDomainsOnStartup()
+    {
+        string filePath = Path.Combine(Directory.GetCurrentDirectory(), PriorityDomainsFileName);
+        if (!File.Exists(filePath))
+        {
+            return;
+        }
+
+        try
+        {
+            string[] lines = File.ReadAllLines(filePath);
+            int loadedCount = 0;
+            int queuedCount = 0;
+            bool dnssecOk = _options.Dnssec.Enabled;
+
+            foreach (string rawLine in lines)
+            {
+                string trimmed = rawLine.Trim();
+                if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith('#'))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    _ = DnsNameUtil.ParseWireLabels(trimmed);
+                }
+                catch (ArgumentException ex)
+                {
+                    Log_PriorityFileInvalidDomain(trimmed, ex.Message);
+                    continue;
+                }
+
+                if (_cache.PromoteToPriorityDomainList(trimmed))
+                {
+                    loadedCount++;
+                }
+
+                if (_cache.EnqueueDomainScrape(trimmed, qclass: 1, dnssecOk, bypassMaximizeCheck: true))
+                {
+                    queuedCount++;
+                }
+            }
+
+            if (loadedCount > 0 || queuedCount > 0)
+            {
+                Log_PriorityFileLoaded(filePath, loadedCount, queuedCount);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log_PriorityFileReadFailed(ex, filePath, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Atomically persists all domains currently promoted to the Priority Domain List to
+    /// <c>PRIORITY_DOMAINS.txt</c> in the current working directory (one domain per line).
+    /// </summary>
+    private void PersistPriorityDomainsToDisk()
+    {
+        string targetPath = Path.Combine(Directory.GetCurrentDirectory(), PriorityDomainsFileName);
+        string tempPath = $"{targetPath}.tmp";
+
+        try
+        {
+            IReadOnlyList<string> domains = _cache.GetPriorityDomainsSnapshot();
+            File.WriteAllLines(tempPath, domains);
+            File.Move(tempPath, targetPath, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log_PriorityFileWriteFailed(ex, targetPath, ex.Message);
+        }
+    }
+
     [LoggerMessage(
         Level = LogLevel.Debug,
         Message = "Cache scrubber service active (ScrubInterval={ScrubSeconds}s, PriorityLeadTime={LeadSeconds}s, StatsInterval={StatsSeconds}s, MaxEntries={MaxEntries}).")]
@@ -464,4 +568,29 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         Level = LogLevel.Debug,
         Message = "Priority Domain List ({Count}): {PriorityDomains}")]
     private partial void Log_PriorityDomainList(int count, string priorityDomains);
+
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "Loaded {LoadedCount} priority domains from '{FilePath}' and queued {QueuedCount} for immediate individual record scraping.")]
+    private partial void Log_PriorityFileLoaded(string filePath, int loadedCount, int queuedCount);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Skipped invalid domain entry '{Domain}' in PRIORITY_DOMAINS.txt: {Reason}")]
+    private partial void Log_PriorityFileInvalidDomain(string domain, string reason);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Failed reading priority domains file '{FilePath}': {Message}")]
+    private partial void Log_PriorityFileReadFailed(Exception ex, string filePath, string message);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Failed writing priority domains file '{FilePath}': {Message}")]
+    private partial void Log_PriorityFileWriteFailed(Exception ex, string filePath, string message);
+
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Scrubber shutdown warning while awaiting {Component}.")]
+    private partial void Log_ScrubberShutdownWarning(Exception ex, string component);
 }

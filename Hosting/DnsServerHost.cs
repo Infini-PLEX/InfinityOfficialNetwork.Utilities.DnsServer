@@ -88,6 +88,11 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             throw new ArgumentException($"Bind host '{_options.Listener.BindHost}' must be a valid IP address.", nameof(options));
         }
 
+        if (!_options.EnableIPv6 && parsedIp.Equals(IPAddress.IPv6Any))
+        {
+            parsedIp = IPAddress.Any;
+        }
+
         _bindIp = parsedIp;
         _clientConcurrencyLimit = new SemaphoreSlim(_options.Listener.MaxConcurrentClientHandlers, _options.Listener.MaxConcurrentClientHandlers);
         _tcpConnectionLimit = new SemaphoreSlim(_options.Listener.MaxConcurrentTcpConnections, _options.Listener.MaxConcurrentTcpConnections);
@@ -121,7 +126,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
         var udpSocket = new Socket(_bindIp.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
         try
         {
-            if (_bindIp.Equals(IPAddress.IPv6Any))
+            if (_options.EnableIPv6 && _bindIp.Equals(IPAddress.IPv6Any))
             {
                 udpSocket.DualMode = true;
                 Log_UdpDualModeEnabled();
@@ -149,7 +154,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
         var tcpListener = new TcpListener(_bindIp, _options.Listener.TcpPort);
         try
         {
-            if (_bindIp.Equals(IPAddress.IPv6Any))
+            if (_options.EnableIPv6 && _bindIp.Equals(IPAddress.IPv6Any))
             {
                 tcpListener.Server.DualMode = true;
                 Log_TcpDualModeEnabled();
@@ -524,10 +529,10 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
         {
             if (Interlocked.Decrement(ref activeParticipants) == 0)
             {
-                try { writeLock?.Dispose(); } catch { /* ignore */ }
-                try { perConnPipelineLimit?.Dispose(); } catch { /* ignore */ }
-                try { stream?.Dispose(); } catch { /* ignore */ }
-                try { client.Dispose(); } catch { /* ignore */ }
+                try { writeLock?.Dispose(); } catch (ObjectDisposedException) { }
+                try { perConnPipelineLimit?.Dispose(); } catch (ObjectDisposedException) { }
+                try { stream?.Dispose(); } catch (Exception ex) when (ex is ObjectDisposedException or IOException or SocketException) { }
+                try { client.Dispose(); } catch (Exception ex) when (ex is ObjectDisposedException or SocketException or IOException) { }
                 allReleasedTcs.TrySetResult();
             }
         }
@@ -1043,6 +1048,8 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                 isTcp,
                 _options.Listener.ServerTcpIdleTimeoutSeconds,
                 _options.Resolution.MinimalResponses,
+                _options.EnableIPv6,
+                _options.Dnssec.Enabled,
                 _logger);
 
             // Delay host stop briefly so the UDP/TCP client receives the acknowledgment reply before sockets close.
@@ -1058,7 +1065,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             return sentinelWire.Bytes;
         }
 
-        bool clientDnssecOk = request.Edns?.DnssecOk ?? false;
+        bool clientDnssecOk = _options.Dnssec.Enabled && (request.Edns?.DnssecOk ?? false);
         DnsQuerySpec spec = new(request.Question.Name, request.Question.QType, request.Question.QClass);
 
         // Execute non-recursive local lookup or asynchronous TCP-only recursive resolution, then serialize wire packet.
@@ -1109,10 +1116,13 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                 isTcp,
                 _options.Listener.ServerTcpIdleTimeoutSeconds,
                 _options.Resolution.MinimalResponses,
+                _options.EnableIPv6,
+                _options.Dnssec.Enabled,
                 _logger);
 
             long elapsedMs = Math.Max(0, Environment.TickCount64 - startTicks);
-            bool responseAd = resolvedMessage.EffectiveResponseCode != 16 &&
+            bool responseAd = _options.Dnssec.Enabled &&
+                              resolvedMessage.EffectiveResponseCode != 16 &&
                               resolvedMessage.IsAuthenticData &&
                               (clientDnssecOk || request.AuthenticData);
 
@@ -1202,6 +1212,8 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             isTcp,
             _options.Listener.ServerTcpIdleTimeoutSeconds,
             _options.Resolution.MinimalResponses,
+            _options.EnableIPv6,
+            _options.Dnssec.Enabled,
             _logger);
 
         long elapsedMs = Math.Max(0, Environment.TickCount64 - startTicks);

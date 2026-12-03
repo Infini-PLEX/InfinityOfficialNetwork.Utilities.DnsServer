@@ -148,6 +148,13 @@ internal interface IDnsRecordCache
     void MarkPriorityRefreshAttempt(PriorityDomainRefreshTarget target, long nowTicks);
 
     /// <summary>
+    /// Explicitly registers <paramref name="domainName"/> on the Priority Domain List (e.g. loaded from disk at startup).
+    /// </summary>
+    /// <param name="domainName">Target domain name to promote.</param>
+    /// <returns><see langword="true"/> if newly registered; <see langword="false"/> if already on the list.</returns>
+    bool PromoteToPriorityDomainList(string domainName);
+
+    /// <summary>
     /// Returns an immutable snapshot of all domain names currently promoted to the Priority Domain List.
     /// </summary>
     /// <returns>Sorted list of normalized priority domain names.</returns>
@@ -160,8 +167,9 @@ internal interface IDnsRecordCache
     /// <param name="domainName">Normalized target domain name.</param>
     /// <param name="qclass">16-bit DNS class code.</param>
     /// <param name="dnssecOk">Effective DNSSEC partition flag.</param>
+    /// <param name="bypassMaximizeCheck">When <see langword="true"/>, allows enqueueing even if <c>Cache.MaximizeNamespaceResponses</c> is disabled (used for startup <c>PRIORITY_DOMAINS.txt</c> pre-warming).</param>
     /// <returns><see langword="true"/> if newly queued; <see langword="false"/> if suppressed by deduplication or capacity.</returns>
-    bool EnqueueDomainScrape(string domainName, ushort qclass, bool dnssecOk);
+    bool EnqueueDomainScrape(string domainName, ushort qclass, bool dnssecOk, bool bypassMaximizeCheck = false);
 
     /// <summary>
     /// Returns an asynchronous stream yielding queued <see cref="DomainScrapeTarget"/> items as they arrive

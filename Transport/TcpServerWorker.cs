@@ -245,7 +245,14 @@ internal sealed partial class TcpServerWorker
             if (_predecessorCompletion is not null)
             {
                 Log_WaitingForPredecessor(_endPoint);
-                try { await _predecessorCompletion; } catch { }
+                try
+                {
+                    await _predecessorCompletion;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    Log_PredecessorWaitException(ex);
+                }
             }
 
             while (!_poolShutdownToken.IsCancellationRequested)
@@ -356,8 +363,8 @@ internal sealed partial class TcpServerWorker
                     readerTask = null;
                 }
 
-                // Exit immediately if no live socket remains and no work is queued or in flight.
-                if (tcpClient is null && _inFlight.IsEmpty)
+                // Exit immediately if no live socket remains and no work is queued or in flight after having connected.
+                if (tcpClient is null && _inFlight.IsEmpty && connectionUsedYet)
                 {
                     lock (_lifecycleLock)
                     {
@@ -1067,7 +1074,7 @@ internal sealed partial class TcpServerWorker
         }
         finally
         {
-            try { deadCts.Cancel(); } catch { }
+            try { deadCts.Cancel(); } catch (ObjectDisposedException) { }
             FailAllInFlight(failure ?? new ConnectionBrokenException($"TCP reader for {_endPoint} exited."));
         }
     }
@@ -1136,13 +1143,13 @@ internal sealed partial class TcpServerWorker
         CancellationTokenSource? readerCts,
         Task? readerTask)
     {
-        try { readerCts?.Cancel(); } catch { }
-        try { client?.Dispose(); } catch { }
+        try { readerCts?.Cancel(); } catch (ObjectDisposedException) { }
+        try { client?.Dispose(); } catch (Exception ex) when (ex is ObjectDisposedException or SocketException or IOException) { }
         if (readerTask is not null)
         {
-            try { await readerTask; } catch { }
+            try { await readerTask; } catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or IOException or SocketException) { }
         }
-        try { readerCts?.Dispose(); } catch { }
+        try { readerCts?.Dispose(); } catch (ObjectDisposedException) { }
     }
 
     /// <summary>
@@ -1294,4 +1301,8 @@ internal sealed partial class TcpServerWorker
     /// <summary>Logs upstream reader loop disconnect/error while queries were in flight at informational severity.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "Upstream TCP reader loop for {EndPoint} failed while {Count} queries were in flight ({ErrorType}): {Message}")]
     private partial void Log_ReaderLoopFailedWhileInFlight(IPEndPoint endPoint, int count, string errorType, string message);
+
+    /// <summary>Logs benign predecessor completion exceptions observed during worker chaining.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Predecessor TCP worker completion threw benign exception.")]
+    private partial void Log_PredecessorWaitException(Exception ex);
 }

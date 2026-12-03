@@ -39,13 +39,27 @@ internal static class RootHints
     };
 
     /// <summary>
-    /// Returns a cryptographically shuffled copy of all 13 IANA root nameservers and their dual-stack glue IPs.
+    /// Returns a cryptographically shuffled copy of all 13 IANA root nameservers and their glue IPs.
     /// </summary>
+    /// <param name="enableIPv6">Whether IPv6 root addresses are permitted. When <see langword="false"/>, returns strictly IPv4 addresses.</param>
     /// <returns>Mutable list of root <see cref="NsTarget"/> entries in randomized order.</returns>
-    public static List<NsTarget> GetRootServers()
+    public static List<NsTarget> GetRootServers(bool enableIPv6 = true)
     {
         // Copy static array into a caller-owned list and shuffle via Fisher-Yates.
-        var list = new List<NsTarget>(CachedRootServers);
+        var list = new List<NsTarget>(CachedRootServers.Count);
+        foreach (NsTarget root in CachedRootServers)
+        {
+            if (enableIPv6)
+            {
+                list.Add(root);
+            }
+            else
+            {
+                var ipv4Only = root.GlueAddresses.Where(ip => ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).ToArray();
+                list.Add(new NsTarget(root.HostName, root.Ttl, ipv4Only));
+            }
+        }
+
         for (int i = list.Count - 1; i > 0; i--)
         {
             int j = RandomNumberGenerator.GetInt32(0, i + 1);

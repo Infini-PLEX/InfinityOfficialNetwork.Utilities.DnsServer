@@ -6,12 +6,12 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
 
 /// <summary>
 /// Abstraction for resolving DNS queries either locally (<c>RD=0</c> cache/referral or RFC 6761/7686 special-use),
-/// recursively (<c>RD=1</c>) via upstream TCP-only connections with DNSSEC validation and namespace harvesting,
+/// recursively (<c>RD=1</c>) via upstream UDP-first (500ms fallback to persistent TCP) or TCP-only connections with DNSSEC validation and namespace harvesting,
 /// or proactively refreshing expiring priority domain records in the background.
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Contract:</b> Implementations MUST strictly use TCP-only upstream transport via <c>IDnsTcpConnectionPool</c>,
+/// <b>Contract:</b> Implementations MUST strictly use pooled upstream TCP via <c>IDnsTcpConnectionPool</c> (and raw upstream UDP sockets when enabled),
 /// never invoke system/OS DNS APIs, validate DNSSEC chains when enabled, and enforce <c>totalBudget</c> deadlines.
 /// </para>
 /// </remarks>
@@ -28,12 +28,12 @@ internal interface IDnsRecursiveResolver
 
     /// <summary>
     /// Resolves a client DNS query asynchronously within <paramref name="totalBudget"/>, using cache,
-    /// SingleFlight deduplication, staggered hedging, DNSSEC chain validation, namespace harvesting, and CNAME/DNAME chasing.
+    /// SingleFlight deduplication, simultaneous upstream querying, DNSSEC chain validation, namespace harvesting, and CNAME/DNAME chasing.
     /// </summary>
     /// <param name="spec">Target DNS question specification.</param>
     /// <param name="useEdns">Whether to advertise EDNS0 in upstream queries.</param>
     /// <param name="dnssecOk">Whether the client requested DNSSEC (<c>DO=1</c>) records in responses.</param>
-    /// <param name="perExchangeTimeout">Timeout ceiling per individual upstream TCP query exchange.</param>
+    /// <param name="perExchangeTimeout">Timeout ceiling per individual upstream query exchange.</param>
     /// <param name="totalBudget">Overall end-to-end resolution budget before throwing <see cref="TimeoutException"/>.</param>
     /// <param name="cancellationToken">Server shutdown or client disconnect cancellation token.</param>
     /// <param name="checkingDisabled">Whether the client requested Checking Disabled (<c>CD=1</c>) bypassing <c>Bogus</c> failure.</param>
@@ -65,7 +65,7 @@ internal interface IDnsRecursiveResolver
         CancellationToken cancellationToken);
 
     /// <summary>
-    /// Scrapes all uncached configured queryable RR types for a single exact domain over TCP-only without recursing
+    /// Scrapes all uncached configured queryable RR types for a single exact domain without recursing
     /// into subdomains or chasing alias/nameserver targets, populating the cache with proper TTLs and DNSSEC status.
     /// </summary>
     /// <param name="domainName">Normalized target domain name to scrape.</param>
@@ -84,4 +84,10 @@ internal interface IDnsRecursiveResolver
     /// </summary>
     /// <returns>Count of active backed-off endpoints after pruning expired backoff entries.</returns>
     int GetActiveBackoffCount();
+
+    /// <summary>
+    /// Returns an ordered snapshot of cumulative per-upstream-server success and failure health tickers.
+    /// </summary>
+    /// <returns>Snapshot list of <see cref="UpstreamEndpointStats"/> sorted by endpoint string.</returns>
+    IReadOnlyList<UpstreamEndpointStats> GetUpstreamEndpointStatsSnapshot();
 }

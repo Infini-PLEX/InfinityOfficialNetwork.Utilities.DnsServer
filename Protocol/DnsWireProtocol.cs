@@ -226,6 +226,8 @@ internal static partial class DnsWireProtocol
     /// <param name="isTcp"><see langword="true"/> when replying over client TCP (enables RFC 7828 keepalive OPT reply).</param>
     /// <param name="tcpKeepaliveSeconds">Server TCP idle timeout in seconds converted to 100ms units for RFC 7828.</param>
     /// <param name="minimalResponses">When <see langword="true"/>, omits optional Authority NS records on positive recursive answers.</param>
+    /// <param name="enableIPv6">When <see langword="false"/>, strips all <c>AAAA</c> (28) records from outgoing client packets.</param>
+    /// <param name="dnssecEnabled">When <see langword="false"/>, forces <c>DO=0</c>, <c>AD=0</c>, and strips all DNSSEC records from client replies.</param>
     /// <param name="logger">Optional logger for Additional RRSet rollback diagnostics.</param>
     /// <returns>A <see cref="WireResponsePacket"/> containing encoded bytes and final header counts.</returns>
     public static WireResponsePacket BuildWireResponse(
@@ -236,6 +238,8 @@ internal static partial class DnsWireProtocol
         bool isTcp,
         int tcpKeepaliveSeconds,
         bool minimalResponses,
+        bool enableIPv6 = true,
+        bool dnssecEnabled = true,
         ILogger? logger = null)
     {
         // Reserve 12-byte DNS header and serialize the client Question first.
@@ -255,7 +259,7 @@ internal static partial class DnsWireProtocol
 
         // Compute EDNS0 OPT byte reservation so the OPT RR always fits inside maxBytes when requested.
         bool isBadVers = resolved.EffectiveResponseCode == 16;
-        bool clientDnssecOk = request.Edns?.DnssecOk ?? false;
+        bool clientDnssecOk = dnssecEnabled && (request.Edns?.DnssecOk ?? false);
         bool includeClientOpt = request.Edns is not null;
         bool includeTcpKeepalive = includeClientOpt &&
                                    !isBadVers &&
@@ -274,7 +278,7 @@ internal static partial class DnsWireProtocol
         {
             // Emit Answer section grouped atomically by (Name, Type, Class) RRSet per RFC 2181 §9, preserving CNAME chain ordering.
             var answerSets = resolved.Answers
-                .Where(r => ShouldIncludeRecordForClient(r, qType, clientDnssecOk))
+                .Where(r => ShouldIncludeRecordForClient(r, qType, clientDnssecOk, enableIPv6, dnssecEnabled))
                 .GroupBy(r => (Name: DnsNameUtil.NormalizeFqdn(r.Name), r.Type, r.RawClass));
 
             foreach (var rrSet in answerSets)
@@ -322,7 +326,7 @@ internal static partial class DnsWireProtocol
             if (!truncated && !omitOptionalPositiveAuthority)
             {
                 var authoritySets = resolved.Authorities
-                    .Where(r => ShouldIncludeRecordForClient(r, qType, clientDnssecOk))
+                    .Where(r => ShouldIncludeRecordForClient(r, qType, clientDnssecOk, enableIPv6, dnssecEnabled))
                     .GroupBy(r => (Name: DnsNameUtil.NormalizeFqdn(r.Name), r.Type, r.RawClass));
 
                 foreach (var rrSet in authoritySets)
@@ -365,7 +369,7 @@ internal static partial class DnsWireProtocol
             if (!truncated)
             {
                 var additionalSets = resolved.Additionals
-                    .Where(r => r.Type != 41 && ShouldIncludeRecordForClient(r, qType, clientDnssecOk))
+                    .Where(r => r.Type != 41 && ShouldIncludeRecordForClient(r, qType, clientDnssecOk, enableIPv6, dnssecEnabled))
                     .GroupBy(r => (Name: DnsNameUtil.NormalizeFqdn(r.Name), r.Type, r.RawClass));
 
                 foreach (var rrSet in additionalSets)
@@ -430,8 +434,8 @@ internal static partial class DnsWireProtocol
             arCount++;
         }
 
-        // Stamp final 12-byte wire header flags including RFC 6840 §5.7-5.8 validated AD bit.
-        bool setAdBit = resolved.IsAuthenticData && !isBadVers && (clientDnssecOk || request.AuthenticData);
+        // Stamp final 12-byte wire header flags including RFC 6840 §5.7-5.8 validated AD bit (always 0 when DNSSEC is globally disabled).
+        bool setAdBit = dnssecEnabled && resolved.IsAuthenticData && !isBadVers && (clientDnssecOk || request.AuthenticData);
         byte lowRcode = (byte)(resolved.EffectiveResponseCode & 0x0F);
         ushort flags = (ushort)(
             0x8000 |                                // QR=1
@@ -448,15 +452,24 @@ internal static partial class DnsWireProtocol
     }
 
     /// <summary>
-    /// Filters out unrequested DNSSEC RR types (<c>RRSIG</c>, <c>NSEC</c>, <c>NSEC3</c>) when the client did not set <c>DO=1</c>
-    /// and did not explicitly query that type.
+    /// Filters outgoing client resource records for disabled IPv6 (<c>AAAA</c>), globally disabled DNSSEC,
+    /// or unrequested DNSSEC RR types (<c>RRSIG</c>, <c>NSEC</c>, <c>NSEC3</c>) when <c>DO=0</c>.
     /// </summary>
     /// <param name="rr">Candidate resource record.</param>
     /// <param name="clientQType">Client QTYPE code.</param>
-    /// <param name="clientDnssecOk"><see langword="true"/> if client set <c>DO=1</c>.</param>
+    /// <param name="clientDnssecOk"><see langword="true"/> if client set <c>DO=1</c> and DNSSEC is enabled.</param>
+    /// <param name="enableIPv6"><see langword="true"/> when IPv6 responses are enabled.</param>
+    /// <param name="dnssecEnabled"><see langword="true"/> when server DNSSEC support is enabled.</param>
     /// <returns><see langword="true"/> if the record should be serialized to the client.</returns>
-    private static bool ShouldIncludeRecordForClient(DnsResourceRecord rr, ushort clientQType, bool clientDnssecOk)
+    private static bool ShouldIncludeRecordForClient(
+        DnsResourceRecord rr,
+        ushort clientQType,
+        bool clientDnssecOk,
+        bool enableIPv6,
+        bool dnssecEnabled)
     {
+        if (!enableIPv6 && rr.Type == 28) return false;
+        if (!dnssecEnabled && rr.Type is 43 or 46 or 47 or 48 or 50 or 51 or 59 or 60) return false;
         if (clientDnssecOk || clientQType == 255) return true;
         if (rr.Type is 46 or 47 or 50 && rr.Type != clientQType) return false;
         return true;
@@ -514,6 +527,58 @@ internal static partial class DnsWireProtocol
 
             BinaryPrimitives.WriteUInt16BigEndian(span.Slice(offset, 2), 11); // RFC 7828
             BinaryPrimitives.WriteUInt16BigEndian(span.Slice(offset + 2, 2), 0);
+        }
+
+        return packet;
+    }
+
+    /// <summary>
+    /// Builds an uncompressed upstream DNS-over-UDP query datagram without the RFC 7828 TCP keepalive option
+    /// (per RFC 7828 §3.2, <c>edns-tcp-keepalive</c> is strictly forbidden over UDP).
+    /// </summary>
+    /// <param name="transactionId">Unique 16-bit upstream transaction ID.</param>
+    /// <param name="spec">Target DNS question (<c>QNAME</c>, <c>QTYPE</c>, <c>QCLASS</c>).</param>
+    /// <param name="recursionDesired"><c>RD</c> header bit.</param>
+    /// <param name="includeEdns"><see langword="true"/> to append 11-byte EDNS0 <c>OPT</c> record.</param>
+    /// <param name="dnssecOk"><see langword="true"/> to set EDNS0 <c>DO=1</c>.</param>
+    /// <param name="checkingDisabled"><see langword="true"/> to set the <c>CD=1</c> header flag.</param>
+    /// <param name="udpPayloadSize">Advertised requester UDP payload size (default 1232 bytes).</param>
+    /// <returns>Complete DNS wire query datagram ready for UDP socket transmission.</returns>
+    public static byte[] BuildUdpDnsQuery(
+        ushort transactionId,
+        DnsQuerySpec spec,
+        bool recursionDesired,
+        bool includeEdns,
+        bool dnssecOk,
+        bool checkingDisabled = false,
+        ushort udpPayloadSize = 1232)
+    {
+        byte[] qname = EncodeDomainName(spec.DomainName);
+        int optLength = includeEdns ? 11 : 0;
+        byte[] packet = new byte[12 + qname.Length + 4 + optLength];
+        Span<byte> span = packet.AsSpan();
+
+        ushort flags = (ushort)((recursionDesired ? 0x0100 : 0) | (checkingDisabled ? 0x0010 : 0));
+        BinaryPrimitives.WriteUInt16BigEndian(span[0..2], transactionId);
+        BinaryPrimitives.WriteUInt16BigEndian(span[2..4], flags);
+        BinaryPrimitives.WriteUInt16BigEndian(span[4..6], 1);
+        BinaryPrimitives.WriteUInt16BigEndian(span[6..8], 0);
+        BinaryPrimitives.WriteUInt16BigEndian(span[8..10], 0);
+        BinaryPrimitives.WriteUInt16BigEndian(span[10..12], includeEdns ? (ushort)1 : (ushort)0);
+
+        qname.CopyTo(span[12..]);
+        int offset = 12 + qname.Length;
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(offset, 2), spec.QType);
+        BinaryPrimitives.WriteUInt16BigEndian(span.Slice(offset + 2, 2), spec.QClass);
+        offset += 4;
+
+        if (includeEdns)
+        {
+            span[offset++] = 0x00;
+            BinaryPrimitives.WriteUInt16BigEndian(span.Slice(offset, 2), 41);
+            BinaryPrimitives.WriteUInt16BigEndian(span.Slice(offset + 2, 2), udpPayloadSize);
+            BinaryPrimitives.WriteUInt32BigEndian(span.Slice(offset + 4, 4), dnssecOk ? 0x00008000u : 0u);
+            BinaryPrimitives.WriteUInt16BigEndian(span.Slice(offset + 8, 2), 0);
         }
 
         return packet;

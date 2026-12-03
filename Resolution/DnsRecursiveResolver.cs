@@ -22,23 +22,24 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
 /// <summary>
 /// Thread-safe DNS resolver supporting conditional domain/reverse routing (<see cref="DnsRoutingMatcher"/>),
 /// <see cref="DnsResolutionMode.RecursiveFromRoots"/> (iterative from IANA Root Hints), and
-/// <see cref="DnsResolutionMode.PredefinedUpstream"/> (TCP-only forwarding to configured IP endpoints),
-/// with single-flight coalescing, staggered upstream hedging, EWMA SRTT server ranking,
+/// <see cref="DnsResolutionMode.PredefinedUpstream"/> (forwarding to configured IP endpoints),
+/// using simultaneous multi-server upstream querying, optional UDP-first transport with 500ms fallback to persistent
+/// pooled TCP (<see cref="IDnsTcpConnectionPool"/>), EWMA SRTT server ranking, per-server health tickers,
 /// RFC 2181/9471 bailiwick validation, full IANA-root-anchored DNSSEC validation, priority-only zone scraping,
 /// RFC 6672 <c>DNAME</c> synthesis, RFC 6761/7686 special-use local domains, and RFC 2308 negative caching.
-/// Never invokes system DNS resolution or UDP upstream sockets.
+/// Never invokes system DNS resolution.
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Purpose:</b> Implements the complete recursive, routed, and forwarding DNS resolution state machine purely over
-/// TCP-only pooled connections in <see cref="IDnsTcpConnectionPool"/>.
+/// <b>Purpose:</b> Implements the complete recursive, routed, and forwarding DNS resolution state machine over
+/// UDP-first/TCP-fallback or TCP-only upstream connections with zero system DNS dependencies.
 /// </para>
 /// <para>
-/// <b>Contract:</b> Bounds every client lookup by <c>totalBudget</c>, enforces loop guards across CNAME/DNAME
-/// chasing and glueless NS dependencies, strips out-of-bailiwick injected answers/SOAs, cryptographically verifies
-/// signed DNSSEC responses via <see cref="IDnssecValidator"/>, keeps first-query latency low by delegating full zone
-/// RR-type scraping strictly to the priority-domain background channel worker, and shares live work via
-/// <see cref="SingleFlightEntry"/> coalescing without corrupting per-request log scopes.
+/// <b>Contract:</b> Bounds every client lookup by <c>totalBudget</c>, enforces global <c>EnableIPv6</c> and <c>Dnssec.Enabled</c>
+/// policies, enforces loop guards across CNAME/DNAME chasing and glueless NS dependencies, strips out-of-bailiwick injected
+/// answers/SOAs, cryptographically verifies signed DNSSEC responses via <see cref="IDnssecValidator"/> when enabled,
+/// keeps first-query latency low by delegating full zone RR-type scraping strictly to the priority-domain background channel
+/// worker, and shares live work via <see cref="SingleFlightEntry"/> coalescing without corrupting per-request log scopes.
 /// </para>
 /// </remarks>
 internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
@@ -46,6 +47,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     private const int MaxCnameDepth = 16;
     private const int MaxDelegationHops = 24;
     private const int MaxNsResolutionDepth = 6;
+    private const int UdpFallbackToTcpDelayMs = 500;
 
     private readonly IDnsTcpConnectionPool _pool;
     private readonly IDnsRecordCache _cache;
@@ -58,18 +60,19 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
     private readonly ConcurrentDictionary<IPEndPoint, long> _unreachableBackoffUntil = new();
     private readonly ConcurrentDictionary<IPEndPoint, double> _endpointRttMs = new();
+    private readonly ConcurrentDictionary<IPEndPoint, UpstreamEndpointStats> _upstreamStats = new();
     private readonly ConcurrentDictionary<SingleFlightKey, SingleFlightEntry> _inFlightLookups = new();
     private long _nextResolutionSeq;
 
     /// <summary>
-    /// Initializes a new <see cref="DnsRecursiveResolver"/> bound to the TCP-only connection pool, record cache, DNSSEC validator, and routing matcher.
+    /// Initializes a new <see cref="DnsRecursiveResolver"/> bound to the TCP connection pool, record cache, DNSSEC validator, and routing matcher.
     /// </summary>
     /// <param name="pool">Upstream TCP connection pool.</param>
     /// <param name="cache">DNS RRSet, negative, delegation, and priority-tracking cache.</param>
     /// <param name="dnssecValidator">Cryptographic DNSSEC validator anchored at IANA Root KSKs.</param>
     /// <param name="routingMatcher">Compiled conditional domain and reverse-DNS routing rule matcher.</param>
     /// <param name="options">Configured server options.</param>
-    /// <param name="logger">Structured logger for resolution, routing, DNSSEC, scraping, and hedging diagnostics.</param>
+    /// <param name="logger">Structured logger for resolution, routing, DNSSEC, scraping, and transport diagnostics.</param>
     public DnsRecursiveResolver(
         IDnsTcpConnectionPool pool,
         IDnsRecordCache cache,
@@ -88,7 +91,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             ? (parsed.IsIPv4MappedToIPv6 ? parsed.MapToIPv4() : parsed)
             : IPAddress.Loopback;
 
-        // Parse validated IP-only predefined upstreams at startup; never perform hostname DNS lookups.
+        // Parse validated IP-only predefined upstreams at startup (respecting EnableIPv6); never perform hostname DNS lookups.
         var predefined = new List<IPEndPoint>();
         if (_options.Resolution.PredefinedUpstreamServers is not null)
         {
@@ -96,7 +99,11 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             {
                 if (DnsServerOptionsValidator.TryParseUpstreamIpEndPoint(raw, out IPEndPoint? ep) && ep is not null)
                 {
-                    predefined.Add(ep);
+                    IPAddress ip = ep.Address.IsIPv4MappedToIPv6 ? ep.Address.MapToIPv4() : ep.Address;
+                    if (_options.EnableIPv6 || ip.AddressFamily != AddressFamily.InterNetworkV6)
+                    {
+                        predefined.Add(new IPEndPoint(ip, ep.Port));
+                    }
                 }
             }
         }
@@ -257,13 +264,21 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     [LoggerMessage(Level = LogLevel.Information, Message = "Accepting last-resort non-AA SOA response from {UpstreamEndPoint} for '{QName}'.")]
     private partial void LogAcceptedLastResortNonAaSoa(IPEndPoint upstreamEndPoint, string qname);
 
-    /// <summary>Logs launching a hedged secondary upstream TCP query after primary delay expiry.</summary>
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream {PrimaryEp} exceeded {HedgeDelayMs}ms for '{QName}' (Zone='{ZoneCut}'); hedging to {HedgeEp}.")]
-    private partial void LogHedgingTriggered(IPEndPoint primaryEp, int hedgeDelayMs, string qname, string zoneCut, IPEndPoint hedgeEp);
-
-    /// <summary>Logs dispatching an upstream DNS-over-TCP query to a specific endpoint.</summary>
+    /// <summary>Logs dispatching an upstream query to a specific endpoint.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Querying {UpstreamEndPoint} (Zone='{ZoneCut}') for '{QName}' {QType} (RD={RD}, EDNS={Edns}, DO={DoFlag}, CD={CD}).")]
     private partial void LogQueryingEndpoint(IPEndPoint upstreamEndPoint, string zoneCut, string qname, string qtype, bool rd, bool edns, bool doFlag, bool cd);
+
+    /// <summary>Logs upstream UDP fallback to persistent pooled TCP.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream UDP to {UpstreamEndPoint} for '{QName}' falling back to TCP ({Reason}).")]
+    private partial void LogUpstreamUdpFallbackTcp(IPEndPoint upstreamEndPoint, string qname, string reason);
+
+    /// <summary>Logs late UDP response winning after parallel TCP connection open already began.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream UDP response from {UpstreamEndPoint} for '{QName}' arrived after parallel TCP open started; returning UDP immediately while TCP finishes opening.")]
+    private partial void LogUpstreamUdpWonAfterTcpStarted(IPEndPoint upstreamEndPoint, string qname);
+
+    /// <summary>Logs rejection of an IPv6 nameserver IP while IPv6 support is disabled.</summary>
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Excluded IPv6 nameserver IP {Ip} because EnableIPv6 is false.")]
+    private partial void LogRejectedDisabledIpv6Ns(IPAddress ip);
 
     /// <summary>Logs rejection of an unsuitable or failed upstream nameserver response during candidate iteration.</summary>
     [LoggerMessage(Level = LogLevel.Information, Message = "Nameserver {UpstreamEndPoint} (Zone='{ZoneCut}') response rejected for '{QName}': {Reason}")]
@@ -362,6 +377,21 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     }
 
     /// <summary>
+    /// Returns an ordered snapshot of cumulative per-upstream-server success and failure health tickers.
+    /// </summary>
+    /// <returns>Snapshot list of <see cref="UpstreamEndpointStats"/> sorted by endpoint string.</returns>
+    public IReadOnlyList<UpstreamEndpointStats> GetUpstreamEndpointStatsSnapshot() =>
+        _upstreamStats.Values
+            .OrderBy(static s => s.EndPoint.ToString(), StringComparer.Ordinal)
+            .ToList();
+
+    /// <summary>
+    /// Atomically retrieves or registers the <see cref="UpstreamEndpointStats"/> ticker instance for <paramref name="endPoint"/>.
+    /// </summary>
+    private UpstreamEndpointStats GetOrCreateUpstreamStats(IPEndPoint endPoint) =>
+        _upstreamStats.GetOrAdd(endPoint, static ep => new UpstreamEndpointStats(ep));
+
+    /// <summary>
     /// Handles a non-recursive (<c>RD=0</c>) request purely from local special-use zones, live cache entries
     /// (including cached namespace enrichment), or the closest cached delegation referral, never opening upstream connections.
     /// </summary>
@@ -370,8 +400,11 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <returns>Constructed <see cref="DnsMessage"/> response.</returns>
     public DnsMessage ResolveNonRecursiveFromCacheOrReferral(DnsQuerySpec spec, bool dnssecOk = false)
     {
+        ArgumentNullException.ThrowIfNull(spec);
+
         string normalized = DnsNameUtil.NormalizeFqdn(spec.DomainName);
-        bool effectiveDnssecOk = _options.Dnssec.Enabled || dnssecOk;
+        bool effectiveDnssecOk = _options.Dnssec.Enabled;
+        bool clientDnssecOk = _options.Dnssec.Enabled && dnssecOk;
 
         // Track top-level domain request in lifetime ticker for priority promotion.
         _cache.RecordDomainRequest(normalized, spec.QType, spec.QClass, effectiveDnssecOk);
@@ -384,6 +417,17 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             return specialMsg!;
         }
 
+        // Return immediate NOERROR NODATA for AAAA (28) queries when IPv6 is globally disabled.
+        if (!_options.EnableIPv6 && spec.QType == 28)
+        {
+            return BuildSyntheticMessage(
+                spec,
+                Array.Empty<DnsResourceRecord>(),
+                Array.Empty<DnsResourceRecord>(),
+                rcode: 0,
+                dnssecStatus: _options.Dnssec.Enabled ? DnssecStatus.Insecure : DnssecStatus.Indeterminate);
+        }
+
         // Fast-path ANY queries hitting a cached domain-wide NXDOMAIN.
         if (spec.QType == 255 && _cache.TryGetNxDomain(normalized, spec.QClass, effectiveDnssecOk, out CachedRecordResult? anyNx))
         {
@@ -391,7 +435,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             return FilterMessageToClientDo(
                 BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), anyNx.AuthorityRecords, 3, dnssecStatus: anyNx.DnssecStatus),
                 spec.QType,
-                dnssecOk);
+                clientDnssecOk);
         }
 
         // Check exact positive or negative cache entries for non-ANY queries.
@@ -404,10 +448,10 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 DnsMessage baseMsg = FilterMessageToClientDo(
                     BuildSyntheticMessage(spec, cached.Records, cached.AuthorityRecords, 0, dnssecStatus: cached.DnssecStatus),
                     spec.QType,
-                    dnssecOk);
+                    clientDnssecOk);
 
                 return _options.Cache.MaximizeNamespaceResponses
-                    ? EnrichMessageWithNamespaceRecords(normalized, spec, baseMsg, dnssecOk)
+                    ? EnrichMessageWithNamespaceRecords(normalized, spec, baseMsg, clientDnssecOk)
                     : baseMsg;
             }
 
@@ -417,7 +461,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 return FilterMessageToClientDo(
                     BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), cached.AuthorityRecords, 3, dnssecStatus: cached.DnssecStatus),
                     spec.QType,
-                    dnssecOk);
+                    clientDnssecOk);
             }
 
             if (cached.Kind == CachedResultKind.NoData)
@@ -426,7 +470,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 return FilterMessageToClientDo(
                     BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), cached.AuthorityRecords, 0, dnssecStatus: cached.DnssecStatus),
                     spec.QType,
-                    dnssecOk);
+                    clientDnssecOk);
             }
         }
 
@@ -515,7 +559,8 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         var metrics = new ResolutionMetrics();
         long startTicks = Environment.TickCount64;
         string normalized = DnsNameUtil.NormalizeFqdn(spec.DomainName);
-        bool effectiveDnssecOk = _options.Dnssec.Enabled || dnssecOk;
+        bool effectiveDnssecOk = _options.Dnssec.Enabled;
+        bool effectiveClientDnssecOk = _options.Dnssec.Enabled && dnssecOk;
 
         // Track every client-requested domain; priority threshold promotion automatically triggers background channel scraping.
         _cache.RecordDomainRequest(normalized, spec.QType, spec.QClass, effectiveDnssecOk);
@@ -538,12 +583,32 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                     metrics.TraceSteps);
             }
 
+            // Return immediate NOERROR NODATA for AAAA (28) queries when IPv6 is globally disabled.
+            if (!_options.EnableIPv6 && spec.QType == 28)
+            {
+                DnsMessage noIpv6Msg = BuildSyntheticMessage(
+                    spec,
+                    Array.Empty<DnsResourceRecord>(),
+                    Array.Empty<DnsResourceRecord>(),
+                    rcode: 0,
+                    dnssecStatus: _options.Dnssec.Enabled ? DnssecStatus.Insecure : DnssecStatus.Indeterminate);
+
+                return new RecursiveResolutionResult(
+                    noIpv6Msg,
+                    FromCache: true,
+                    Coalesced: false,
+                    FinalResponder: null,
+                    NetworkQueries: 0,
+                    TimeSpan.FromMilliseconds(Math.Max(0, Environment.TickCount64 - startTicks)),
+                    metrics.TraceSteps);
+            }
+
             DnsMessage message = await ResolveWithChasingAsync(
                 spec,
                 nsDepth: 0,
                 useEdns,
                 effectiveDnssecOk,
-                clientDnssecOk: dnssecOk,
+                clientDnssecOk: effectiveClientDnssecOk,
                 checkingDisabled,
                 perExchangeTimeout,
                 new HashSet<string>(StringComparer.OrdinalIgnoreCase),
@@ -579,7 +644,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 message.DnssecStatus != DnssecStatus.Bogus &&
                 spec.QType != 255)
             {
-                message = EnrichMessageWithNamespaceRecords(normalized, spec, message, clientDnssecOk: dnssecOk);
+                message = EnrichMessageWithNamespaceRecords(normalized, spec, message, clientDnssecOk: effectiveClientDnssecOk);
             }
 
             return new RecursiveResolutionResult(
@@ -617,6 +682,11 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         bool dnssecOk,
         CancellationToken cancellationToken)
     {
+        if (!_options.EnableIPv6 && qtype == 28)
+        {
+            return;
+        }
+
         string normalized = DnsNameUtil.NormalizeFqdn(domainName);
         if (_options.Resolution.EnableSpecialUseLocalDomains &&
             TryResolveSpecialUseDomain(new DnsQuerySpec(normalized, qtype, qclass), normalized, out _))
@@ -635,7 +705,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budgetCts.CancelAfter(_options.Resolution.PerClientQueryBudget);
 
-        bool effectiveDnssecOk = _options.Dnssec.Enabled || dnssecOk;
+        bool effectiveDnssecOk = _options.Dnssec.Enabled;
         var activeNs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         SingleFlightResult refreshed = await ExecuteModeLookupAsync(
@@ -664,7 +734,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
     /// <summary>
     /// Enumerates zone RR types for a priority domain (via seed list plus NSEC type-bitmap discovery),
-    /// queries each uncached RR type individually over TCP-only without recursing to subdomains or following
+    /// queries each uncached RR type individually without recursing to subdomains or following
     /// alias/nameserver targets, and stores each RR type as its own individual cache entry.
     /// </summary>
     /// <param name="domainName">Target priority domain name to enumerate and scrape.</param>
@@ -690,7 +760,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             return;
         }
 
-        bool effectiveDnssecOk = _options.Dnssec.Enabled || dnssecOk;
+        bool effectiveDnssecOk = _options.Dnssec.Enabled;
 
         if (_cache.TryGetNxDomain(normalized, qclass, effectiveDnssecOk, out _))
         {
@@ -705,6 +775,14 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         void TryScheduleType(ushort rrType)
         {
             if (rrType is 0 or 41 or 46 or 47 or 50 or 249 or 250 or 251 or 252 or 253 or 254 or 255)
+            {
+                return;
+            }
+            if (!_options.EnableIPv6 && rrType == 28)
+            {
+                return;
+            }
+            if (!effectiveDnssecOk && rrType is 43 or 48 or 51 or 59 or 60)
             {
                 return;
             }
@@ -925,9 +1003,13 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         {
             await Task.WhenAll(tasks);
         }
-        catch
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || scrapeCts.IsCancellationRequested)
         {
-            // Per-type task exceptions are already observed cleanly above.
+            // Bounded scrape timeout, shutdown cancellation, or NXDOMAIN short-circuit.
+        }
+        catch (Exception ex)
+        {
+            LogDomainScrapeTypeFailed(normalized, "ALL", ex.GetType().Name, ex.Message);
         }
 
         long elapsedMs = Math.Max(0L, Environment.TickCount64 - startTicks);
@@ -943,17 +1025,19 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <returns><see langword="true"/> if matched and handled locally; otherwise <see langword="false"/>.</returns>
     private bool TryResolveSpecialUseDomain(DnsQuerySpec spec, string normalizedQName, out DnsMessage? message)
     {
+        DnssecStatus localStatus = _options.Dnssec.Enabled ? DnssecStatus.Insecure : DnssecStatus.Indeterminate;
+
         // RFC 6761 §6.4 (.invalid) and RFC 7686 (.onion) always resolve locally to NXDOMAIN.
         if (DnsNameUtil.IsSubdomainOrEqual(normalizedQName, "invalid") ||
             DnsNameUtil.IsSubdomainOrEqual(normalizedQName, "onion"))
         {
             string zone = DnsNameUtil.IsSubdomainOrEqual(normalizedQName, "invalid") ? "invalid" : "onion";
             DnsResourceRecord soa = BuildSyntheticSoa(zone, "localhost", "hostmaster.localhost", 3600);
-            message = BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), new[] { soa }, rcode: 3, dnssecStatus: DnssecStatus.Insecure);
+            message = BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), new[] { soa }, rcode: 3, dnssecStatus: localStatus);
             return true;
         }
 
-        // RFC 6761 §6.3 (.localhost) resolves A to 127.0.0.1 and AAAA to ::1 (or NODATA with SOA for other types).
+        // RFC 6761 §6.3 (.localhost) resolves A to 127.0.0.1 and (when EnableIPv6 is true) AAAA to ::1 (or NODATA with SOA for other types).
         if (DnsNameUtil.IsSubdomainOrEqual(normalizedQName, "localhost"))
         {
             var answers = new List<DnsResourceRecord>();
@@ -963,7 +1047,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 answers.Add(new DnsResourceRecord(
                     normalizedQName, 1, 1, 3600, (ushort)v4.Length, "127.0.0.1", v4, new AddressRecordData(IPAddress.Loopback)));
             }
-            if (spec.QType is 28 or 255)
+            if (_options.EnableIPv6 && spec.QType is 28 or 255)
             {
                 byte[] v6 = IPAddress.IPv6Loopback.GetAddressBytes();
                 answers.Add(new DnsResourceRecord(
@@ -974,7 +1058,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 ? new[] { BuildSyntheticSoa("localhost", "localhost", "hostmaster.localhost", 3600) }
                 : Array.Empty<DnsResourceRecord>();
 
-            message = BuildSyntheticMessage(spec, answers, auth, rcode: 0, dnssecStatus: DnssecStatus.Insecure);
+            message = BuildSyntheticMessage(spec, answers, auth, rcode: 0, dnssecStatus: localStatus);
             return true;
         }
 
@@ -1264,7 +1348,8 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         DnsMessage msg,
         bool clientDnssecOk)
     {
-        List<DnsResourceRecord> namespaceRecords = _cache.GetNamespaceRecords(rootDomain, initialSpec.QClass, includeDnssec: clientDnssecOk);
+        bool includeDnssec = _options.Dnssec.Enabled && clientDnssecOk;
+        List<DnsResourceRecord> namespaceRecords = _cache.GetNamespaceRecords(rootDomain, initialSpec.QClass, includeDnssec);
         if (namespaceRecords.Count == 0)
         {
             return msg;
@@ -1279,7 +1364,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         {
             foreach (DnsResourceRecord nsOrSig in namespaceRecords.Where(r =>
                 DnsNameUtil.NormalizeFqdn(r.Name) == rootDomain &&
-                (r.Type == 2 || (clientDnssecOk && IsMatchingRrsig(r, 2)))))
+                (r.Type == 2 || (includeDnssec && IsMatchingRrsig(r, 2)))))
             {
                 var dk = RecordDeduplicationKey.From(nsOrSig);
                 if (existingKeys.Add(dk))
@@ -1292,6 +1377,9 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         var updatedAdditionals = new List<DnsResourceRecord>();
         foreach (DnsResourceRecord nsRec in namespaceRecords)
         {
+            if (!_options.EnableIPv6 && nsRec.Type == 28) continue;
+            if (!_options.Dnssec.Enabled && nsRec.Type is 43 or 46 or 47 or 48 or 50 or 51 or 59 or 60) continue;
+
             var dk = RecordDeduplicationKey.From(nsRec);
             if (existingKeys.Add(dk))
             {
@@ -1302,6 +1390,9 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         foreach (DnsResourceRecord existingAdd in msg.Additionals)
         {
             if (existingAdd.Type == 41) continue;
+            if (!_options.EnableIPv6 && existingAdd.Type == 28) continue;
+            if (!_options.Dnssec.Enabled && existingAdd.Type is 43 or 46 or 47 or 48 or 50 or 51 or 59 or 60) continue;
+
             var dk = RecordDeduplicationKey.From(existingAdd);
             if (existingKeys.Add(dk))
             {
@@ -1317,28 +1408,50 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     }
 
     /// <summary>
-    /// Strips unrequested DNSSEC metadata RRs (<c>RRSIG</c>, <c>NSEC</c>, <c>NSEC3</c>, <c>DS</c>, <c>DNSKEY</c>)
+    /// Strips disabled IPv6 (<c>AAAA</c>), globally disabled DNSSEC records (plus clearing <c>AD</c>/<see cref="DnssecStatus"/>),
+    /// or unrequested DNSSEC metadata RRs (<c>RRSIG</c>, <c>NSEC</c>, <c>NSEC3</c>, <c>DS</c>, <c>DNSKEY</c>)
     /// from response sections when the client did not set <c>DO=1</c> and did not explicitly query that type.
     /// </summary>
-    /// <param name="msg">Message produced using internal <c>DO=1</c> validation.</param>
+    /// <param name="msg">Message produced by local cache or recursive resolution.</param>
     /// <param name="requestedQType">Client's requested RR type.</param>
-    /// <param name="clientDnssecOk">Client <c>DO</c> flag.</param>
-    /// <returns>Filtered <see cref="DnsMessage"/> respecting client <c>DO=0</c>.</returns>
-    private static DnsMessage FilterMessageToClientDo(DnsMessage msg, ushort requestedQType, bool clientDnssecOk)
+    /// <param name="clientDnssecOk">Effective client <c>DO</c> flag.</param>
+    /// <returns>Filtered <see cref="DnsMessage"/> respecting server and client policies.</returns>
+    private DnsMessage FilterMessageToClientDo(DnsMessage msg, ushort requestedQType, bool clientDnssecOk)
     {
-        if (clientDnssecOk || requestedQType is 43 or 46 or 47 or 48 or 50 or 51 or 255)
+        bool stripIpv6 = !_options.EnableIPv6;
+        bool dnssecDisabled = !_options.Dnssec.Enabled;
+        bool stripUnrequestedDnssec = !dnssecDisabled &&
+                                      !clientDnssecOk &&
+                                      requestedQType is not (43 or 46 or 47 or 48 or 50 or 51 or 255);
+
+        if (!stripIpv6 && !dnssecDisabled && !stripUnrequestedDnssec)
         {
             return msg;
         }
 
-        static bool KeepForDo0(DnsResourceRecord r, ushort qtype) =>
-            r.Type == qtype || r.Type is not (43 or 46 or 47 or 48 or 50 or 51);
+        bool KeepRecord(DnsResourceRecord r)
+        {
+            if (stripIpv6 && r.Type == 28) return false;
+            if (dnssecDisabled && r.Type is 43 or 46 or 47 or 48 or 50 or 51 or 59 or 60) return false;
+            if (stripUnrequestedDnssec && r.Type != requestedQType && r.Type is 43 or 46 or 47 or 48 or 50 or 51) return false;
+            return true;
+        }
 
-        List<DnsResourceRecord> answers = msg.Answers.Where(r => KeepForDo0(r, requestedQType)).ToList();
-        List<DnsResourceRecord> auth = msg.Authorities.Where(r => KeepForDo0(r, requestedQType)).ToList();
-        List<DnsResourceRecord> add = msg.Additionals.Where(r => KeepForDo0(r, requestedQType)).ToList();
+        List<DnsResourceRecord> answers = msg.Answers.Where(KeepRecord).ToList();
+        List<DnsResourceRecord> auth = msg.Authorities.Where(KeepRecord).ToList();
+        List<DnsResourceRecord> add = msg.Additionals.Where(KeepRecord).ToList();
 
-        return msg with { Answers = answers, Authorities = auth, Additionals = add };
+        DnsMessage filtered = msg with { Answers = answers, Authorities = auth, Additionals = add };
+        if (dnssecDisabled)
+        {
+            filtered = filtered with
+            {
+                Header = filtered.Header with { AuthenticData = false },
+                DnssecStatus = DnssecStatus.Indeterminate
+            };
+        }
+
+        return filtered;
     }
 
     /// <summary>
@@ -1726,7 +1839,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         var wireSpec = new DnsQuerySpec(qname, qtype, qclass);
 
         (DnsMessage? acceptedResponse, IPEndPoint? respondingServer, int networkQueries, Exception? lastErr) =
-            await QueryCandidatesWithHedgingAsync(
+            await QueryCandidatesSimultaneouslyAsync(
                 orderedUpstreams,
                 zoneCutLabel: $"route:{route.MatchedZone}",
                 wireSpec,
@@ -1872,7 +1985,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         var wireSpec = new DnsQuerySpec(qname, qtype, qclass);
 
         (DnsMessage? acceptedResponse, IPEndPoint? respondingServer, int networkQueries, Exception? lastErr) =
-            await QueryCandidatesWithHedgingAsync(
+            await QueryCandidatesSimultaneouslyAsync(
                 orderedUpstreams,
                 zoneCutLabel: "<predefined>",
                 wireSpec,
@@ -2434,7 +2547,11 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
         // Group supplementary in-bailiwick Answer RRSets (for ANY queries or bundled multi-type responses).
         foreach (var group in msg.Answers
-            .Where(r => r.Type != 46 && r.Type != 41 && DnsNameUtil.IsSubdomainOrEqual(r.Name, zoneCut))
+            .Where(r => r.Type != 46 &&
+                        r.Type != 41 &&
+                        (_options.EnableIPv6 || r.Type != 28) &&
+                        (_options.Dnssec.Enabled || r.Type is not (43 or 47 or 48 or 50 or 51 or 59 or 60)) &&
+                        DnsNameUtil.IsSubdomainOrEqual(r.Name, zoneCut))
             .GroupBy(r => (Owner: DnsNameUtil.NormalizeFqdn(r.Name), r.Type, r.RawClass)))
         {
             if (group.Key.Owner == primaryQName && group.Key.Type == primaryQType) continue;
@@ -2460,7 +2577,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
         // Opportunistically harvest in-bailiwick Additional A/AAAA address glue as lower-credibility AdditionalGlue.
         foreach (var glueGroup in msg.Additionals
-            .Where(r => (r.Type == 1 || r.Type == 28) &&
+            .Where(r => (r.Type == 1 || (_options.EnableIPv6 && r.Type == 28)) &&
                         r.RawClass == qclass &&
                         r.ParsedData is AddressRecordData &&
                         DnsNameUtil.IsSubdomainOrEqual(r.Name, zoneCut))
@@ -2480,7 +2597,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     }
 
     /// <summary>
-    /// Queries a zone cut's sorted candidate nameservers using staggered hedging and validates authoritative/referral quality.
+    /// Queries a zone cut's sorted candidate nameservers simultaneously and validates authoritative/referral quality.
     /// </summary>
     /// <param name="candidateEndPoints">Sorted upstream endpoints for <paramref name="zoneCut"/>.</param>
     /// <param name="zoneCut">Zone cut domain name.</param>
@@ -2488,7 +2605,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <param name="useEdns">Whether to enable EDNS0.</param>
     /// <param name="dnssecOk">Whether to set <c>DO=1</c>.</param>
     /// <param name="checkingDisabled">Whether Checking Disabled (<c>CD=1</c>) bit should be propagated.</param>
-    /// <param name="perExchangeTimeout">Per-exchange TCP timeout.</param>
+    /// <param name="perExchangeTimeout">Per-exchange query timeout.</param>
     /// <param name="cancellationToken">Budget/shutdown cancellation token.</param>
     /// <returns>Accepted message, responding server endpoint, total queries transmitted, and last error if failed.</returns>
     private Task<(DnsMessage? Accepted, IPEndPoint? Responder, int QueriesSent, Exception? LastError)> QueryZoneCandidatesAsync(
@@ -2501,7 +2618,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         TimeSpan perExchangeTimeout,
         CancellationToken cancellationToken)
     {
-        return QueryCandidatesWithHedgingAsync(
+        return QueryCandidatesSimultaneouslyAsync(
             candidateEndPoints,
             zoneCut,
             wireSpec,
@@ -2514,7 +2631,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             {
                 if (qr.Message.Header.Truncated)
                 {
-                    return (false, new IOException($"Nameserver {ep} returned truncated TCP response."));
+                    return (false, new IOException($"Nameserver {ep} returned truncated response."));
                 }
 
                 uint rcode = qr.Message.EffectiveResponseCode;
@@ -2560,10 +2677,12 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     }
 
     /// <summary>
-    /// Iterates through candidate upstream endpoints using optional staggered speculative hedging, guaranteeing
-    /// safe <see cref="CancellationTokenSource"/> lifetime management so canceled runner-up attempts never hit disposed CTS instances.
+    /// Dispatches queries simultaneously to ALL candidate upstream endpoints in <paramref name="candidates"/>,
+    /// returning the first strictly valid response, falling back gracefully to soft-accepted responses if all
+    /// strict checks fail, and attributing genuine successes vs. errors to per-server <see cref="UpstreamEndpointStats"/>
+    /// without penalizing canceled race losers.
     /// </summary>
-    /// <param name="candidates">Ordered list of upstream IP endpoints.</param>
+    /// <param name="candidates">Unique list of upstream IP endpoints.</param>
     /// <param name="zoneCutLabel">Diagnostic zone cut label for logging.</param>
     /// <param name="wireSpec">DNS question to transmit.</param>
     /// <param name="recursionDesired"><c>RD</c> header flag.</param>
@@ -2574,7 +2693,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <param name="validateResponse">Domain-specific response acceptability predicate.</param>
     /// <param name="cancellationToken">Budget/shutdown cancellation token.</param>
     /// <returns>Accepted <see cref="DnsMessage"/>, responder endpoint, queries transmitted, and last observed exception.</returns>
-    private async Task<(DnsMessage? Accepted, IPEndPoint? Responder, int QueriesSent, Exception? LastError)> QueryCandidatesWithHedgingAsync(
+    private async Task<(DnsMessage? Accepted, IPEndPoint? Responder, int QueriesSent, Exception? LastError)> QueryCandidatesSimultaneouslyAsync(
         IReadOnlyList<IPEndPoint> candidates,
         string zoneCutLabel,
         DnsQuerySpec wireSpec,
@@ -2586,153 +2705,113 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         Func<DnsQueryResult, IPEndPoint, bool, (bool Valid, Exception? Error)> validateResponse,
         CancellationToken cancellationToken)
     {
+        if (candidates.Count == 0)
+        {
+            return (null, null, 0, new IOException($"No candidate endpoints for '{zoneCutLabel}'."));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
         int queriesSent = 0;
         Exception? lastErr = null;
-        int idx = 0;
+        (DnsMessage Message, IPEndPoint Responder, double RttMs)? softFallback = null;
 
-        while (idx < candidates.Count)
+        var pending = new List<(Task<EndpointAttemptResult> Task, CancellationTokenSource Cts)>(candidates.Count);
+        foreach (IPEndPoint ep in candidates)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            Task<EndpointAttemptResult> attemptTask = QueryOneEndpointAsync(
+                ep,
+                zoneCutLabel,
+                wireSpec,
+                recursionDesired,
+                useEdns,
+                dnssecOk,
+                checkingDisabled,
+                perExchangeTimeout,
+                validateResponse,
+                () => Interlocked.Increment(ref queriesSent),
+                attemptCts.Token);
 
-            IPEndPoint primaryEp = candidates[idx];
-            bool primaryIsLast = idx == candidates.Count - 1;
+            pending.Add((attemptTask, attemptCts));
+        }
 
-            if (!_options.Resolution.EnableUpstreamHedging || primaryIsLast)
+        try
+        {
+            while (pending.Count > 0)
             {
-                EndpointAttemptResult single = await QueryOneEndpointAsync(
-                    primaryEp, zoneCutLabel, wireSpec, recursionDesired, useEdns, dnssecOk, checkingDisabled,
-                    perExchangeTimeout, primaryIsLast, validateResponse, () => Interlocked.Increment(ref queriesSent), cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
 
-                if (single.Accepted is not null)
-                {
-                    return (single.Accepted, single.Responder, queriesSent, null);
-                }
+                Task<EndpointAttemptResult> finishedTask = await Task.WhenAny(pending.Select(static p => p.Task));
+                int finishedIndex = pending.FindIndex(p => ReferenceEquals(p.Task, finishedTask));
+                (Task<EndpointAttemptResult> _, CancellationTokenSource finishedCts) = pending[finishedIndex];
+                pending.RemoveAt(finishedIndex);
 
-                lastErr = single.Error ?? lastErr;
-                idx++;
-                continue;
-            }
-
-            // Launch primary attempt first and arm staggered hedging timer to secondary endpoint.
-            IPEndPoint hedgeEp = candidates[idx + 1];
-            bool hedgeIsLast = (idx + 1) == candidates.Count - 1;
-
-            var primaryCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            var hedgeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-
-            Task<EndpointAttemptResult> primaryTask = QueryOneEndpointAsync(
-                primaryEp, zoneCutLabel, wireSpec, recursionDesired, useEdns, dnssecOk, checkingDisabled,
-                perExchangeTimeout, primaryIsLast, validateResponse, () => Interlocked.Increment(ref queriesSent), primaryCts.Token);
-
-            Task delayTask = Task.Delay(_options.Resolution.UpstreamHedgingDelay, cancellationToken);
-            Task firstFinished = await Task.WhenAny(primaryTask, delayTask);
-
-            if (firstFinished == primaryTask)
-            {
-                // Primary finished before delay elapsed; await completion before disposing both CTS instances cleanly.
-                hedgeCts.Dispose();
-                EndpointAttemptResult primaryRes;
+                EndpointAttemptResult res;
                 try
                 {
-                    primaryRes = await primaryTask;
+                    res = await finishedTask;
                 }
                 finally
                 {
-                    primaryCts.Dispose();
+                    finishedCts.Dispose();
                 }
 
-                if (primaryRes.Accepted is not null)
+                if (res.Accepted is not null)
                 {
-                    return (primaryRes.Accepted, primaryRes.Responder, queriesSent, null);
+                    GetOrCreateUpstreamStats(res.Responder).IncrementSuccess();
+                    RecordEndpointSuccessRtt(res.Responder, res.RttMs);
+
+                    foreach ((Task<EndpointAttemptResult> otherTask, CancellationTokenSource otherCts) in pending)
+                    {
+                        try { otherCts.Cancel(); } catch (ObjectDisposedException) { }
+                        ObserveAndDisposeCts(otherTask, otherCts);
+                    }
+                    pending.Clear();
+
+                    return (res.Accepted, res.Responder, queriesSent, null);
                 }
 
-                lastErr = primaryRes.Error ?? lastErr;
-                idx++;
-                continue;
+                if (res.SoftAccepted is not null && softFallback is null)
+                {
+                    softFallback = (res.SoftAccepted, res.Responder, res.RttMs);
+                    continue;
+                }
+
+                if (res.Error is not null && res.Error is not OperationCanceledException)
+                {
+                    lastErr = res.Error;
+                }
             }
 
-            // If delayTask woke due to caller cancellation, cancel/observe primaryTask safely without launching hedgeTask.
-            if (cancellationToken.IsCancellationRequested)
+            if (softFallback is { } chosenFallback)
             {
-                hedgeCts.Dispose();
-                ObserveAndDisposeCts(primaryTask, primaryCts);
-                cancellationToken.ThrowIfCancellationRequested();
+                GetOrCreateUpstreamStats(chosenFallback.Responder).IncrementSuccess();
+                RecordEndpointSuccessRtt(chosenFallback.Responder, chosenFallback.RttMs);
+                return (chosenFallback.Message, chosenFallback.Responder, queriesSent, null);
             }
 
-            LogHedgingTriggered(primaryEp, (int)_options.Resolution.UpstreamHedgingDelay.TotalMilliseconds, wireSpec.DomainName, zoneCutLabel, hedgeEp);
-
-            Task<EndpointAttemptResult> hedgeTask = QueryOneEndpointAsync(
-                hedgeEp, zoneCutLabel, wireSpec, recursionDesired, useEdns, dnssecOk, checkingDisabled,
-                perExchangeTimeout, hedgeIsLast, validateResponse, () => Interlocked.Increment(ref queriesSent), hedgeCts.Token);
-
-            Task<EndpointAttemptResult> winnerTask = await Task.WhenAny(primaryTask, hedgeTask);
-            Task<EndpointAttemptResult> runnerUpTask = winnerTask == primaryTask ? hedgeTask : primaryTask;
-            CancellationTokenSource winnerCts = winnerTask == primaryTask ? primaryCts : hedgeCts;
-            CancellationTokenSource runnerUpCts = winnerTask == primaryTask ? hedgeCts : primaryCts;
-
-            EndpointAttemptResult winnerRes;
-            try
-            {
-                winnerRes = await winnerTask;
-            }
-            catch
-            {
-                winnerCts.Dispose();
-                ObserveAndDisposeCts(runnerUpTask, runnerUpCts);
-                throw;
-            }
-            winnerCts.Dispose();
-
-            if (winnerRes.Accepted is not null)
-            {
-                // Winner succeeded: cancel runner-up and defer CTS disposal until runnerUpTask settles completely.
-                runnerUpCts.Cancel();
-                ObserveAndDisposeCts(runnerUpTask, runnerUpCts);
-                return (winnerRes.Accepted, winnerRes.Responder, queriesSent, null);
-            }
-
-            lastErr = winnerRes.Error ?? lastErr;
-
-            // Winner failed; await the runner-up attempt and dispose its CTS once finished.
-            EndpointAttemptResult runnerUpRes;
-            try
-            {
-                runnerUpRes = await runnerUpTask;
-            }
-            finally
-            {
-                runnerUpCts.Dispose();
-            }
-
-            if (runnerUpRes.Accepted is not null)
-            {
-                return (runnerUpRes.Accepted, runnerUpRes.Responder, queriesSent, null);
-            }
-
-            lastErr = runnerUpRes.Error ?? lastErr;
-            idx += 2;
+            return (null, null, queriesSent, lastErr);
         }
-
-        return (null, null, queriesSent, lastErr);
+        finally
+        {
+            if (pending.Count > 0)
+            {
+                foreach ((Task<EndpointAttemptResult> remainingTask, CancellationTokenSource remainingCts) in pending)
+                {
+                    try { remainingCts.Cancel(); } catch (ObjectDisposedException) { }
+                    ObserveAndDisposeCts(remainingTask, remainingCts);
+                }
+                pending.Clear();
+            }
+        }
     }
 
     /// <summary>
-    /// Queries a single upstream <see cref="IPEndPoint"/> via <see cref="IDnsTcpConnectionPool"/>,
-    /// validates the parsed response, updates EWMA RTT on success, and marks unreachable backoff on transport errors.
+    /// Queries a single upstream <see cref="IPEndPoint"/> (via UDP-first with 500ms parallel TCP fallback when
+    /// <see cref="DnsResolutionOptions.EnableUpstreamUdp"/> is enabled, or persistent TCP directly),
+    /// evaluates strict and soft response validity, and updates <see cref="UpstreamEndpointStats"/> failures on real errors.
     /// </summary>
-    /// <param name="ep">Target upstream endpoint.</param>
-    /// <param name="zoneCutLabel">Zone cut string for structured logging.</param>
-    /// <param name="wireSpec">DNS question specification.</param>
-    /// <param name="recursionDesired"><c>RD</c> header flag.</param>
-    /// <param name="useEdns">Whether EDNS0 is requested.</param>
-    /// <param name="dnssecOk">Whether <c>DO=1</c> is requested.</param>
-    /// <param name="checkingDisabled">Whether Checking Disabled (<c>CD=1</c>) bit should be set.</param>
-    /// <param name="perExchangeTimeout">Per-exchange TCP timeout.</param>
-    /// <param name="isLastCandidate">Indicates whether this is the final fallback endpoint in the candidate list.</param>
-    /// <param name="validateResponse">Validator callback evaluating semantic response acceptability.</param>
-    /// <param name="onSent">Callback incrementing sent-query counter once dispatch begins.</param>
-    /// <param name="cancellationToken">Attempt-scoped cancellation token.</param>
-    /// <returns>Structured <see cref="EndpointAttemptResult"/>.</returns>
     private async Task<EndpointAttemptResult> QueryOneEndpointAsync(
         IPEndPoint ep,
         string zoneCutLabel,
@@ -2742,15 +2821,13 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         bool dnssecOk,
         bool checkingDisabled,
         TimeSpan perExchangeTimeout,
-        bool isLastCandidate,
         Func<DnsQueryResult, IPEndPoint, bool, (bool Valid, Exception? Error)> validateResponse,
         Action onSent,
         CancellationToken cancellationToken)
     {
-        // Guard against already-canceled tokens before attributing network query metrics.
         if (cancellationToken.IsCancellationRequested)
         {
-            return new EndpointAttemptResult(null, ep, new OperationCanceledException("Query canceled before dispatch."));
+            return new EndpointAttemptResult(null, null, ep, 0, new OperationCanceledException("Query canceled before dispatch."));
         }
 
         long startTicks = Environment.TickCount64;
@@ -2760,7 +2837,63 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
             onSent();
 
-            DnsQueryResult queryResult = await _pool.QueryEndPointAsync(
+            DnsQueryResult queryResult = await QuerySingleEndpointTransportAsync(
+                ep,
+                wireSpec,
+                recursionDesired,
+                useEdns,
+                dnssecOk,
+                checkingDisabled,
+                perExchangeTimeout,
+                cancellationToken);
+
+            double rttMs = Math.Max(1.0, Environment.TickCount64 - startTicks);
+            (bool strictValid, Exception? validationErr) = validateResponse(queryResult, ep, false);
+            if (strictValid)
+            {
+                return new EndpointAttemptResult(queryResult.Message, null, ep, rttMs, null);
+            }
+
+            (bool softValid, _) = validateResponse(queryResult, ep, true);
+            if (softValid)
+            {
+                return new EndpointAttemptResult(null, queryResult.Message, ep, rttMs, validationErr);
+            }
+
+            GetOrCreateUpstreamStats(ep).IncrementFailure();
+            LogUpstreamResponseRejected(ep, zoneCutLabel, wireSpec.DomainName, validationErr?.Message ?? "invalid");
+            return new EndpointAttemptResult(null, null, ep, rttMs, validationErr);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return new EndpointAttemptResult(null, null, ep, 0, new OperationCanceledException("Query canceled by caller or superseded by simultaneous winner."));
+        }
+        catch (Exception ex) when (ex is TimeoutException or SocketException or IOException or InvalidDataException)
+        {
+            GetOrCreateUpstreamStats(ep).IncrementFailure();
+            MarkEndpointUnreachable(ep, ex);
+            return new EndpointAttemptResult(null, null, ep, 0, ex);
+        }
+    }
+
+    /// <summary>
+    /// Executes an upstream DNS exchange using either persistent pooled TCP directly or UDP-first with a 500ms fallback
+    /// timer into parallel persistent TCP; if a valid UDP response arrives after TCP opening starts, returns the UDP
+    /// response immediately while keeping the TCP connection opening in the background pool.
+    /// </summary>
+    private async Task<DnsQueryResult> QuerySingleEndpointTransportAsync(
+        IPEndPoint ep,
+        DnsQuerySpec wireSpec,
+        bool recursionDesired,
+        bool useEdns,
+        bool dnssecOk,
+        bool checkingDisabled,
+        TimeSpan perExchangeTimeout,
+        CancellationToken cancellationToken)
+    {
+        if (!_options.Resolution.EnableUpstreamUdp)
+        {
+            return await _pool.QueryEndPointAsync(
                 ep,
                 wireSpec,
                 recursionDesired,
@@ -2769,31 +2902,266 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 perExchangeTimeout,
                 cancellationToken,
                 checkingDisabled);
+        }
 
-            (bool valid, Exception? validationErr) = validateResponse(queryResult, ep, isLastCandidate);
-            if (!valid)
+        var udpCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task<DnsQueryResult> udpTask = QueryEndpointUdpAsync(
+            ep,
+            wireSpec,
+            recursionDesired,
+            useEdns,
+            dnssecOk,
+            checkingDisabled,
+            perExchangeTimeout,
+            udpCts.Token);
+
+        using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task delayTask = Task.Delay(UdpFallbackToTcpDelayMs, delayCts.Token);
+        Task firstCompleted = await Task.WhenAny(udpTask, delayTask);
+
+        if (firstCompleted == udpTask)
+        {
+            delayCts.Cancel();
+            if (cancellationToken.IsCancellationRequested)
             {
-                LogUpstreamResponseRejected(ep, zoneCutLabel, wireSpec.DomainName, validationErr?.Message ?? "invalid");
-                return new EndpointAttemptResult(null, ep, validationErr);
+                ObserveAndDisposeCts(udpTask, udpCts);
+                cancellationToken.ThrowIfCancellationRequested();
             }
 
-            double rttMs = Math.Max(1.0, Environment.TickCount64 - startTicks);
-            RecordEndpointSuccessRtt(ep, rttMs);
-            return new EndpointAttemptResult(queryResult.Message, ep, null);
+            try
+            {
+                DnsQueryResult udpResult = await udpTask;
+                udpCts.Dispose();
+
+                if (!udpResult.Message.Header.Truncated)
+                {
+                    return udpResult;
+                }
+
+                LogUpstreamUdpFallbackTcp(ep, wireSpec.DomainName, "TC=1 truncated datagram");
+            }
+            catch (Exception ex) when (ex is TimeoutException or SocketException or IOException or InvalidDataException)
+            {
+                udpCts.Dispose();
+                LogUpstreamUdpFallbackTcp(ep, wireSpec.DomainName, $"{ex.GetType().Name}: {ex.Message}");
+            }
+
+            return await _pool.QueryEndPointAsync(
+                ep,
+                wireSpec,
+                recursionDesired,
+                useEdns,
+                dnssecOk,
+                perExchangeTimeout,
+                cancellationToken,
+                checkingDisabled);
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            ObserveAndDisposeCts(udpTask, udpCts);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        LogUpstreamUdpFallbackTcp(ep, wireSpec.DomainName, "500ms timeout elapsed; opening TCP in parallel");
+
+        // Launch pooled TCP with CancellationToken.None so TCP finishes opening in the pool even if UDP wins first.
+        Task<DnsQueryResult> tcpTask = _pool.QueryEndPointAsync(
+            ep,
+            wireSpec,
+            recursionDesired,
+            useEdns,
+            dnssecOk,
+            perExchangeTimeout,
+            CancellationToken.None,
+            checkingDisabled);
+
+        Task parallelWinner;
+        try
+        {
+            parallelWinner = await Task.WhenAny(udpTask, tcpTask).WaitAsync(cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            return new EndpointAttemptResult(null, ep, new OperationCanceledException("Query canceled or superseded by hedge."));
+            try { udpCts.Cancel(); } catch (ObjectDisposedException) { }
+            ObserveAndDisposeCts(udpTask, udpCts);
+            ObserveTaskFault(tcpTask);
+            throw;
         }
-        catch (Exception ex) when (ex is TimeoutException or SocketException or IOException or InvalidDataException)
+
+        if (parallelWinner == udpTask)
         {
-            MarkEndpointUnreachable(ep, ex);
-            return new EndpointAttemptResult(null, ep, ex);
+            if (udpTask.IsCompletedSuccessfully && !udpTask.Result.Message.Header.Truncated)
+            {
+                udpCts.Dispose();
+                ObserveTaskFault(tcpTask);
+                LogUpstreamUdpWonAfterTcpStarted(ep, wireSpec.DomainName);
+                return udpTask.Result;
+            }
+
+            ObserveTaskFault(udpTask);
+            udpCts.Dispose();
+
+            try
+            {
+                return await tcpTask.WaitAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                ObserveTaskFault(tcpTask);
+                throw;
+            }
+        }
+
+        if (tcpTask.IsCompletedSuccessfully)
+        {
+            try { udpCts.Cancel(); } catch (ObjectDisposedException) { }
+            ObserveAndDisposeCts(udpTask, udpCts);
+            return await tcpTask;
+        }
+
+        if (!udpTask.IsCompleted)
+        {
+            try
+            {
+                DnsQueryResult lateUdp = await udpTask.WaitAsync(cancellationToken);
+                udpCts.Dispose();
+                if (!lateUdp.Message.Header.Truncated)
+                {
+                    ObserveTaskFault(tcpTask);
+                    return lateUdp;
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                try { udpCts.Cancel(); } catch (ObjectDisposedException) { }
+                ObserveAndDisposeCts(udpTask, udpCts);
+                ObserveTaskFault(tcpTask);
+                throw;
+            }
+            catch (Exception ex) when (ex is TimeoutException or SocketException or IOException or InvalidDataException)
+            {
+                udpCts.Dispose();
+                LogUpstreamUdpFallbackTcp(ep, wireSpec.DomainName, $"Late UDP attempt also failed ({ex.Message})");
+            }
+        }
+        else
+        {
+            ObserveAndDisposeCts(udpTask, udpCts);
+        }
+
+        try
+        {
+            return await tcpTask.WaitAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            ObserveTaskFault(tcpTask);
+            throw;
         }
     }
 
     /// <summary>
-    /// Attaches a continuation observing any fault exception on a canceled background hedge attempt
+    /// Performs a single raw DNS-over-UDP datagram exchange with <paramref name="ep"/> (supporting RFC 6891 §6.2.2
+    /// plain-DNS fallback on <c>BADVERS</c>/<c>FORMERR</c>/<c>NOTIMP</c> without <c>OPT</c>).
+    /// </summary>
+    private async Task<DnsQueryResult> QueryEndpointUdpAsync(
+        IPEndPoint ep,
+        DnsQuerySpec wireSpec,
+        bool recursionDesired,
+        bool useEdns,
+        bool dnssecOk,
+        bool checkingDisabled,
+        TimeSpan perExchangeTimeout,
+        CancellationToken cancellationToken)
+    {
+        bool attemptEdns = useEdns;
+        long deadlineTicks = Environment.TickCount64 + Math.Max(1L, (long)perExchangeTimeout.TotalMilliseconds);
+
+        for (int ednsAttempt = 0; ednsAttempt < 2; ednsAttempt++)
+        {
+            long remainingMs = deadlineTicks - Environment.TickCount64;
+            if (remainingMs <= 0)
+            {
+                throw new TimeoutException($"Upstream UDP query to {ep} timed out after {perExchangeTimeout.TotalSeconds:0.#}s.");
+            }
+
+            using var socket = new Socket(ep.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            using var exchangeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            exchangeCts.CancelAfter(TimeSpan.FromMilliseconds(remainingMs));
+
+            try
+            {
+                await socket.ConnectAsync(ep, exchangeCts.Token);
+
+                ushort txId = (ushort)RandomNumberGenerator.GetInt32(1, ushort.MaxValue + 1);
+                byte[] queryBytes = DnsWireProtocol.BuildUdpDnsQuery(
+                    txId,
+                    wireSpec,
+                    recursionDesired,
+                    attemptEdns,
+                    dnssecOk,
+                    checkingDisabled,
+                    (ushort)Math.Clamp(_options.Listener.MaxResponseUdpSize, 512, 4096));
+
+                await socket.SendAsync(queryBytes, SocketFlags.None, exchangeCts.Token);
+
+                byte[] recvBuffer = new byte[4096];
+                while (true)
+                {
+                    int received = await socket.ReceiveAsync(recvBuffer, SocketFlags.None, exchangeCts.Token);
+                    if (received < 12)
+                    {
+                        throw new InvalidDataException($"UDP DNS response from {ep} too short ({received} bytes).");
+                    }
+
+                    ushort respId = BinaryPrimitives.ReadUInt16BigEndian(recvBuffer.AsSpan(0, 2));
+                    if (respId != txId)
+                    {
+                        continue;
+                    }
+
+                    DnsMessage parsed = DnsWireProtocol.ParseDnsResponse(recvBuffer.AsSpan(0, received), txId, wireSpec, _logger);
+                    uint effectiveRcode = parsed.EffectiveResponseCode;
+                    if (attemptEdns &&
+                        ((parsed.EdnsInfo is null && effectiveRcode is 1 or 4) || effectiveRcode == 16))
+                    {
+                        attemptEdns = false;
+                        break;
+                    }
+
+                    return new DnsQueryResult(ep, ReusedConnection: false, received, TimeSpan.Zero, parsed);
+                }
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Upstream UDP query to {ep} timed out after {perExchangeTimeout.TotalSeconds:0.#}s.");
+            }
+        }
+
+        throw new IOException($"Upstream UDP query to {ep} failed after EDNS fallback.");
+    }
+
+    /// <summary>
+    /// Attaches a synchronous exception observer to a detached background task so unobserved exceptions never escalate.
+    /// </summary>
+    private static void ObserveTaskFault(Task task)
+    {
+        if (task.IsCompleted)
+        {
+            _ = task.Exception;
+            return;
+        }
+
+        _ = task.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.OnlyOnFaulted,
+            TaskScheduler.Default);
+    }
+
+    /// <summary>
+    /// Attaches a continuation observing any fault exception on a canceled background attempt
     /// and disposing its linked <see cref="CancellationTokenSource"/> safely only after completion.
     /// </summary>
     /// <param name="task">Detached background attempt task.</param>
@@ -3136,7 +3504,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             cursor = DnsNameUtil.GetParentDomain(cursor);
         }
 
-        return (".", RootHints.GetRootServers());
+        return (".", RootHints.GetRootServers(_options.EnableIPv6));
     }
 
     /// <summary>
@@ -3196,7 +3564,8 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                     }
                 }
 
-                if (_cache.TryGetEntry(ns.HostName, 28, 1, dnssecOk: false, out CachedRecordResult? cachedAaaa) &&
+                if (_options.EnableIPv6 &&
+                    _cache.TryGetEntry(ns.HostName, 28, 1, dnssecOk: false, out CachedRecordResult? cachedAaaa) &&
                     cachedAaaa!.Kind == CachedResultKind.Positive)
                 {
                     foreach (DnsResourceRecord rr in cachedAaaa.Records)
@@ -3260,28 +3629,31 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
                     if (newlyAddedIps > 0) break;
 
-                    DnsMessage nsAaaaResp = await ResolveWithChasingAsync(
-                        new DnsQuerySpec(nsHost, QType: 28, QClass: 1),
-                        nsDepth + 1,
-                        useEdns,
-                        effectiveDnssecOk: false,
-                        clientDnssecOk: false,
-                        checkingDisabled: false,
-                        perExchangeTimeout,
-                        activeNsResolutions,
-                        new ResolutionMetrics(),
-                        cancellationToken);
-
-                    foreach (DnsResourceRecord rr in nsAaaaResp.Answers)
+                    if (_options.EnableIPv6)
                     {
-                        if (rr.Type == 28 && rr.ParsedData is AddressRecordData addr && IsUsableNameserverIp(addr.Address, 53))
-                        {
-                            allIps.Add(addr.Address);
-                            newlyAddedIps++;
-                        }
-                    }
+                        DnsMessage nsAaaaResp = await ResolveWithChasingAsync(
+                            new DnsQuerySpec(nsHost, QType: 28, QClass: 1),
+                            nsDepth + 1,
+                            useEdns,
+                            effectiveDnssecOk: false,
+                            clientDnssecOk: false,
+                            checkingDisabled: false,
+                            perExchangeTimeout,
+                            activeNsResolutions,
+                            new ResolutionMetrics(),
+                            cancellationToken);
 
-                    if (newlyAddedIps > 0) break;
+                        foreach (DnsResourceRecord rr in nsAaaaResp.Answers)
+                        {
+                            if (rr.Type == 28 && rr.ParsedData is AddressRecordData addr && IsUsableNameserverIp(addr.Address, 53))
+                            {
+                                allIps.Add(addr.Address);
+                                newlyAddedIps++;
+                            }
+                        }
+
+                        if (newlyAddedIps > 0) break;
+                    }
                 }
                 catch (Exception ex) when (ex is TimeoutException or IOException or SocketException or InvalidDataException)
                 {
@@ -3345,10 +3717,19 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 return false;
             }
         }
-        else if (ip.IsIPv6Multicast)
+        else if (ip.AddressFamily == AddressFamily.InterNetworkV6)
         {
-            LogRejectedMulticastLinkLocalIpv6Ns(ep.Address);
-            return false;
+            if (!_options.EnableIPv6)
+            {
+                LogRejectedDisabledIpv6Ns(ep.Address);
+                return false;
+            }
+
+            if (ip.IsIPv6Multicast)
+            {
+                LogRejectedMulticastLinkLocalIpv6Ns(ep.Address);
+                return false;
+            }
         }
 
         return true;
@@ -3356,10 +3737,10 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
     /// <summary>
     /// Validates whether a discovered remote nameserver IP address is safe and permitted per anti-SSRF, self-loop,
-    /// loopback, link-local, multicast, and private network policies.
+    /// IPv6 toggle, loopback, link-local, multicast, and private network policies.
     /// </summary>
     /// <param name="rawIp">Candidate IPv4/IPv6 address.</param>
-    /// <param name="port">Target upstream TCP port.</param>
+    /// <param name="port">Target upstream TCP/UDP port.</param>
     /// <returns><see langword="true"/> if permissible to query; <see langword="false"/> if rejected.</returns>
     private bool IsUsableNameserverIp(IPAddress rawIp, int port)
     {
@@ -3410,6 +3791,12 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         }
         else if (ip.AddressFamily == AddressFamily.InterNetworkV6)
         {
+            if (!_options.EnableIPv6)
+            {
+                LogRejectedDisabledIpv6Ns(rawIp);
+                return false;
+            }
+
             if (ip.IsIPv6Multicast || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal)
             {
                 LogRejectedMulticastLinkLocalIpv6Ns(rawIp);
@@ -3659,8 +4046,8 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         public override int GetHashCode() => HashCode.Combine(_owner, _type, _rawClass, _rdataHex);
     }
 
-    /// <summary>Result returned by an individual upstream endpoint attempt during sequential or hedged resolution.</summary>
-    private sealed record EndpointAttemptResult(DnsMessage? Accepted, IPEndPoint Responder, Exception? Error);
+    /// <summary>Result returned by an individual upstream endpoint attempt during simultaneous resolution.</summary>
+    private sealed record EndpointAttemptResult(DnsMessage? Accepted, DnsMessage? SoftAccepted, IPEndPoint Responder, double RttMs, Exception? Error);
 
     /// <summary>Deduplication key identifying an active SingleFlight resolution step.</summary>
     private sealed record SingleFlightKey(string QName, ushort QType, ushort QClass, bool DnssecOk, bool CheckingDisabled);

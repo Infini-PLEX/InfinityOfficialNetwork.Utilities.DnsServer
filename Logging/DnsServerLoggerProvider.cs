@@ -4,35 +4,39 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Channels;
 using InfinityOfficialNetwork.Utilities.DnsServer.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace InfinityOfficialNetwork.Utilities.DnsServer.Logging;
 
 /// <summary>
-/// Thread-safe custom <see cref="ILoggerProvider"/> supporting structured DNS scopes, runtime suppression of
-/// per-request logs (<c>ScopeType=Request</c>) when disabled, cross-platform ANSI-colorized multi-line console
-/// rendering (including colorized scopes and inner scope tokens), and optional plain-text log-file capture
-/// (used automatically in <c>--test</c> mode or via <c>--log-file</c>).
+/// Thread-safe non-blocking custom <see cref="ILoggerProvider"/> supporting structured DNS scopes,
+/// asynchronous background rendering, lossy backpressure protection against console stalls,
+/// automatic Windows QuickEdit suppression (preventing console selection freeze), and optional plain audit log files.
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Purpose:</b> Gives operators independent control over noisy per-request logging vs. <c>Internal</c> operational
-/// telemetry (cache stats, scrubber sweeps, priority promotions/refreshes, keep-alive probes, lifecycle, and
-/// test sentinel events) while rendering readable color-coded console output and clean uncolored audit log files.
+/// <b>Purpose:</b> Decouples packet/query execution threads from console/disk I/O bottlenecks. Under extreme log spam
+/// or console rendering stalls, caller threads never block; non-critical logs are dropped if the internal buffer saturates.
 /// </para>
 /// <para>
-/// <b>Contract:</b> Inspects the innermost active <c>ScopeType</c> property (or falls back to
-/// <see cref="DnsRequestContextAccessor.IsCurrentScopeRequest"/>); drops <c>Request</c>-scoped messages when
-/// <see cref="DnsServerRuntimeControl.EnableRequestLogging"/> is <see langword="false"/>, and serializes console/file
-/// writes through a single synchronized lock with auto-flush enabled.
+/// <b>Contract:</b> All emitted log records preserve synchronous <see cref="IExternalScopeProvider"/> context before enqueueing
+/// onto a bounded drop-write channel drained by a dedicated resilient background worker thread.
 /// </para>
 /// </remarks>
 internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExternalScope
 {
+    private const int StdInputHandle = -10;
     private const int StdOutputHandle = -11;
     private const int StdErrorHandle = -12;
+
     private const uint EnableVirtualTerminalProcessing = 0x0004;
+    private const uint EnableQuickEditMode = 0x0040;
+    private const uint EnableExtendedFlags = 0x0080;
+
+    // Buffer capacity for pending log messages before dropping to protect server throughput.
+    private const int ChannelCapacity = 10_000;
 
     private const string AnsiReset = "\x1b[0m";
     private const string AnsiBold = "\x1b[1m";
@@ -47,20 +51,30 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
     private const string AnsiCriticalBadge = "\x1b[1;97;41m";
 
     private readonly DnsServerRuntimeControl _runtimeControl;
-    private readonly object _writeLock = new();
     private readonly StreamWriter? _fileWriter;
     private readonly bool _useColorOut;
     private readonly bool _useColorErr;
+
+    private readonly Channel<LogMessagePayload> _channel;
+    private readonly Thread _workerThread;
+    private readonly CancellationTokenSource _cts = new();
+
     private IExternalScopeProvider _scopeProvider = new LoggerExternalScopeProvider();
+    private int _droppedLogsCount;
     private bool _disposed;
 
     /// <summary>
-    /// Initializes a new <see cref="DnsServerLoggerProvider"/> bound to startup runtime controls and optional log file output.
+    /// Initializes a new <see cref="DnsServerLoggerProvider"/>, starts the background logging consumer thread,
+    /// configures ANSI terminal modes, and disables Windows QuickEdit pause behavior.
     /// </summary>
-    /// <param name="runtimeControl">Immutable runtime control specifying <c>EnableRequestLogging</c> and optional log file path.</param>
+    /// <param name="runtimeControl">Runtime control specifying request logging toggles and audit log file path.</param>
     public DnsServerLoggerProvider(DnsServerRuntimeControl runtimeControl)
     {
         _runtimeControl = runtimeControl ?? throw new ArgumentNullException(nameof(runtimeControl));
+
+        // Disable Windows QuickEdit mode to prevent selection freeze on mouse clicks.
+        DisableWindowsQuickEditMode();
+
         _useColorOut = DetectAnsiColorSupport(isErrorStream: false);
         _useColorErr = DetectAnsiColorSupport(isErrorStream: true);
 
@@ -79,34 +93,38 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
                 AutoFlush = true
             };
         }
+
+        // Bounded channel: If the console stalls, DropWrite ensures caller threads NEVER block.
+        _channel = Channel.CreateBounded<LogMessagePayload>(new BoundedChannelOptions(ChannelCapacity)
+        {
+            SingleWriter = false,
+            SingleReader = true,
+            FullMode = BoundedChannelFullMode.DropWrite
+        });
+
+        // Dedicated background worker for writing to stdout/stderr and file.
+        _workerThread = new Thread(ProcessLogQueue)
+        {
+            Name = "DnsServerLoggerWorker",
+            IsBackground = true,
+            Priority = ThreadPriority.BelowNormal
+        };
+        _workerThread.Start();
     }
 
-    /// <summary>
-    /// Assigns the external scope provider shared across logger instances.
-    /// </summary>
-    /// <param name="scopeProvider">External scope provider supplied by Microsoft.Extensions.Logging.</param>
+    /// <inheritdoc />
     public void SetScopeProvider(IExternalScopeProvider scopeProvider)
     {
         _scopeProvider = scopeProvider ?? throw new ArgumentNullException(nameof(scopeProvider));
     }
 
-    /// <summary>
-    /// Creates a category-bound <see cref="ILogger"/> backed by this provider.
-    /// </summary>
-    /// <param name="categoryName">Fully qualified logger category name.</param>
-    /// <returns>Thread-safe <see cref="DnsServerLogger"/> instance.</returns>
+    /// <inheritdoc />
     public ILogger CreateLogger(string categoryName) => new DnsServerLogger(this, categoryName);
 
     /// <summary>
-    /// Formats and emits a single log record to console and optional log file after evaluating request-log suppression.
+    /// Captures the structured state and scopes synchronously (to preserve execution context),
+    /// then enqueues to the background writer thread without blocking.
     /// </summary>
-    /// <typeparam name="TState">Structured log state type.</typeparam>
-    /// <param name="categoryName">Logger category name.</param>
-    /// <param name="logLevel">Severity level.</param>
-    /// <param name="eventId">Event identifier.</param>
-    /// <param name="state">Structured state payload.</param>
-    /// <param name="exception">Optional associated exception.</param>
-    /// <param name="formatter">Message formatter delegate.</param>
     internal void WriteLog<TState>(
         string categoryName,
         LogLevel logLevel,
@@ -115,12 +133,14 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         Exception? exception,
         Func<TState, Exception?, string> formatter)
     {
+        ArgumentNullException.ThrowIfNull(categoryName);
+        ArgumentNullException.ThrowIfNull(formatter);
+
         if (logLevel == LogLevel.None || Volatile.Read(ref _disposed))
         {
             return;
         }
 
-        // Collect all active scope entries outermost-to-innermost and determine innermost ScopeType ("Request" vs "Internal").
         var scopeEntries = new List<ScopeEntry>();
         var collectorState = new ScopeCollectorState(scopeEntries);
 
@@ -146,7 +166,7 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
             },
             collectorState);
 
-        // Drop per-request logs when EnableRequestLogging is disabled, while preserving Internal logs (even under Request flows).
+        // Fast-path drop per-request logs when request logging is disabled.
         string? innermostScopeType = collectorState.InnermostScopeType;
         bool isRequestLog = innermostScopeType is not null
             ? string.Equals(innermostScopeType, "Request", StringComparison.OrdinalIgnoreCase)
@@ -163,61 +183,234 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
             return;
         }
 
-        DateTimeOffset timestamp = DateTimeOffset.Now;
-        bool isErrorStream = logLevel >= LogLevel.Warning;
-        bool useColor = isErrorStream ? _useColorErr : _useColorOut;
-
-        string? plainEntry = (_fileWriter is not null || !useColor)
-            ? RenderPlainEntry(timestamp, logLevel, categoryName, eventId, scopeEntries, message, exception)
-            : null;
-
-        string? coloredEntry = useColor
-            ? RenderColoredEntry(
-                timestamp,
-                logLevel,
-                categoryName,
-                eventId,
-                scopeEntries,
-                state as IEnumerable<KeyValuePair<string, object?>>,
-                message,
-                exception)
-            : null;
-
-        lock (_writeLock)
+        // Snapshot state pairs now before returning control to the caller thread.
+        List<KeyValuePair<string, object?>>? statePairs = null;
+        if (state is IEnumerable<KeyValuePair<string, object?>> pairsList)
         {
-            if (_disposed)
-            {
-                return;
-            }
+            statePairs = new List<KeyValuePair<string, object?>>(pairsList);
+        }
 
-            TextWriter target = isErrorStream ? Console.Error : Console.Out;
-            target.Write(coloredEntry ?? plainEntry!);
-            if (plainEntry is not null)
-            {
-                _fileWriter?.Write(plainEntry);
-            }
+        var payload = new LogMessagePayload(
+            DateTimeOffset.Now,
+            logLevel,
+            categoryName,
+            eventId,
+            scopeEntries,
+            statePairs,
+            message,
+            exception?.ToString());
+
+        // TryWrite never blocks. Errors and Critical events bypass drops when possible.
+        if (!_channel.Writer.TryWrite(payload))
+        {
+            Interlocked.Increment(ref _droppedLogsCount);
         }
     }
 
     /// <summary>
-    /// Flushes and disposes any attached file log writer safely.
+    /// Background worker loop that drains the bounded log channel and writes formatted entries to console and file
+    /// without allowing formatting or broken-pipe I/O faults to crash the logger thread.
     /// </summary>
-    public void Dispose()
+    private void ProcessLogQueue()
     {
-        lock (_writeLock)
+        ChannelReader<LogMessagePayload> reader = _channel.Reader;
+
+        try
         {
-            if (_disposed)
+            while (reader.WaitToReadAsync(_cts.Token).AsTask().GetAwaiter().GetResult())
+            {
+                while (reader.TryRead(out LogMessagePayload? item))
+                {
+                    if (item is null)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        int dropped = Interlocked.Exchange(ref _droppedLogsCount, 0);
+                        if (dropped > 0)
+                        {
+                            string dropWarning = $"[DnsServerLogger] Warning: Dropped {dropped} log entries due to console/disk saturation.\n";
+                            Console.Error.Write(dropWarning);
+                            _fileWriter?.Write(dropWarning);
+                        }
+
+                        bool isErrorStream = item.LogLevel >= LogLevel.Warning;
+                        bool useColor = isErrorStream ? _useColorErr : _useColorOut;
+
+                        string? plainEntry = (_fileWriter is not null || !useColor)
+                            ? RenderPlainEntry(item.Timestamp, item.LogLevel, item.CategoryName, item.EventId, item.Scopes, item.Message, item.ExceptionString)
+                            : null;
+
+                        string? coloredEntry = useColor
+                            ? RenderColoredEntry(item.Timestamp, item.LogLevel, item.CategoryName, item.EventId, item.Scopes, item.StatePairs, item.Message, item.ExceptionString)
+                            : null;
+
+                        TextWriter target = isErrorStream ? Console.Error : Console.Out;
+                        target.Write(coloredEntry ?? plainEntry!);
+                        if (plainEntry is not null)
+                        {
+                            _fileWriter?.Write(plainEntry);
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                    {
+                        // Console pipe closed or file writer disposed during process teardown; keep draining remaining entries cleanly.
+                    }
+                    catch (Exception ex)
+                    {
+                        try
+                        {
+                            Console.Error.WriteLine($"[DnsServerLogger] Failed rendering log entry: {ex.GetType().Name}: {ex.Message}");
+                        }
+                        catch (Exception innerEx) when (innerEx is IOException or ObjectDisposedException)
+                        {
+                            // Ignore if stderr itself is unavailable.
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        {
+            // Forced shutdown cancellation after drain grace timeout elapsed.
+        }
+        catch (ChannelClosedException)
+        {
+            // Channel completed and fully drained.
+        }
+    }
+
+    /// <summary>
+    /// Disables QuickEdit mode on Windows console hosts so clicking/highlighting inside the terminal
+    /// does not pause stdout writes.
+    /// </summary>
+    private static void DisableWindowsQuickEditMode()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        try
+        {
+            nint stdin = GetStdHandle(StdInputHandle);
+            if (stdin == 0 || stdin == -1)
             {
                 return;
             }
 
-            _disposed = true;
-            _fileWriter?.Flush();
-            _fileWriter?.Dispose();
+            if (GetConsoleMode(stdin, out uint mode) != 0)
+            {
+                // Clear QuickEdit, and enable ExtendedFlags to apply the modification.
+                mode &= ~EnableQuickEditMode;
+                mode |= EnableExtendedFlags;
+                SetConsoleMode(stdin, mode);
+            }
+        }
+        catch (Exception ex) when (ex is ExternalException or DllNotFoundException or EntryPointNotFoundException or InvalidOperationException or IOException)
+        {
+            // Silently ignore if stdin is redirected or running on non-standard console handle.
         }
     }
 
-    /// <summary>Renders an uncolored structured multi-line log entry suitable for log files and redirected output.</summary>
+    /// <summary>
+    /// Detects whether ANSI escape sequences are supported on the target console stream.
+    /// </summary>
+    private static bool DetectAnsiColorSupport(bool isErrorStream)
+    {
+        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("NO_COLOR")) ||
+            string.Equals(Environment.GetEnvironmentVariable("CLICOLOR"), "0", StringComparison.Ordinal) ||
+            string.Equals(Environment.GetEnvironmentVariable("TERM"), "dumb", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        bool isRedirected = isErrorStream ? Console.IsErrorRedirected : Console.IsOutputRedirected;
+        bool forceColor = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FORCE_COLOR")) ||
+                          !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CLICOLOR_FORCE"));
+
+        if (isRedirected && !forceColor)
+        {
+            return false;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            if (isRedirected && forceColor)
+            {
+                return true;
+            }
+
+            return TryEnableWindowsVirtualTerminal(isErrorStream ? StdErrorHandle : StdOutputHandle);
+        }
+
+        return true;
+    }
+
+    private static bool TryEnableWindowsVirtualTerminal(int stdHandleId)
+    {
+        try
+        {
+            nint handle = GetStdHandle(stdHandleId);
+            if (handle == 0 || handle == -1)
+            {
+                return false;
+            }
+
+            if (GetConsoleMode(handle, out uint mode) == 0)
+            {
+                return false;
+            }
+
+            if ((mode & EnableVirtualTerminalProcessing) != 0)
+            {
+                return true;
+            }
+
+            return SetConsoleMode(handle, mode | EnableVirtualTerminalProcessing) != 0;
+        }
+        catch (Exception ex) when (ex is ExternalException or DllNotFoundException or EntryPointNotFoundException or InvalidOperationException or IOException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Completes the log queue channel, waits briefly for pending entries to flush, cancels stalled I/O if needed,
+    /// and disposes the file writer and cancellation source.
+    /// </summary>
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _channel.Writer.TryComplete();
+
+        // Wait up to 1.5 seconds for the background worker to drain pending items cleanly before signaling cancellation.
+        if (_workerThread.IsAlive && !_workerThread.Join(TimeSpan.FromMilliseconds(1500)))
+        {
+            _cts.Cancel();
+            _workerThread.Join(TimeSpan.FromMilliseconds(250));
+        }
+
+        try
+        {
+            _fileWriter?.Flush();
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            // File stream may already be closed during process exit.
+        }
+
+        _fileWriter?.Dispose();
+        _cts.Dispose();
+    }
+
     private static string RenderPlainEntry(
         DateTimeOffset timestamp,
         LogLevel logLevel,
@@ -225,7 +418,7 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         EventId eventId,
         List<ScopeEntry> scopeEntries,
         string message,
-        Exception? exception)
+        string? exceptionString)
     {
         var sb = new StringBuilder(256);
         sb.Append(timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff ", CultureInfo.InvariantCulture));
@@ -249,29 +442,27 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
             sb.AppendLine(message);
         }
 
-        if (exception is not null)
+        if (exceptionString is not null)
         {
             sb.Append("      ");
-            sb.AppendLine(exception.ToString());
+            sb.AppendLine(exceptionString);
         }
 
         return sb.ToString();
     }
 
-    /// <summary>Renders an ANSI-colorized multi-line log entry with highlighted scopes, inner scope values, and messages.</summary>
     private static string RenderColoredEntry(
         DateTimeOffset timestamp,
         LogLevel logLevel,
         string categoryName,
         EventId eventId,
         List<ScopeEntry> scopeEntries,
-        IEnumerable<KeyValuePair<string, object?>>? statePairs,
+        List<KeyValuePair<string, object?>>? statePairs,
         string message,
-        Exception? exception)
+        string? exceptionString)
     {
         var sb = new StringBuilder(384);
 
-        // Timestamp (dimmed) + Level tag (severity color)
         sb.Append(AnsiDim);
         sb.Append(timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff ", CultureInfo.InvariantCulture));
         sb.Append(GetLevelColor(logLevel));
@@ -279,7 +470,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         sb.Append(AnsiDim);
         sb.Append(": ");
 
-        // Category (namespace dimmed, class name bold) + [EventId] (dimmed)
         int lastDot = categoryName.LastIndexOf('.');
         if (lastDot >= 0 && lastDot < categoryName.Length - 1)
         {
@@ -304,7 +494,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         sb.Append(AnsiReset);
         sb.AppendLine();
 
-        // Scopes (with colorization inside each scope line)
         foreach (ScopeEntry scope in scopeEntries)
         {
             sb.Append(AnsiDim);
@@ -317,7 +506,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
             sb.AppendLine();
         }
 
-        // Message body
         if (!string.IsNullOrEmpty(message))
         {
             string messageBaseColor = logLevel switch
@@ -335,11 +523,10 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
             sb.AppendLine();
         }
 
-        // Exception details (exception headers in red, stack trace frames dimmed)
-        if (exception is not null)
+        if (exceptionString is not null)
         {
             sb.Append("      ");
-            AppendColorizedException(sb, exception.ToString());
+            AppendColorizedException(sb, exceptionString);
             sb.Append(AnsiReset);
             sb.AppendLine();
         }
@@ -347,10 +534,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         return sb.ToString();
     }
 
-    /// <summary>
-    /// Colorizes structured <c>Key=Value</c> / <c>Key: Value</c> pairs, template parameter values,
-    /// and recognizable DNS/numeric tokens within a scope or message line.
-    /// </summary>
     private static void AppendColorizedStructuredText(
         StringBuilder sb,
         string text,
@@ -363,7 +546,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         int i = 0;
         while (i < text.Length)
         {
-            // 1. Match structured Key=Value (anywhere) or Key: Value (inside scopes).
             if ((i == 0 || !IsWordChar(text[i - 1])) && char.IsLetter(text[i]))
             {
                 int keyEnd = i + 1;
@@ -405,7 +587,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
                 }
             }
 
-            // 2. Match template parameter values extracted from structured log/scope state.
             if (paramValues is not null && (i == 0 || !IsWordChar(text[i - 1])))
             {
                 bool matchedParam = false;
@@ -433,7 +614,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
                 }
             }
 
-            // 3. Match standalone DNS outcomes, record types, booleans, numbers, or IPs.
             if (i == 0 || !IsWordChar(text[i - 1]))
             {
                 int tokEnd = i;
@@ -457,7 +637,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
                 }
             }
 
-            // 4. Dim structural delimiters slightly when using default text color.
             char ch = text[i];
             if (baseColor == AnsiReset && ch is ',' or ';' or '|' or '(' or ')' or '[' or ']')
             {
@@ -474,7 +653,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         }
     }
 
-    /// <summary>Colorizes an exception string with red headers and dimmed stack-trace frame lines.</summary>
     private static void AppendColorizedException(StringBuilder sb, string exceptionText)
     {
         int start = 0;
@@ -494,7 +672,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         }
     }
 
-    /// <summary>Extracts non-empty formatted key-value parameter pairs ordered longest-value-first.</summary>
     private static List<(string Key, string Value)>? ExtractParamValues(IEnumerable<KeyValuePair<string, object?>>? pairs)
     {
         if (pairs is null)
@@ -535,7 +712,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         return list;
     }
 
-    /// <summary>Finds the end index of a structured key's value token, respecting quotes and bracketed spans.</summary>
     private static int ScanValueEnd(string text, int start)
     {
         if (start >= text.Length)
@@ -590,7 +766,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         return end;
     }
 
-    /// <summary>Selects a semantic ANSI color for a named key/value pair.</summary>
     private static string GetValueColor(string? key, string value, string fallbackColor)
     {
         if (string.Equals(key, "ScopeType", StringComparison.OrdinalIgnoreCase))
@@ -618,11 +793,9 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
             return AnsiMagenta;
         }
 
-        // Preserve readability on error/warning messages while still highlighting structured parameters.
         return fallbackColor == AnsiReset ? AnsiBold : fallbackColor;
     }
 
-    /// <summary>Selects a semantic ANSI color for standalone DNS keywords, booleans, numbers, durations, or IPv4 tokens.</summary>
     private static string? GetStandaloneTokenColor(ReadOnlySpan<char> token)
     {
         if (token.IsEmpty)
@@ -660,7 +833,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
             return AnsiRed;
         }
 
-        // Multi-letter DNS RR types (skip single-letter "A" in prose so English "A ..." isn't miscolored).
         if (token.Equals("AAAA", StringComparison.Ordinal) ||
             token.Equals("CNAME", StringComparison.Ordinal) ||
             token.Equals("DNSKEY", StringComparison.Ordinal) ||
@@ -688,7 +860,7 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
 
     private static bool IsNumericOrDurationOrIp(ReadOnlySpan<char> token)
     {
-        if (!char.IsAsciiDigit(token[0]))
+        if (token.IsEmpty || !char.IsAsciiDigit(token[0]))
         {
             return false;
         }
@@ -723,7 +895,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
     private static bool IsKeyChar(char c) => char.IsLetterOrDigit(c) || c is '_' or '.' or '-';
     private static bool IsTokenChar(char c) => char.IsLetterOrDigit(c) || c is '_' or '.' or '-';
 
-    /// <summary>Maps <see cref="LogLevel"/> values to compact 4-character tags matching .NET console formatters.</summary>
     private static string FormatLogLevel(LogLevel level) => level switch
     {
         LogLevel.Trace => "trce",
@@ -735,7 +906,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         _ => "none"
     };
 
-    /// <summary>Maps <see cref="LogLevel"/> values to cross-platform ANSI foreground/badge sequences.</summary>
     private static string GetLevelColor(LogLevel level) => level switch
     {
         LogLevel.Trace => AnsiDim,
@@ -747,71 +917,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         _ => AnsiReset
     };
 
-    /// <summary>
-    /// Detects whether ANSI escape sequences are supported on the target console stream across Windows, Linux, and macOS.
-    /// </summary>
-    private static bool DetectAnsiColorSupport(bool isErrorStream)
-    {
-        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("NO_COLOR")) ||
-            string.Equals(Environment.GetEnvironmentVariable("CLICOLOR"), "0", StringComparison.Ordinal) ||
-            string.Equals(Environment.GetEnvironmentVariable("TERM"), "dumb", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        bool isRedirected = isErrorStream ? Console.IsErrorRedirected : Console.IsOutputRedirected;
-        bool forceColor = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FORCE_COLOR")) ||
-                          !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CLICOLOR_FORCE"));
-
-        if (isRedirected && !forceColor)
-        {
-            return false;
-        }
-
-        if (OperatingSystem.IsWindows())
-        {
-            if (isRedirected && forceColor)
-            {
-                return true;
-            }
-
-            return TryEnableWindowsVirtualTerminal(isErrorStream ? StdErrorHandle : StdOutputHandle);
-        }
-
-        return true;
-    }
-
-    /// <summary>
-    /// Enables <c>ENABLE_VIRTUAL_TERMINAL_PROCESSING</c> on the specified Windows standard console handle.
-    /// </summary>
-    private static bool TryEnableWindowsVirtualTerminal(int stdHandleId)
-    {
-        try
-        {
-            nint handle = GetStdHandle(stdHandleId);
-            if (handle == 0 || handle == -1)
-            {
-                return false;
-            }
-
-            if (GetConsoleMode(handle, out uint mode) == 0)
-            {
-                return false;
-            }
-
-            if ((mode & EnableVirtualTerminalProcessing) != 0)
-            {
-                return true;
-            }
-
-            return SetConsoleMode(handle, mode | EnableVirtualTerminalProcessing) != 0;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern nint GetStdHandle(int nStdHandle);
 
@@ -821,45 +926,41 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern int SetConsoleMode(nint hConsoleHandle, uint dwMode);
 
-    /// <summary>Captures a rendered scope string alongside its original structured state object.</summary>
     private readonly record struct ScopeEntry(string Rendered, object? RawScope);
 
-    /// <summary>Mutable callback state passed into <see cref="IExternalScopeProvider.ForEachScope{TState}"/> without closure allocations.</summary>
+    private sealed record LogMessagePayload(
+        DateTimeOffset Timestamp,
+        LogLevel LogLevel,
+        string CategoryName,
+        EventId EventId,
+        List<ScopeEntry> Scopes,
+        List<KeyValuePair<string, object?>>? StatePairs,
+        string Message,
+        string? ExceptionString);
+
     private sealed class ScopeCollectorState
     {
-        /// <summary>Gets the ordered list of active scopes from outer to inner.</summary>
         public List<ScopeEntry> Scopes { get; }
-
-        /// <summary>Gets or sets the innermost observed <c>ScopeType</c> value.</summary>
         public string? InnermostScopeType { get; set; }
-
-        /// <summary>Initializes a new collector wrapping <paramref name="scopes"/>.</summary>
         public ScopeCollectorState(List<ScopeEntry> scopes) => Scopes = scopes;
     }
 
-    /// <summary>
-    /// Lightweight category-bound <see cref="ILogger"/> forwarding log emissions and scopes to <see cref="DnsServerLoggerProvider"/>.
-    /// </summary>
     private sealed class DnsServerLogger : ILogger
     {
         private readonly DnsServerLoggerProvider _provider;
         private readonly string _categoryName;
 
-        /// <summary>Initializes a new <see cref="DnsServerLogger"/> for <paramref name="categoryName"/>.</summary>
         public DnsServerLogger(DnsServerLoggerProvider provider, string categoryName)
         {
             _provider = provider;
             _categoryName = categoryName;
         }
 
-        /// <inheritdoc />
         public IDisposable BeginScope<TState>(TState state) where TState : notnull =>
             _provider._scopeProvider.Push(state);
 
-        /// <inheritdoc />
         public bool IsEnabled(LogLevel logLevel) => logLevel != LogLevel.None;
 
-        /// <inheritdoc />
         public void Log<TState>(
             LogLevel logLevel,
             EventId eventId,

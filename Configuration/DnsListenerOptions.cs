@@ -41,4 +41,7 @@ internal sealed class DnsListenerOptions
 
     /// <summary>Maximum UDP response payload size clamped to <c>512..4096</c> (default <c>1232</c> per DNS Flag Day 2020).</summary>
     public int MaxResponseUdpSize { get; set; } = 1232;
+
+    /// <summary>Listener-level toggle for IPv6 support.</summary>
+    public bool? EnableIPv6 { get; set; }
 }

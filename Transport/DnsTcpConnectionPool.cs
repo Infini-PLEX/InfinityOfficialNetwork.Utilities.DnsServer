@@ -279,14 +279,18 @@ internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
                 _loggerFactory.CreateLogger<TcpServerWorker>(),
                 _poolCts.Token);
 
+            if (!replacement.TryEnqueue(workItem))
+            {
+                if (Volatile.Read(ref _disposeState) != 0)
+                {
+                    throw new ObjectDisposedException(nameof(DnsTcpConnectionPool));
+                }
+                throw new IOException($"Failed to enqueue query to initial TCP worker for {endPoint}.");
+            }
+
             _workers[endPoint] = replacement;
             _drainingWorkers[endPoint] = replacement.Completion;
             replacement.EnsureStarted();
-
-            if (!replacement.TryEnqueue(workItem))
-            {
-                throw new ObjectDisposedException(nameof(DnsTcpConnectionPool));
-            }
 
             Log_CreatedTcpWorker(endPoint, predecessorCompletion is not null, initialDsoUnsupported);
 
