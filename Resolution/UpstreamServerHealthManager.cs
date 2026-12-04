@@ -106,8 +106,28 @@ internal sealed partial class UpstreamServerHealthManager
     }
 
     /// <summary>
+    /// Determines whether TCP has been disabled/banned for <paramref name="endPoint"/> due to repeated failures
+    /// to establish or sustain a working TCP connection.
+    /// </summary>
+    /// <param name="endPoint">Candidate upstream server endpoint.</param>
+    /// <param name="nowTicks">Current monotonic millisecond clock (<see cref="Environment.TickCount64"/>).</param>
+    /// <returns><see langword="true"/> if TCP socket opens should be completely avoided; otherwise <see langword="false"/>.</returns>
+    public bool IsTcpDisabled(IPEndPoint endPoint, long nowTicks)
+    {
+        if (!_endpoints.TryGetValue(endPoint, out EndpointHealthEntry? entry))
+        {
+            return false;
+        }
+
+        lock (entry.StateLock)
+        {
+            return entry.IsTcpPermanentlyDisabled || nowTicks < entry.TcpDisabledUntilTicks;
+        }
+    }
+
+    /// <summary>
     /// Determines whether <paramref name="endPoint"/> recently exceeded consecutive TCP connection rejections
-    /// and is inside its TCP-rejection cooldown window.
+    /// or has TCP disabled, and is inside its cooldown window.
     /// </summary>
     /// <param name="endPoint">Candidate upstream server endpoint.</param>
     /// <param name="nowTicks">Current monotonic millisecond clock.</param>
@@ -121,7 +141,7 @@ internal sealed partial class UpstreamServerHealthManager
 
         lock (entry.StateLock)
         {
-            return nowTicks < entry.TcpRejectedUntilTicks;
+            return entry.IsTcpPermanentlyDisabled || nowTicks < entry.TcpRejectedUntilTicks || nowTicks < entry.TcpDisabledUntilTicks;
         }
     }
 
@@ -159,12 +179,14 @@ internal sealed partial class UpstreamServerHealthManager
     }
 
     /// <summary>
-    /// Records a successful TCP handshake or reused socket response, clearing active TCP rejection / timeout streaks
+    /// Records a successful TCP handshake or reused socket response, clearing active TCP rejection / timeout streaks,
+    /// clearing TCP establishment failure streaks only after proven long-term connection reuse/lifetime,
     /// and gradually recovering shrunk adaptive keep-alive timings toward baseline configuration.
     /// </summary>
     /// <param name="endPoint">Remote upstream endpoint.</param>
     /// <param name="wasReused"><see langword="true"/> if an already-open pooled TCP connection handled the exchange successfully.</param>
-    public void RecordTcpTransportConnectedOrReused(IPEndPoint endPoint, bool wasReused)
+    /// <param name="socketAgeMs">Observed lifetime of the TCP socket in milliseconds.</param>
+    public void RecordTcpTransportConnectedOrReused(IPEndPoint endPoint, bool wasReused, long socketAgeMs)
     {
         EndpointHealthEntry entry = GetOrCreateEntry(endPoint);
         long baselineIdleMs = Math.Max(1000L, (long)_options.Upstream.KeepAlive.IdleTimeout.TotalMilliseconds);
@@ -179,6 +201,16 @@ internal sealed partial class UpstreamServerHealthManager
             entry.ConsecutiveTcpRejections = 0;
             entry.TcpRejectedUntilTicks = 0;
             entry.ConsecutiveTcpTimeouts = 0;
+
+            if (!entry.IsTcpPermanentlyDisabled && (wasReused || socketAgeMs >= 10_000L))
+            {
+                entry.ConsecutiveTcpEstablishmentFailures = 0;
+                entry.TcpDisabledUntilTicks = 0;
+                if (wasReused && socketAgeMs >= 10_000L)
+                {
+                    entry.TcpEstablishmentBanCount = 0;
+                }
+            }
 
             if (wasReused &&
                 (entry.AdaptiveIdleTimeoutMs < baselineIdleMs ||
@@ -206,7 +238,7 @@ internal sealed partial class UpstreamServerHealthManager
 
     /// <summary>
     /// Records a TCP transport-level fault (refused handshake, connect/exchange timeout, or peer connection reset/EOF)
-    /// to trigger TCP-rejection throttling or adaptively shorten persistent TCP keep-alive durations.
+    /// to trigger TCP-rejection throttling, temporary/permanent TCP banning, or adaptively shorten persistent TCP keep-alive durations.
     /// </summary>
     /// <param name="endPoint">Remote upstream endpoint.</param>
     /// <param name="status">Classified <see cref="TcpWorkerExchangeStatus"/> describing the TCP fault.</param>
@@ -228,6 +260,12 @@ internal sealed partial class UpstreamServerHealthManager
         bool logTcpRejected = false;
         int rejCount = 0;
         long rejCooldownMs = 0;
+        bool logTcpTempDisabled = false;
+        bool logTcpPermDisabled = false;
+        int estFailures = 0;
+        int banCount = 0;
+        int permBanCycles = 0;
+        double banMinutes = 0;
         bool logAdaptiveShrink = false;
         long newIdleMs = 0;
         long newKaMs = 0;
@@ -239,6 +277,38 @@ internal sealed partial class UpstreamServerHealthManager
             bool isRefusal = status == TcpWorkerExchangeStatus.ConnectRefused ||
                              (socketError is SocketError.ConnectionRefused or SocketError.ConnectionReset &&
                               status == TcpWorkerExchangeStatus.ConnectFailed);
+
+            bool isEstablishmentFailure = status is TcpWorkerExchangeStatus.ConnectTimedOut or TcpWorkerExchangeStatus.ConnectRefused or TcpWorkerExchangeStatus.ConnectFailed ||
+                                          (status == TcpWorkerExchangeStatus.ConnectionBroken && socketAgeMs < 10_000L);
+
+            if (isEstablishmentFailure && !entry.IsTcpPermanentlyDisabled && now >= entry.TcpDisabledUntilTicks)
+            {
+                entry.ConsecutiveTcpEstablishmentFailures++;
+                int threshold = Math.Max(1, _options.Upstream.Retry.TcpEstablishmentFailureThreshold);
+                if (entry.ConsecutiveTcpEstablishmentFailures >= threshold)
+                {
+                    estFailures = entry.ConsecutiveTcpEstablishmentFailures;
+                    entry.ConsecutiveTcpEstablishmentFailures = 0;
+                    entry.TcpEstablishmentBanCount++;
+                    banCount = entry.TcpEstablishmentBanCount;
+
+                    permBanCycles = Math.Max(0, _options.Upstream.Retry.TcpEstablishmentPermanentDisableCycles);
+                    long banMs = Math.Max(0L, (long)_options.Upstream.Retry.TcpEstablishmentBanDuration.TotalMilliseconds);
+
+                    if (banMs == 0 || (permBanCycles > 0 && entry.TcpEstablishmentBanCount >= permBanCycles))
+                    {
+                        entry.IsTcpPermanentlyDisabled = true;
+                        entry.TcpDisabledUntilTicks = long.MaxValue;
+                        logTcpPermDisabled = true;
+                    }
+                    else
+                    {
+                        entry.TcpDisabledUntilTicks = now + banMs;
+                        banMinutes = banMs / 60000.0;
+                        logTcpTempDisabled = true;
+                    }
+                }
+            }
 
             if (isRefusal)
             {
@@ -299,6 +369,15 @@ internal sealed partial class UpstreamServerHealthManager
                     }
                 }
             }
+        }
+
+        if (logTcpPermDisabled)
+        {
+            Log_TcpEstablishmentPermanentlyDisabled(endPoint, estFailures, banCount);
+        }
+        else if (logTcpTempDisabled)
+        {
+            Log_TcpEstablishmentTemporarilyDisabled(endPoint, estFailures, banMinutes, banCount, permBanCycles);
         }
 
         if (logTcpRejected)
@@ -379,8 +458,9 @@ internal sealed partial class UpstreamServerHealthManager
         long now = Environment.TickCount64;
         return candidates
             .OrderBy(ep => IsBackedOff(ep, now) ? 1 : 0)
+            .ThenBy(ep => IsTcpDisabled(ep, now) ? 1 : 0)
             .ThenBy(ep => (!preferUdp && IsTcpRejected(ep, now)) ? 1 : 0)
-            .ThenBy(ep => GetEstimatedRttScore(ep) + Random.Shared.Next(0, 16) + (IsTcpRejected(ep, now) ? 250.0 : 0.0))
+            .ThenBy(ep => GetEstimatedRttScore(ep) + Random.Shared.Next(0, 16) + (IsTcpRejected(ep, now) || IsTcpDisabled(ep, now) ? 250.0 : 0.0))
             .ToList();
     }
 
@@ -481,6 +561,10 @@ internal sealed partial class UpstreamServerHealthManager
         public int ConsecutiveTcpRejections { get; set; }
         public long TcpRejectedUntilTicks { get; set; }
         public int ConsecutiveTcpTimeouts { get; set; }
+        public int ConsecutiveTcpEstablishmentFailures { get; set; }
+        public int TcpEstablishmentBanCount { get; set; }
+        public long TcpDisabledUntilTicks { get; set; }
+        public bool IsTcpPermanentlyDisabled { get; set; }
 
         public long AdaptiveIdleTimeoutMs { get; set; }
         public long AdaptiveKeepAliveIntervalMs { get; set; }
@@ -502,6 +586,18 @@ internal sealed partial class UpstreamServerHealthManager
         Message = "Upstream {EndPoint} backed off after {Failures} consecutive failures (BackoffMs={BackoffMs}ms): {Reason}")]
     private partial void Log_EndpointBackedOff(IPEndPoint endPoint, int failures, long backoffMs, string reason);
 
+    /// <summary>Logs temporary TCP ban activation after consecutive short-lived TCP establishment failures.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Upstream server {EndPoint} failed to establish a long-term TCP connection ({Failures} consecutive failures, Cycle={Cycle}/{MaxCycles}); disabling TCP for {BanMinutes:0.#}m.")]
+    private partial void Log_TcpEstablishmentTemporarilyDisabled(IPEndPoint endPoint, int failures, double banMinutes, int cycle, int maxCycles);
+
+    /// <summary>Logs permanent TCP ban after exhausting TCP establishment ban cycles.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Upstream server {EndPoint} permanently disabled for TCP after repeated long-term connection establishment failures ({Failures} failures in Cycle={Cycle}); TCP opens will no longer be attempted.")]
+    private partial void Log_TcpEstablishmentPermanentlyDisabled(IPEndPoint endPoint, int failures, int cycle);
+
     /// <summary>Logs marking an upstream endpoint as TCP-rejected after consecutive handshake refusals.</summary>
     [LoggerMessage(
         Level = LogLevel.Warning,
@@ -510,7 +606,7 @@ internal sealed partial class UpstreamServerHealthManager
 
     /// <summary>Logs adaptive shrinking of TCP idle timeout and keep-alive cadence after premature drops or timeouts.</summary>
     [LoggerMessage(
-        Level = LogLevel.Information,
+        Level = LogLevel.Debug,
         Message = "Shrunk adaptive TCP keepalive for {EndPoint}: IdleTimeout={IdleMs}ms, KeepAlive={KeepAliveMs}ms (Trigger={Trigger}, SocketAgeMs={SocketAgeMs}ms).")]
     private partial void Log_ShrunkAdaptiveTcpKeepAlive(IPEndPoint endPoint, long idleMs, long keepAliveMs, string trigger, long socketAgeMs);
 

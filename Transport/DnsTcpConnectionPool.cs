@@ -136,7 +136,16 @@ internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
         CancellationToken cancellationToken)
     {
         DnsLogScope? capturedScope = DnsRequestContextAccessor.CurrentScopeObject;
-        long exchangeDeadlineTicks = Environment.TickCount64 + Math.Max(1L, (long)queryTimeout.TotalMilliseconds);
+        long now = Environment.TickCount64;
+
+        if (_healthManager.IsTcpDisabled(endPoint, now))
+        {
+            return UpstreamExchangeResult.Failed(
+                TcpWorkerExchangeStatus.ConnectFailed,
+                $"TCP transport is disabled for {endPoint} due to persistent connection establishment failures.");
+        }
+
+        long exchangeDeadlineTicks = now + Math.Max(1L, (long)queryTimeout.TotalMilliseconds);
         UpstreamExchangeResult? lastFailure = null;
 
         // Execute up to 2 attempts under a single shared exchange deadline so reconnect retries cannot double timeouts.
@@ -253,7 +262,7 @@ internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
                     socketAgeMs: workerResult.SocketAgeMs);
             }
 
-            _healthManager.RecordTcpTransportConnectedOrReused(endPoint, workerResult.WasReusedConnection);
+            _healthManager.RecordTcpTransportConnectedOrReused(endPoint, workerResult.WasReusedConnection, workerResult.SocketAgeMs);
 
             // Apply any RFC 7828 server idle timeout or immediate close(0) advertisement.
             if (parsed.EdnsInfo?.KeepaliveTimeoutCs is ushort timeoutUnits)
@@ -300,6 +309,14 @@ internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
             worker = null;
             failureStatus = TcpWorkerExchangeStatus.PoolDisposed;
             errorMessage = "TCP connection pool is disposed.";
+            return false;
+        }
+
+        if (_healthManager.IsTcpDisabled(endPoint, Environment.TickCount64))
+        {
+            worker = null;
+            failureStatus = TcpWorkerExchangeStatus.ConnectFailed;
+            errorMessage = $"TCP transport is disabled for {endPoint} due to persistent connection establishment failures.";
             return false;
         }
 

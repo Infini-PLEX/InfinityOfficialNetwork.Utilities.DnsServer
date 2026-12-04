@@ -169,6 +169,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
         {
             Log_TcpBindFailed(ex, _bindIp, _options.Listener.TcpPort);
             tcpListener.Stop();
+            tcpListener.Dispose();
             _udpSocket.Dispose();
             _udpSocket = null;
             throw;
@@ -244,7 +245,12 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
 
         // Close sockets so pending ReceiveFromAsync / AcceptTcpClientAsync unblock promptly.
         try { _udpSocket?.Dispose(); } catch (Exception ex) { Log_CloseUdpSocketException(ex); }
-        try { _tcpListener?.Stop(); } catch (Exception ex) { Log_CloseTcpListenerException(ex); }
+        try
+        {
+            _tcpListener?.Stop();
+            _tcpListener?.Dispose();
+        }
+        catch (Exception ex) { Log_CloseTcpListenerException(ex); }
 
         if (_udpAcceptTask is not null)
         {
@@ -311,7 +317,10 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                 long reqId = Interlocked.Increment(ref _nextRequestSeq);
                 if (!IsValidClientSourceEndPoint(clientEndPoint))
                 {
-                    Log_DroppedInvalidUdpSource(reqId, result.ReceivedBytes, clientEndPoint);
+                    if (_runtimeControl.EnableRequestLogging)
+                    {
+                        Log_DroppedInvalidUdpSource(reqId, result.ReceivedBytes, clientEndPoint);
+                    }
                     continue;
                 }
 
@@ -334,7 +343,10 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             }
             catch (SocketException ex)
             {
-                Log_UdpReceiveError(ex, ex.SocketErrorCode, ex.Message);
+                if (_runtimeControl.EnableRequestLogging)
+                {
+                    Log_UdpReceiveError(ex, ex.SocketErrorCode, ex.Message);
+                }
             }
             catch (Exception ex)
             {
@@ -370,16 +382,22 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
 
                 if (remoteEp is IPEndPoint ipEp && !IsValidClientSourceEndPoint(ipEp))
                 {
-                    Log_RejectedInvalidTcpSource(ipEp);
+                    if (_runtimeControl.EnableRequestLogging)
+                    {
+                        Log_RejectedInvalidTcpSource(ipEp);
+                    }
                     client.Dispose();
                     continue;
                 }
 
                 if (!_tcpConnectionLimit.Wait(0))
                 {
-                    Log_TcpConnectionLimitReached(
-                        _options.Listener.MaxConcurrentTcpConnections,
-                        remoteEp?.ToString() ?? "unknown");
+                    if (_runtimeControl.EnableRequestLogging)
+                    {
+                        Log_TcpConnectionLimitReached(
+                            _options.Listener.MaxConcurrentTcpConnections,
+                            remoteEp?.ToString() ?? "unknown");
+                    }
                     client.Dispose();
                     continue;
                 }
@@ -405,7 +423,10 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             }
             catch (SocketException ex)
             {
-                Log_TcpAcceptError(ex, ex.SocketErrorCode, ex.Message);
+                if (_runtimeControl.EnableRequestLogging)
+                {
+                    Log_TcpAcceptError(ex, ex.SocketErrorCode, ex.Message);
+                }
             }
             catch (Exception ex)
             {

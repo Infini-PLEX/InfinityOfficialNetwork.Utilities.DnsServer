@@ -129,6 +129,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
 
                     int evictedCacheEntries = _cache.ScrubExpiredEntries();
                     int evictedZoneStates = _dnssecValidator.ScrubExpiredZoneTrustStates();
+                    _ = _resolver.ScrubTransientState();
                     if (evictedCacheEntries > 0 || evictedZoneStates > 0)
                     {
                         Log_ScrubberSweptExpired(evictedCacheEntries, evictedZoneStates);
@@ -251,6 +252,9 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                 {
                     _activeScrapeTasks.TryRemove(scrapeTask, out _);
                 }
+
+                // Slight inter-domain pacing delay to smooth socket allocation bursts upon loading hundreds of startup domains.
+                await Task.Delay(25, stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -385,6 +389,13 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
             {
                 if (_deferredScrapes.TryRemove(new KeyValuePair<(string, ushort, bool), (long, DomainScrapeTarget)>(kvp.Key, kvp.Value)))
                 {
+                    using IDisposable? deferredScope = _logger.BeginScope(new DnsLogScope(
+                        ("ScopeType", "Internal"),
+                        ("InternalScope", "DnsCacheScrubber.DomainScrape"),
+                        ("ScrapeDomain", kvp.Value.Target.Domain),
+                        ("ScrapeQClass", DnsTypes.FormatClass(kvp.Value.Target.QClass)),
+                        ("DnssecOk", kvp.Value.Target.DnssecOk)));
+
                     bool requeued = _cache.EnqueueDomainScrape(
                         kvp.Value.Target.Domain,
                         kvp.Value.Target.QClass,
@@ -651,7 +662,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
 
     /// <summary>Logs releasing a previously deferred priority domain scrape back onto the scrape queue.</summary>
     [LoggerMessage(
-        Level = LogLevel.Information,
+        Level = LogLevel.Debug,
         Message = "Deferral period elapsed for priority domain {Domain}; Requeued={Requeued}.")]
     private partial void Log_DomainScrapeDeferralElapsed(string domain, bool requeued);
 

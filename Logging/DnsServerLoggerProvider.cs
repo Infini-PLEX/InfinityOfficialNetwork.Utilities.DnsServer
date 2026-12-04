@@ -154,6 +154,34 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
                         if (string.Equals(kvp.Key, "ScopeType", StringComparison.Ordinal) && kvp.Value is string st)
                         {
                             callbackState.InnermostScopeType = st;
+                            if (string.Equals(st, "Request", StringComparison.OrdinalIgnoreCase))
+                            {
+                                callbackState.IsQueryRelated = true;
+                            }
+                        }
+                        else if (string.Equals(kvp.Key, "ResolutionId", StringComparison.Ordinal) ||
+                                 string.Equals(kvp.Key, "ResolveTarget", StringComparison.Ordinal) ||
+                                 string.Equals(kvp.Key, "ResolveType", StringComparison.Ordinal) ||
+                                 string.Equals(kvp.Key, "ScrapeDomain", StringComparison.Ordinal) ||
+                                 string.Equals(kvp.Key, "ScrapeQClass", StringComparison.Ordinal) ||
+                                 string.Equals(kvp.Key, "UpstreamWorker", StringComparison.Ordinal) ||
+                                 string.Equals(kvp.Key, "ProbeType", StringComparison.Ordinal) ||
+                                 string.Equals(kvp.Key, "RequestId", StringComparison.Ordinal) ||
+                                 string.Equals(kvp.Key, "QueryId", StringComparison.Ordinal) ||
+                                 string.Equals(kvp.Key, "DnsTxId", StringComparison.Ordinal) ||
+                                 string.Equals(kvp.Key, "QName", StringComparison.Ordinal))
+                        {
+                            callbackState.IsQueryRelated = true;
+                        }
+                        else if (string.Equals(kvp.Key, "InternalScope", StringComparison.Ordinal) && kvp.Value is string iscope)
+                        {
+                            if (iscope.StartsWith("DnsCacheScrubber.DomainScrape", StringComparison.OrdinalIgnoreCase) ||
+                                iscope.StartsWith("DnsCacheScrubber.PriorityRefresh", StringComparison.OrdinalIgnoreCase) ||
+                                iscope.StartsWith("TcpServerWorker", StringComparison.OrdinalIgnoreCase) ||
+                                iscope.StartsWith("TcpKeepAliveProbe", StringComparison.OrdinalIgnoreCase))
+                            {
+                                callbackState.IsQueryRelated = true;
+                            }
                         }
                     }
                 }
@@ -166,13 +194,19 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
             },
             collectorState);
 
-        // Fast-path drop per-request logs when request logging is disabled.
+        // Fast-path drop all query-related logs (client requests, background scrapes/refreshes, and upstream transport queries)
+        // when request logging is disabled, preserving strictly operational server banners, cache/upstream stats, and fatal crashes.
         string? innermostScopeType = collectorState.InnermostScopeType;
         bool isRequestLog = innermostScopeType is not null
             ? string.Equals(innermostScopeType, "Request", StringComparison.OrdinalIgnoreCase)
             : DnsRequestContextAccessor.IsCurrentScopeRequest;
 
-        if (!_runtimeControl.EnableRequestLogging && isRequestLog)
+        bool isQueryRelated = isRequestLog
+            || collectorState.IsQueryRelated
+            || DnsRequestContextAccessor.IsCurrentScopeQueryRelated
+            || IsQueryRelatedCategory(categoryName);
+
+        if (!_runtimeControl.EnableRequestLogging && isQueryRelated)
         {
             return;
         }
@@ -942,7 +976,20 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
     {
         public List<ScopeEntry> Scopes { get; }
         public string? InnermostScopeType { get; set; }
+        public bool IsQueryRelated { get; set; }
         public ScopeCollectorState(List<ScopeEntry> scopes) => Scopes = scopes;
+    }
+
+    private static bool IsQueryRelatedCategory(string categoryName)
+    {
+        return categoryName.EndsWith(".DnsRecursiveResolver", StringComparison.Ordinal) ||
+               categoryName.EndsWith(".UpstreamTransportExecutor", StringComparison.Ordinal) ||
+               categoryName.EndsWith(".DnsTcpConnectionPool", StringComparison.Ordinal) ||
+               categoryName.EndsWith(".UpstreamServerHealthManager", StringComparison.Ordinal) ||
+               categoryName.EndsWith(".DnsSpecialUseHandler", StringComparison.Ordinal) ||
+               categoryName.EndsWith(".DnssecValidator", StringComparison.Ordinal) ||
+               categoryName.EndsWith(".DnsWireProtocol", StringComparison.Ordinal) ||
+               categoryName.EndsWith(".DnsRecordCache", StringComparison.Ordinal);
     }
 
     private sealed class DnsServerLogger : ILogger

@@ -52,7 +52,7 @@ internal interface IDnsRecursiveResolver
     /// <param name="useEdns">Whether to advertise EDNS0 in upstream queries.</param>
     /// <param name="dnssecOk">Whether the client requested DNSSEC (<c>DO=1</c>) records in responses.</param>
     /// <param name="perExchangeTimeout">Timeout ceiling per individual upstream query exchange.</param>
-    /// <param name="totalBudget">Overall end-to-end resolution budget before throwing <see cref="TimeoutException"/>.</param>
+    /// <param name="totalBudget">Overall end-to-end resolution budget before cleanly returning <c>SERVFAIL</c>.</param>
     /// <param name="cancellationToken">Server shutdown or client disconnect cancellation token.</param>
     /// <param name="checkingDisabled">Whether the client requested Checking Disabled (<c>CD=1</c>) bypassing <c>Bogus</c> failure.</param>
     /// <returns>A <see cref="RecursiveResolutionResult"/> containing the resolved message and attribution metrics.</returns>
@@ -108,4 +108,10 @@ internal interface IDnsRecursiveResolver
     /// </summary>
     /// <returns>Snapshot list of <see cref="UpstreamEndpointStats"/> sorted by endpoint string.</returns>
     IReadOnlyList<UpstreamEndpointStats> GetUpstreamEndpointStatsSnapshot();
+
+    /// <summary>
+    /// Removes expired transient unreachable-zone backoff entries held by the resolver.
+    /// </summary>
+    /// <returns>Number of expired unreachable-zone entries evicted.</returns>
+    int ScrubTransientState();
 }

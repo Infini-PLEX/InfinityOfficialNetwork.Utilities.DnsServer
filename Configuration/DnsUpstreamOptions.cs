@@ -67,6 +67,15 @@ internal sealed class DnsUpstreamRetryOptions
 
     /// <summary>Cooldown duration during which TCP-rejected endpoints avoid redundant proactive TCP opens.</summary>
     public TimeSpan TcpRejectionCooldown { get; set; } = TimeSpan.FromMinutes(3);
+
+    /// <summary>Consecutive failures to establish or sustain a working TCP connection before banning TCP for an upstream endpoint.</summary>
+    public int TcpEstablishmentFailureThreshold { get; set; } = 3;
+
+    /// <summary>Duration during which an endpoint that repeatedly failed TCP establishment is banned from TCP socket opens (TimeSpan.Zero escalates immediately).</summary>
+    public TimeSpan TcpEstablishmentBanDuration { get; set; } = TimeSpan.FromHours(2);
+
+    /// <summary>Number of TCP establishment failure ban cycles before permanently disabling TCP for an upstream endpoint (0 disables permanent escalation).</summary>
+    public int TcpEstablishmentPermanentDisableCycles { get; set; } = 2;
 }
 
 /// <summary>

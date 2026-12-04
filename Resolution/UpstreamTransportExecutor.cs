@@ -193,7 +193,7 @@ internal sealed partial class UpstreamTransportExecutor
         CancellationToken cancellationToken)
     {
         long now = Environment.TickCount64;
-        bool hasHealthyTcpPeer = rankedCandidates.Any(ep => !_healthManager.IsTcpRejected(ep, now));
+        bool hasHealthyTcpPeer = rankedCandidates.Any(ep => !_healthManager.IsTcpRejected(ep, now) && !_healthManager.IsTcpDisabled(ep, now));
         bool allowTcpFallbackForRejected = isFinalRound || rankedCandidates.Count == 1 || !hasHealthyTcpPeer;
 
         int queriesSent = 0;
@@ -387,6 +387,13 @@ internal sealed partial class UpstreamTransportExecutor
     {
         if (!_options.Upstream.EnableUdp)
         {
+            if (_healthManager.IsTcpDisabled(ep, Environment.TickCount64))
+            {
+                return UpstreamExchangeResult.Failed(
+                    TcpWorkerExchangeStatus.ConnectFailed,
+                    $"TCP transport is disabled for {ep} due to persistent connection establishment failures.");
+            }
+
             return await _pool.QueryEndPointAsync(
                 ep,
                 wireSpec,
@@ -435,9 +442,10 @@ internal sealed partial class UpstreamTransportExecutor
                 ? "TC=1 truncated datagram"
                 : (udpResult.ErrorMessage ?? udpResult.Status.ToString());
 
-            if (!truncated &&
-                !allowTcpFallbackForRejected &&
-                _healthManager.IsTcpRejected(ep, Environment.TickCount64))
+            if (_healthManager.IsTcpDisabled(ep, Environment.TickCount64) ||
+                (!truncated &&
+                 !allowTcpFallbackForRejected &&
+                 _healthManager.IsTcpRejected(ep, Environment.TickCount64)))
             {
                 Log_SkippingTcpFallbackForRejectedPeer(ep, wireSpec.DomainName, reason);
                 return udpResult;
@@ -461,15 +469,18 @@ internal sealed partial class UpstreamTransportExecutor
             return UpstreamExchangeResult.Failed(TcpWorkerExchangeStatus.Canceled, "Upstream exchange canceled while waiting for UDP fallback delay.");
         }
 
-        // If endpoint is currently marked TCP-rejected and healthier alternatives are racing, avoid opening futile TCP
-        // sockets and continue awaiting the live UDP exchange until perExchangeTimeout/cancellation.
-        if (!allowTcpFallbackForRejected && _healthManager.IsTcpRejected(ep, Environment.TickCount64))
+        // If endpoint has TCP disabled or is currently marked TCP-rejected, avoid opening futile TCP sockets
+        // and continue awaiting the live UDP exchange until perExchangeTimeout/cancellation.
+        long nowTicks = Environment.TickCount64;
+        bool tcpDisabled = _healthManager.IsTcpDisabled(ep, nowTicks);
+        if (tcpDisabled || (!allowTcpFallbackForRejected && _healthManager.IsTcpRejected(ep, nowTicks)))
         {
-            Log_SkippingTcpFallbackForRejectedPeer(ep, wireSpec.DomainName, "TCP-rejection cooldown active");
+            string skipReason = tcpDisabled ? "TCP permanently/long-term disabled" : "TCP-rejection cooldown active";
+            Log_SkippingTcpFallbackForRejectedPeer(ep, wireSpec.DomainName, skipReason);
             UpstreamExchangeResult waitedUdp = await udpTask;
             udpCts.Dispose();
 
-            if (waitedUdp.IsSuccess && waitedUdp.Result!.Message.Header.Truncated)
+            if (waitedUdp.IsSuccess && waitedUdp.Result!.Message.Header.Truncated && !tcpDisabled)
             {
                 Log_UpstreamUdpFallbackTcp(ep, wireSpec.DomainName, "TC=1 truncated datagram");
                 return await _pool.QueryEndPointAsync(
@@ -613,88 +624,230 @@ internal sealed partial class UpstreamTransportExecutor
             }
 
             using var socket = new Socket(ep.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
-            using var exchangeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            exchangeCts.CancelAfter(TimeSpan.FromMilliseconds(remainingMs));
+            var abortState = new SocketAbortState(socket);
+            using var deadlineTimer = new Timer(
+                static s => ((SocketAbortState)s!).Abort(2),
+                abortState,
+                TimeSpan.FromMilliseconds(Math.Min(remainingMs, int.MaxValue)),
+                Timeout.InfiniteTimeSpan);
+            using CancellationTokenRegistration cancelReg = cancellationToken.Register(
+                static s => ((SocketAbortState)s!).Abort(1),
+                abortState);
+            using var saea = new SocketAsyncEventArgs();
 
-            try
+            byte[] queryBytes = wireQuery.Value!;
+            saea.RemoteEndPoint = ep;
+            (SocketError connErr, _, int connAbort) = await ExecuteSaeaOperationAsync(
+                abortState,
+                saea,
+                cancellationToken,
+                static (sock, args) => sock.ConnectAsync(args));
+
+            if (connErr != SocketError.Success || connAbort != 0)
             {
-                await socket.ConnectAsync(ep, exchangeCts.Token);
-                await socket.SendAsync(wireQuery.Value!, SocketFlags.None, exchangeCts.Token);
-
-                byte[] recvBuffer = new byte[4096];
-                while (true)
-                {
-                    int received = await socket.ReceiveAsync(recvBuffer, SocketFlags.None, exchangeCts.Token);
-                    if (received < 12)
-                    {
-                        return UpstreamExchangeResult.Failed(
-                            TcpWorkerExchangeStatus.ProtocolError,
-                            $"UDP DNS response from {ep} too short ({received} bytes).");
-                    }
-
-                    ushort respId = BinaryPrimitives.ReadUInt16BigEndian(recvBuffer.AsSpan(0, 2));
-                    if (respId != txId)
-                    {
-                        continue;
-                    }
-
-                    WireParseResult<DnsMessage> parsedResult = DnsWireProtocol.TryParseDnsResponse(
-                        recvBuffer.AsSpan(0, received),
-                        txId,
-                        wireSpec,
-                        _logger);
-
-                    if (!parsedResult.IsSuccess)
-                    {
-                        return UpstreamExchangeResult.Failed(
-                            TcpWorkerExchangeStatus.ProtocolError,
-                            parsedResult.ErrorMessage ?? $"Malformed UDP DNS response from {ep}.");
-                    }
-
-                    DnsMessage parsed = parsedResult.Value!;
-                    uint effectiveRcode = parsed.EffectiveResponseCode;
-                    if (attemptEdns &&
-                        ((parsed.EdnsInfo is null && effectiveRcode is 1 or 4) || effectiveRcode == 16))
-                    {
-                        attemptEdns = false;
-                        break;
-                    }
-
-                    return UpstreamExchangeResult.Succeeded(
-                        new DnsQueryResult(ep, ReusedConnection: false, received, TimeSpan.Zero, parsed));
-                }
+                abortState.MarkExchangeComplete();
+                return MapUdpSocketFailure(ep, perExchangeTimeout, connErr, connAbort, cancellationToken);
             }
-            catch (OperationCanceledException)
+
+            saea.RemoteEndPoint = null;
+            saea.SetBuffer(queryBytes, 0, queryBytes.Length);
+            (SocketError sendErr, _, int sendAbort) = await ExecuteSaeaOperationAsync(
+                abortState,
+                saea,
+                cancellationToken,
+                static (sock, args) => sock.SendAsync(args));
+
+            if (sendErr != SocketError.Success || sendAbort != 0)
             {
-                if (cancellationToken.IsCancellationRequested)
+                abortState.MarkExchangeComplete();
+                return MapUdpSocketFailure(ep, perExchangeTimeout, sendErr, sendAbort, cancellationToken);
+            }
+
+            byte[] recvBuffer = new byte[4096];
+            while (true)
+            {
+                saea.RemoteEndPoint = null;
+                saea.SetBuffer(recvBuffer, 0, recvBuffer.Length);
+                (SocketError recvErr, int received, int recvAbort) = await ExecuteSaeaOperationAsync(
+                    abortState,
+                    saea,
+                    cancellationToken,
+                    static (sock, args) => sock.ReceiveAsync(args));
+
+                if (recvErr != SocketError.Success || recvAbort != 0)
                 {
-                    return UpstreamExchangeResult.Failed(TcpWorkerExchangeStatus.Canceled, "Upstream UDP query canceled.");
+                    abortState.MarkExchangeComplete();
+                    return MapUdpSocketFailure(ep, perExchangeTimeout, recvErr, recvAbort, cancellationToken);
                 }
 
-                return UpstreamExchangeResult.Failed(
-                    TcpWorkerExchangeStatus.TimedOut,
-                    $"Upstream UDP query to {ep} timed out after {perExchangeTimeout.TotalSeconds:0.#}s.");
-            }
-            catch (SocketException ex)
-            {
-                TcpWorkerExchangeStatus status = ex.SocketErrorCode switch
+                if (received < 12)
                 {
-                    SocketError.ConnectionRefused => TcpWorkerExchangeStatus.ConnectRefused,
-                    SocketError.TimedOut => TcpWorkerExchangeStatus.TimedOut,
-                    SocketError.ConnectionReset or SocketError.Shutdown or SocketError.ConnectionAborted => TcpWorkerExchangeStatus.ConnectionBroken,
-                    _ => TcpWorkerExchangeStatus.ConnectFailed
-                };
-                return UpstreamExchangeResult.Failed(status, ex.Message, ex.SocketErrorCode);
-            }
-            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
-            {
-                return UpstreamExchangeResult.Failed(TcpWorkerExchangeStatus.ConnectionBroken, ex.Message);
+                    abortState.MarkExchangeComplete();
+                    return UpstreamExchangeResult.Failed(
+                        TcpWorkerExchangeStatus.ProtocolError,
+                        $"UDP DNS response from {ep} too short ({received} bytes).");
+                }
+
+                ushort respId = BinaryPrimitives.ReadUInt16BigEndian(recvBuffer.AsSpan(0, 2));
+                if (respId != txId)
+                {
+                    continue;
+                }
+
+                WireParseResult<DnsMessage> parsedResult = DnsWireProtocol.TryParseDnsResponse(
+                    recvBuffer.AsSpan(0, received),
+                    txId,
+                    wireSpec,
+                    _logger);
+
+                if (!parsedResult.IsSuccess)
+                {
+                    abortState.MarkExchangeComplete();
+                    return UpstreamExchangeResult.Failed(
+                        TcpWorkerExchangeStatus.ProtocolError,
+                        parsedResult.ErrorMessage ?? $"Malformed UDP DNS response from {ep}.");
+                }
+
+                DnsMessage parsed = parsedResult.Value!;
+                uint effectiveRcode = parsed.EffectiveResponseCode;
+                if (attemptEdns &&
+                    ((parsed.EdnsInfo is null && effectiveRcode is 1 or 4) || effectiveRcode == 16))
+                {
+                    abortState.MarkExchangeComplete();
+                    attemptEdns = false;
+                    break;
+                }
+
+                abortState.MarkExchangeComplete();
+                return UpstreamExchangeResult.Succeeded(
+                    new DnsQueryResult(ep, ReusedConnection: false, received, TimeSpan.Zero, parsed));
             }
         }
 
         return UpstreamExchangeResult.Failed(
             TcpWorkerExchangeStatus.ProtocolError,
             $"Upstream UDP query to {ep} failed after EDNS fallback.");
+    }
+
+    private static async Task<(SocketError Error, int BytesTransferred, int AbortReason)> ExecuteSaeaOperationAsync(
+        SocketAbortState abortState,
+        SocketAsyncEventArgs saea,
+        CancellationToken cancellationToken,
+        Func<Socket, SocketAsyncEventArgs, bool> startOp)
+    {
+        var tcs = new TaskCompletionSource<(SocketError Error, int Bytes)>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        void OnCompleted(object? _, SocketAsyncEventArgs args) =>
+            tcs.TrySetResult((args.SocketError, args.BytesTransferred));
+
+        saea.Completed += OnCompleted;
+        try
+        {
+            bool pending;
+            lock (abortState.Gate)
+            {
+                if (abortState.AbortReason != 0)
+                {
+                    return (SocketError.OperationAborted, 0, abortState.AbortReason);
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    abortState.AbortReason = 1;
+                    return (SocketError.OperationAborted, 0, 1);
+                }
+
+                pending = startOp(abortState.Socket, saea);
+                if (!pending)
+                {
+                    return (saea.SocketError, saea.BytesTransferred, saea.SocketError == SocketError.Success ? 0 : abortState.AbortReason);
+                }
+            }
+
+            (SocketError err, int bytes) = await tcs.Task;
+            int reason = err == SocketError.Success ? 0 : Volatile.Read(ref abortState.AbortReason);
+            return (err, bytes, reason);
+        }
+        finally
+        {
+            saea.Completed -= OnCompleted;
+        }
+    }
+
+    private static UpstreamExchangeResult MapUdpSocketFailure(
+        IPEndPoint ep,
+        TimeSpan perExchangeTimeout,
+        SocketError socketError,
+        int abortReason,
+        CancellationToken cancellationToken)
+    {
+        if (abortReason == 1 || cancellationToken.IsCancellationRequested)
+        {
+            return UpstreamExchangeResult.Failed(TcpWorkerExchangeStatus.Canceled, "Upstream UDP query canceled.");
+        }
+
+        if (abortReason == 2 || socketError == SocketError.TimedOut)
+        {
+            return UpstreamExchangeResult.Failed(
+                TcpWorkerExchangeStatus.TimedOut,
+                $"Upstream UDP query to {ep} timed out after {perExchangeTimeout.TotalSeconds:0.#}s.",
+                SocketError.TimedOut);
+        }
+
+        TcpWorkerExchangeStatus status = socketError switch
+        {
+            SocketError.ConnectionRefused => TcpWorkerExchangeStatus.ConnectRefused,
+            SocketError.TimedOut => TcpWorkerExchangeStatus.TimedOut,
+            SocketError.ConnectionReset or SocketError.Shutdown or SocketError.ConnectionAborted => TcpWorkerExchangeStatus.ConnectionBroken,
+            _ => TcpWorkerExchangeStatus.ConnectFailed
+        };
+
+        return UpstreamExchangeResult.Failed(
+            status,
+            $"Upstream UDP exchange with {ep} failed ({socketError}).",
+            socketError);
+    }
+
+    private sealed class SocketAbortState
+    {
+        public readonly Socket Socket;
+        public readonly object Gate = new();
+        public bool ExchangeDone;
+        public int AbortReason;
+
+        public SocketAbortState(Socket socket) => Socket = socket;
+
+        public void Abort(int reason)
+        {
+            lock (Gate)
+            {
+                if (ExchangeDone)
+                {
+                    return;
+                }
+
+                if (AbortReason == 0)
+                {
+                    AbortReason = reason;
+                }
+
+                try
+                {
+                    Socket.Dispose();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+
+        public void MarkExchangeComplete()
+        {
+            lock (Gate)
+            {
+                ExchangeDone = true;
+            }
+        }
     }
 
     private static Task WaitForCancellationSignalAsync(CancellationToken cancellationToken)

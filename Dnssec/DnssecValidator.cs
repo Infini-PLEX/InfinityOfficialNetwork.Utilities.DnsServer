@@ -241,6 +241,10 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                 if (matchingSigs.Count == 0)
                 {
                     ZoneTrustEntry chainTrust = await EstablishChainTrustForNameAsync(owner, fetchRecordAsync, cancellationToken);
+                    if (chainTrust.Status == DnssecStatus.Indeterminate)
+                    {
+                        return DnssecStatus.Indeterminate;
+                    }
                     if (chainTrust.Status == DnssecStatus.Insecure)
                     {
                         anyInsecure = true;
@@ -260,6 +264,10 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                         fetchRecordAsync,
                         cancellationToken);
 
+                if (sigStatus == DnssecStatus.Indeterminate)
+                {
+                    return DnssecStatus.Indeterminate;
+                }
                 if (sigStatus == DnssecStatus.Bogus)
                 {
                     return DnssecStatus.Bogus;
@@ -285,6 +293,10 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                             fetchRecordAsync,
                             cancellationToken);
 
+                        if (wcStatus == DnssecStatus.Indeterminate)
+                        {
+                            return DnssecStatus.Indeterminate;
+                        }
                         if (wcStatus == DnssecStatus.Bogus)
                         {
                             return DnssecStatus.Bogus;
@@ -320,6 +332,10 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                     fetchRecordAsync,
                     cancellationToken);
 
+                if (negStatus == DnssecStatus.Indeterminate)
+                {
+                    return DnssecStatus.Indeterminate;
+                }
                 if (negStatus == DnssecStatus.Bogus)
                 {
                     return DnssecStatus.Bogus;
@@ -387,6 +403,10 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         }
 
         ZoneTrustEntry signerTrust = await EstablishChainTrustForZoneCutAsync(signerZone, fetchRecordAsync, cancellationToken);
+        if (signerTrust.Status == DnssecStatus.Indeterminate)
+        {
+            return DnssecStatus.Indeterminate;
+        }
         if (signerTrust.Status == DnssecStatus.Insecure)
         {
             return DnssecStatus.Insecure;
@@ -605,6 +625,10 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         }
 
         ZoneTrustEntry zoneTrust = await EstablishChainTrustForNameAsync(candidateZone, fetchRecordAsync, cancellationToken);
+        if (zoneTrust.Status == DnssecStatus.Indeterminate)
+        {
+            return DnssecStatus.Indeterminate;
+        }
         if (zoneTrust.Status == DnssecStatus.Insecure)
         {
             return DnssecStatus.Insecure;
@@ -750,6 +774,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         string owner = DnsNameUtil.NormalizeFqdn(rrSet[0].Name);
         bool sawAnySupportedSig = false;
         bool sawBogusSignerChain = false;
+        bool sawIndeterminateSignerChain = false;
         bool sawUnsupportedAlg = false;
 
         foreach (DnsResourceRecord sigRr in matchingSigs)
@@ -765,6 +790,11 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             }
 
             ZoneTrustEntry signerTrust = await EstablishChainTrustForZoneCutAsync(signerZone, fetchRecordAsync, cancellationToken);
+            if (signerTrust.Status == DnssecStatus.Indeterminate)
+            {
+                sawIndeterminateSignerChain = true;
+                continue;
+            }
             if (signerTrust.Status == DnssecStatus.Insecure)
             {
                 return (DnssecStatus.Insecure, false, signerZone, null);
@@ -787,6 +817,11 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             {
                 return (DnssecStatus.Secure, true, signerTrust.ZoneName, sigData);
             }
+        }
+
+        if (sawIndeterminateSignerChain && !sawBogusSignerChain && !sawAnySupportedSig)
+        {
+            return (DnssecStatus.Indeterminate, false, null, null);
         }
 
         if (sawUnsupportedAlg && !sawAnySupportedSig && !sawBogusSignerChain && matchingSigs.Count > 0)
@@ -843,7 +878,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             }
 
             ZoneTrustEntry step = await ValidateChildStepAsync(childName, current, fetchRecordAsync, cancellationToken);
-            if (step.Status is DnssecStatus.Insecure or DnssecStatus.Bogus)
+            if (step.Status is DnssecStatus.Insecure or DnssecStatus.Bogus or DnssecStatus.Indeterminate)
             {
                 return step;
             }
@@ -891,7 +926,10 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         DnssecRecordFetchAsync fetchRecordAsync,
         CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new ZoneTrustEntry(".", DnssecStatus.Indeterminate, Array.Empty<DnskeyWithRaw>(), 0);
+        }
 
         long now = Environment.TickCount64;
         if (_zoneTrustCache.TryGetValue(".", out ZoneTrustEntry? cached) && now < cached.ExpiresAtTicks)
@@ -905,7 +943,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                 () => ComputeAndCacheRootTrustAsync(fetchRecordAsync),
                 LazyThreadSafetyMode.ExecutionAndPublication));
 
-        return await lazy.Value.WaitAsync(cancellationToken);
+        return await AwaitZoneTrustWithCancellationAsync(".", lazy.Value, cancellationToken);
     }
 
     /// <summary>
@@ -922,6 +960,11 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         try
         {
             DnsMessage keyMsg = await fetchRecordAsync(".", 48, 1, ct);
+            if (ct.IsCancellationRequested || keyMsg.EffectiveResponseCode == 2)
+            {
+                return new ZoneTrustEntry(".", DnssecStatus.Indeterminate, Array.Empty<DnskeyWithRaw>(), 0);
+            }
+
             List<DnsResourceRecord> keys = keyMsg.Answers
                 .Where(r => r.Type == 48 && DnsNameUtil.NormalizeFqdn(r.Name) == "." && r.ParsedData is DnskeyRecordData)
                 .ToList();
@@ -997,7 +1040,10 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         DnssecRecordFetchAsync fetchRecordAsync,
         CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new ZoneTrustEntry(childName, DnssecStatus.Indeterminate, Array.Empty<DnskeyWithRaw>(), 0);
+        }
 
         Lazy<Task<ZoneTrustEntry>> lazy = _inFlightZoneChecks.GetOrAdd(
             childName,
@@ -1005,7 +1051,42 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                 () => ComputeAndCacheChildStepAsync(childName, parentTrust, fetchRecordAsync),
                 LazyThreadSafetyMode.ExecutionAndPublication));
 
-        return await lazy.Value.WaitAsync(cancellationToken);
+        return await AwaitZoneTrustWithCancellationAsync(childName, lazy.Value, cancellationToken);
+    }
+
+    private static async Task<ZoneTrustEntry> AwaitZoneTrustWithCancellationAsync(
+        string zoneName,
+        Task<ZoneTrustEntry> trustTask,
+        CancellationToken cancellationToken)
+    {
+        if (trustTask.IsCompleted)
+        {
+            return await trustTask;
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new ZoneTrustEntry(zoneName, DnssecStatus.Indeterminate, Array.Empty<DnskeyWithRaw>(), 0);
+        }
+
+        var cancelTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration reg = cancellationToken.Register(
+            static state => ((TaskCompletionSource)state!).TrySetResult(),
+            cancelTcs);
+
+        Task finished = await Task.WhenAny(trustTask, cancelTcs.Task);
+        if (finished != trustTask)
+        {
+            _ = trustTask.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.OnlyOnFaulted,
+                TaskScheduler.Default);
+
+            return new ZoneTrustEntry(zoneName, DnssecStatus.Indeterminate, Array.Empty<DnskeyWithRaw>(), 0);
+        }
+
+        return await trustTask;
     }
 
     /// <summary>
@@ -1034,6 +1115,10 @@ internal sealed partial class DnssecValidator : IDnssecValidator
 
             long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             DnsMessage dsMsg = await fetchRecordAsync(childName, 43, 1, ct);
+            if (ct.IsCancellationRequested || dsMsg.EffectiveResponseCode == 2)
+            {
+                return new ZoneTrustEntry(childName, DnssecStatus.Indeterminate, Array.Empty<DnskeyWithRaw>(), 0);
+            }
 
             List<DnsResourceRecord> dsRecords = dsMsg.Answers
                 .Where(r => r.Type == 43 && DnsNameUtil.NormalizeFqdn(r.Name) == childName && r.ParsedData is DsRecordData)
@@ -1072,6 +1157,11 @@ internal sealed partial class DnssecValidator : IDnssecValidator
 
                 // Fetch child DNSKEY (48) and verify at least one child ZSK/KSK matches a trusted DS + signs the DNSKEY RRSet.
                 DnsMessage keyMsg = await fetchRecordAsync(childName, 48, 1, ct);
+                if (ct.IsCancellationRequested || keyMsg.EffectiveResponseCode == 2)
+                {
+                    return new ZoneTrustEntry(childName, DnssecStatus.Indeterminate, Array.Empty<DnskeyWithRaw>(), 0);
+                }
+
                 List<DnsResourceRecord> childKeys = keyMsg.Answers
                     .Where(r => r.Type == 48 && DnsNameUtil.NormalizeFqdn(r.Name) == childName && r.ParsedData is DnskeyRecordData)
                     .ToList();

@@ -141,6 +141,15 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         if (retry.TcpRejectionCooldown < TimeSpan.Zero)
             failures.Add("Upstream.Retry.TcpRejectionCooldown cannot be negative.");
 
+        if (retry.TcpEstablishmentFailureThreshold < 1)
+            failures.Add("Upstream.Retry.TcpEstablishmentFailureThreshold must be >= 1.");
+
+        if (retry.TcpEstablishmentBanDuration < TimeSpan.Zero)
+            failures.Add("Upstream.Retry.TcpEstablishmentBanDuration cannot be negative.");
+
+        if (retry.TcpEstablishmentPermanentDisableCycles < 0)
+            failures.Add("Upstream.Retry.TcpEstablishmentPermanentDisableCycles cannot be negative.");
+
         DnsUpstreamKeepAliveOptions keepAlive = upstream.KeepAlive;
         if (keepAlive.IdleTimeout <= TimeSpan.Zero)
             failures.Add("Upstream.KeepAlive.IdleTimeout must be positive.");

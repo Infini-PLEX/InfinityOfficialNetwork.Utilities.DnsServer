@@ -30,10 +30,12 @@ internal static class DnsRequestContextAccessor
     /// <param name="Merged">Cumulative dictionary of all active scope properties from root to leaf.</param>
     /// <param name="FormattedScope">Pre-rendered <see cref="DnsLogScope"/> reflecting <paramref name="Merged"/>.</param>
     /// <param name="IsRequestScope"><see langword="true"/> when the innermost <c>ScopeType</c> is <c>Request</c>.</param>
+    /// <param name="IsQueryRelated"><see langword="true"/> when the scope pertains to query resolution, domain scraping, or upstream transport.</param>
     private sealed record ScopeSnapshot(
         IReadOnlyDictionary<string, object?> Merged,
         DnsLogScope FormattedScope,
-        bool IsRequestScope);
+        bool IsRequestScope,
+        bool IsQueryRelated);
 
     private static readonly AsyncLocal<ScopeSnapshot?> CurrentScope = new();
 
@@ -47,6 +49,12 @@ internal static class DnsRequestContextAccessor
     /// Gets a value indicating whether the active async-local execution scope represents a client request (<c>ScopeType=Request</c>).
     /// </summary>
     public static bool IsCurrentScopeRequest => CurrentScope.Value?.IsRequestScope ?? false;
+
+    /// <summary>
+    /// Gets a value indicating whether the active async-local execution scope represents a client request,
+    /// background scrape/refresh, or upstream transport query resolution operation.
+    /// </summary>
+    public static bool IsCurrentScopeQueryRelated => CurrentScope.Value?.IsQueryRelated ?? false;
 
     /// <summary>
     /// Looks up a single property value from the active async-local DNS scope dictionary.
@@ -107,19 +115,48 @@ internal static class DnsRequestContextAccessor
             : new Dictionary<string, object?>(contextEntries.Length, StringComparer.Ordinal);
 
         bool isRequest = previous?.IsRequestScope ?? false;
+        bool isQuery = previous?.IsQueryRelated ?? false;
         foreach ((string key, object? value) in contextEntries)
         {
             merged[key] = value;
             if (string.Equals(key, "ScopeType", StringComparison.Ordinal) && value is string st)
             {
-                isRequest = string.Equals(st, "Request", StringComparison.OrdinalIgnoreCase);
+                if (string.Equals(st, "Request", StringComparison.OrdinalIgnoreCase))
+                {
+                    isRequest = true;
+                    isQuery = true;
+                }
+            }
+            else if (string.Equals(key, "ResolutionId", StringComparison.Ordinal) ||
+                     string.Equals(key, "ResolveTarget", StringComparison.Ordinal) ||
+                     string.Equals(key, "ResolveType", StringComparison.Ordinal) ||
+                     string.Equals(key, "ScrapeDomain", StringComparison.Ordinal) ||
+                     string.Equals(key, "ScrapeQClass", StringComparison.Ordinal) ||
+                     string.Equals(key, "UpstreamWorker", StringComparison.Ordinal) ||
+                     string.Equals(key, "ProbeType", StringComparison.Ordinal) ||
+                     string.Equals(key, "RequestId", StringComparison.Ordinal) ||
+                     string.Equals(key, "QueryId", StringComparison.Ordinal) ||
+                     string.Equals(key, "DnsTxId", StringComparison.Ordinal) ||
+                     string.Equals(key, "QName", StringComparison.Ordinal))
+            {
+                isQuery = true;
+            }
+            else if (string.Equals(key, "InternalScope", StringComparison.Ordinal) && value is string iscope)
+            {
+                if (iscope.StartsWith("DnsCacheScrubber.DomainScrape", StringComparison.OrdinalIgnoreCase) ||
+                    iscope.StartsWith("DnsCacheScrubber.PriorityRefresh", StringComparison.OrdinalIgnoreCase) ||
+                    iscope.StartsWith("TcpServerWorker", StringComparison.OrdinalIgnoreCase) ||
+                    iscope.StartsWith("TcpKeepAliveProbe", StringComparison.OrdinalIgnoreCase))
+                {
+                    isQuery = true;
+                }
             }
         }
 
         // Publish updated cumulative snapshot to AsyncLocal and push delta entries onto ILogger.
         var deltaScope = new DnsLogScope(loggerEntries);
         var fullScope = new DnsLogScope(merged);
-        CurrentScope.Value = new ScopeSnapshot(merged, fullScope, isRequest);
+        CurrentScope.Value = new ScopeSnapshot(merged, fullScope, isRequest, isQuery);
 
         IDisposable? loggerScope = loggerEntries.Length > 0 ? logger.BeginScope(deltaScope) : null;
         return new PopScope(previous, loggerScope);

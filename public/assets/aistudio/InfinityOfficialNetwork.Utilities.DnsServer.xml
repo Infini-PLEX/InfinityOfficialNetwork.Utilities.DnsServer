@@ -1387,6 +1387,15 @@
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamRetryOptions.TcpRejectionCooldown">
             <summary>Cooldown duration during which TCP-rejected endpoints avoid redundant proactive TCP opens.</summary>
         </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamRetryOptions.TcpEstablishmentFailureThreshold">
+            <summary>Consecutive failures to establish or sustain a working TCP connection before banning TCP for an upstream endpoint.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamRetryOptions.TcpEstablishmentBanDuration">
+            <summary>Duration during which an endpoint that repeatedly failed TCP establishment is banned from TCP socket opens (TimeSpan.Zero escalates immediately).</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamRetryOptions.TcpEstablishmentPermanentDisableCycles">
+            <summary>Number of TCP establishment failure ban cycles before permanently disabling TCP for an upstream endpoint (0 disables permanent escalation).</summary>
+        </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamKeepAliveOptions">
             <summary>
             Nested persistent upstream TCP idle retention, adaptive keep-alive shrinking, and probing policies under <c>DnsServer:Upstream:KeepAlive</c>.
@@ -2418,7 +2427,7 @@
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsCacheScrubberService.Log_DomainScrapeDeferralElapsed(System.String,System.Boolean)">
             <summary>
             <para><b>Message:</b> Deferral period elapsed for priority domain {Domain}; Requeued={Requeued}.</para>
-            <para><b>Level:</b> Information</para>
+            <para><b>Level:</b> Debug</para>
             </summary>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsCacheScrubberService.Log_PriorityTargetsFound(System.Int32)">
@@ -2665,30 +2674,6 @@
             Stops DNS listeners, drains active tasks, and disposes semaphores and cancellation tokens asynchronously.
             </summary>
             <returns>A <see cref="T:System.Threading.Tasks.ValueTask"/> representing completion of host teardown.</returns>
-        </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost.Log_UdpDatagramReceivedTrace(System.Net.IPEndPoint,System.Int32)">
-            <summary>
-            <para><b>Message:</b> UDP datagram received: Client={ClientEndPoint}, Length={Length}</para>
-            <para><b>Level:</b> Trace</para>
-            </summary>
-        </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost.Log_SendingUdpResponseTrace(System.Int32,System.Net.IPEndPoint,System.String)">
-            <summary>
-            <para><b>Message:</b> Sending UDP response ({Length} bytes) to {ClientEndPoint}. Hex={Hex}</para>
-            <para><b>Level:</b> Trace</para>
-            </summary>
-        </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost.Log_SendingTcpResponseTrace(System.Int32,System.Net.EndPoint,System.String)">
-            <summary>
-            <para><b>Message:</b> Sending TCP framed response ({Length} bytes) to {ClientEndPoint}. Hex={Hex}</para>
-            <para><b>Level:</b> Trace</para>
-            </summary>
-        </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost.Log_RawIncomingPacketTrace(System.String,System.Int32,System.String)">
-            <summary>
-            <para><b>Message:</b> Raw incoming {Transport} DNS packet ({Length} bytes): {Hex}</para>
-            <para><b>Level:</b> Trace</para>
-            </summary>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost.Log_BindingListeners">
             <summary>
@@ -3338,14 +3323,16 @@
             <param name="Merged">Cumulative dictionary of all active scope properties from root to leaf.</param>
             <param name="FormattedScope">Pre-rendered <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Logging.DnsLogScope"/> reflecting <paramref name="Merged"/>.</param>
             <param name="IsRequestScope"><see langword="true"/> when the innermost <c>ScopeType</c> is <c>Request</c>.</param>
+            <param name="IsQueryRelated"><see langword="true"/> when the scope pertains to query resolution, domain scraping, or upstream transport.</param>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Logging.DnsRequestContextAccessor.ScopeSnapshot.#ctor(System.Collections.Generic.IReadOnlyDictionary{System.String,System.Object},InfinityOfficialNetwork.Utilities.DnsServer.Logging.DnsLogScope,System.Boolean)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Logging.DnsRequestContextAccessor.ScopeSnapshot.#ctor(System.Collections.Generic.IReadOnlyDictionary{System.String,System.Object},InfinityOfficialNetwork.Utilities.DnsServer.Logging.DnsLogScope,System.Boolean,System.Boolean)">
             <summary>
             Immutable async-local snapshot pairing raw merged key-value pairs with a formatted <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Logging.DnsLogScope"/>.
             </summary>
             <param name="Merged">Cumulative dictionary of all active scope properties from root to leaf.</param>
             <param name="FormattedScope">Pre-rendered <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Logging.DnsLogScope"/> reflecting <paramref name="Merged"/>.</param>
             <param name="IsRequestScope"><see langword="true"/> when the innermost <c>ScopeType</c> is <c>Request</c>.</param>
+            <param name="IsQueryRelated"><see langword="true"/> when the scope pertains to query resolution, domain scraping, or upstream transport.</param>
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Logging.DnsRequestContextAccessor.ScopeSnapshot.Merged">
             <summary>Cumulative dictionary of all active scope properties from root to leaf.</summary>
@@ -3356,6 +3343,9 @@
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Logging.DnsRequestContextAccessor.ScopeSnapshot.IsRequestScope">
             <summary><see langword="true"/> when the innermost <c>ScopeType</c> is <c>Request</c>.</summary>
         </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Logging.DnsRequestContextAccessor.ScopeSnapshot.IsQueryRelated">
+            <summary><see langword="true"/> when the scope pertains to query resolution, domain scraping, or upstream transport.</summary>
+        </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Logging.DnsRequestContextAccessor.CurrentScopeObject">
             <summary>
             Gets the cumulative formatted <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Logging.DnsLogScope"/> active on the current asynchronous execution flow,
@@ -3365,6 +3355,12 @@
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Logging.DnsRequestContextAccessor.IsCurrentScopeRequest">
             <summary>
             Gets a value indicating whether the active async-local execution scope represents a client request (<c>ScopeType=Request</c>).
+            </summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Logging.DnsRequestContextAccessor.IsCurrentScopeQueryRelated">
+            <summary>
+            Gets a value indicating whether the active async-local execution scope represents a client request,
+            background scrape/refresh, or upstream transport query resolution operation.
             </summary>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Logging.DnsRequestContextAccessor.GetValue(System.String)">
@@ -5067,18 +5063,6 @@
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Protocol.DnsWireProtocol.DnsPacketWriter.ToPacketWithHeader(System.UInt16,System.UInt16,System.UInt16,System.UInt16,System.UInt16,System.UInt16)">
             <summary>Materializes the packet byte array and stamps the 12-byte big-endian DNS header.</summary>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Protocol.DnsWireProtocol.Log_ParsedIncomingQueryTrace(Microsoft.Extensions.Logging.ILogger,System.String,System.Byte,System.UInt16,System.UInt16,System.UInt16,System.UInt16,System.String,System.String,System.String)">
-            <summary>
-            <para><b>Message:</b> Parsed Incoming Query: TxId={TxId}, Opcode={Opcode}, QD={Qd}, AN={An}, NS={Ns}, AR={Ar}, QName={QName}, QType={QType}, Edns={Edns}</para>
-            <para><b>Level:</b> Trace</para>
-            </summary>
-        </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Protocol.DnsWireProtocol.Log_ParsedResourceRecordTrace(Microsoft.Extensions.Logging.ILogger,System.String,System.String,System.UInt32,System.String,System.String,System.String)">
-            <summary>
-            <para><b>Message:</b>   [{Section}] {Name} TTL={Ttl} {Class} {Type} {RData}</para>
-            <para><b>Level:</b> Trace</para>
-            </summary>
-        </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Protocol.DnsWireProtocol.Log_TruncatedSectionBeforeRrSet(Microsoft.Extensions.Logging.ILogger,System.String,System.String,System.String,System.Int32)">
             <summary>
             <para><b>Message:</b> Truncated {Section} section atomically before RRSet ({Name}, {Type}) due to {MaxBytes}-byte limit per RFC 2181 §9.</para>
@@ -5102,9 +5086,6 @@
             <para><b>Message:</b> Upstream returned non-standard COOKIE option length {Len}.</para>
             <para><b>Level:</b> Debug</para>
             </summary>
-        </member>
-        <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Protocol.DnsWireProtocol.__Log_ParsedIncomingQueryTraceStruct">
-            <summary> This API supports the logging infrastructure and is not intended to be used directly from your code. It is subject to change in the future. </summary>
         </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsNameUtil">
             <summary>
@@ -5246,6 +5227,12 @@
             </summary>
             <returns>Snapshot list of <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Models.UpstreamEndpointStats"/>.</returns>
         </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.ScrubTransientState">
+            <summary>
+            Removes expired entries from the temporary unreachable-zone negative backoff map.
+            </summary>
+            <returns>Number of expired zone entries evicted.</returns>
+        </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.ResolveNonRecursiveFromCacheOrReferral(InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsQuerySpec,System.Boolean)">
             <summary>
             Handles a non-recursive (<c>RD=0</c>) request purely from local special-use zones, live cache entries
@@ -5381,7 +5368,13 @@
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.Log_DomainScrapeTypeFailed(System.String,System.String,System.String,System.String)">
             <summary>
             <para><b>Message:</b> Background scrape query skipped/failed for ({Domain}, {QType}): {ErrorType} - {Message}</para>
-            <para><b>Level:</b> Information</para>
+            <para><b>Level:</b> Debug</para>
+            </summary>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.Log_DomainScrapeAbortedDueToUnreachableServers(System.String,System.Int32)">
+            <summary>
+            <para><b>Message:</b> Aborting remaining record scrapes for &apos;{Domain}&apos; because authoritative servers are unreachable ({Failures} consecutive failures).</para>
+            <para><b>Level:</b> Debug</para>
             </summary>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.Log_DomainScrapeDecodedNsecTypes(System.String,System.Int32,System.Int32)">
@@ -5442,12 +5435,6 @@
             <summary>
             <para><b>Message:</b> Cache HIT for ({QName}, {QType}, {QClass}, DO={DoFlag}, Dnssec={Dnssec}) -&gt; {Kind}.</para>
             <para><b>Level:</b> Debug</para>
-            </summary>
-        </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.Log_CacheMiss(System.String,System.String,System.String,System.Boolean,System.Int32)">
-            <summary>
-            <para><b>Message:</b> Cache MISS for ({QName}, {QType}, {QClass}, DO={DoFlag}) at nsDepth={NsDepth}.</para>
-            <para><b>Level:</b> Trace</para>
             </summary>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.Log_DirectLookupBypassSingleFlight(System.String,System.String,System.Int32)">
@@ -5838,7 +5825,7 @@
             <param name="useEdns">Whether to advertise EDNS0 in upstream queries.</param>
             <param name="dnssecOk">Whether the client requested DNSSEC (<c>DO=1</c>) records in responses.</param>
             <param name="perExchangeTimeout">Timeout ceiling per individual upstream query exchange.</param>
-            <param name="totalBudget">Overall end-to-end resolution budget before throwing <see cref="T:System.TimeoutException"/>.</param>
+            <param name="totalBudget">Overall end-to-end resolution budget before cleanly returning <c>SERVFAIL</c>.</param>
             <param name="cancellationToken">Server shutdown or client disconnect cancellation token.</param>
             <param name="checkingDisabled">Whether the client requested Checking Disabled (<c>CD=1</c>) bypassing <c>Bogus</c> failure.</param>
             <returns>A <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Models.RecursiveResolutionResult"/> containing the resolved message and attribution metrics.</returns>
@@ -5877,6 +5864,12 @@
             Returns an ordered snapshot of cumulative per-upstream-server success and failure health tickers.
             </summary>
             <returns>Snapshot list of <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Models.UpstreamEndpointStats"/> sorted by endpoint string.</returns>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.IDnsRecursiveResolver.ScrubTransientState">
+            <summary>
+            Removes expired transient unreachable-zone backoff entries held by the resolver.
+            </summary>
+            <returns>Number of expired unreachable-zone entries evicted.</returns>
         </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.MatchedRoutingRule">
             <summary>
@@ -6011,10 +6004,19 @@
             <param name="nowTicks">Current monotonic millisecond clock (<see cref="P:System.Environment.TickCount64"/>).</param>
             <returns><see langword="true"/> if currently backed off; otherwise <see langword="false"/>.</returns>
         </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.IsTcpDisabled(System.Net.IPEndPoint,System.Int64)">
+            <summary>
+            Determines whether TCP has been disabled/banned for <paramref name="endPoint"/> due to repeated failures
+            to establish or sustain a working TCP connection.
+            </summary>
+            <param name="endPoint">Candidate upstream server endpoint.</param>
+            <param name="nowTicks">Current monotonic millisecond clock (<see cref="P:System.Environment.TickCount64"/>).</param>
+            <returns><see langword="true"/> if TCP socket opens should be completely avoided; otherwise <see langword="false"/>.</returns>
+        </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.IsTcpRejected(System.Net.IPEndPoint,System.Int64)">
             <summary>
             Determines whether <paramref name="endPoint"/> recently exceeded consecutive TCP connection rejections
-            and is inside its TCP-rejection cooldown window.
+            or has TCP disabled, and is inside its cooldown window.
             </summary>
             <param name="endPoint">Candidate upstream server endpoint.</param>
             <param name="nowTicks">Current monotonic millisecond clock.</param>
@@ -6035,18 +6037,20 @@
             <param name="endPoint">Target remote upstream endpoint.</param>
             <returns>Tuple of adaptive <c>IdleTimeoutMs</c>, <c>KeepAliveIntervalMs</c>, and <c>DummyIntervalMs</c>.</returns>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.RecordTcpTransportConnectedOrReused(System.Net.IPEndPoint,System.Boolean)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.RecordTcpTransportConnectedOrReused(System.Net.IPEndPoint,System.Boolean,System.Int64)">
             <summary>
-            Records a successful TCP handshake or reused socket response, clearing active TCP rejection / timeout streaks
+            Records a successful TCP handshake or reused socket response, clearing active TCP rejection / timeout streaks,
+            clearing TCP establishment failure streaks only after proven long-term connection reuse/lifetime,
             and gradually recovering shrunk adaptive keep-alive timings toward baseline configuration.
             </summary>
             <param name="endPoint">Remote upstream endpoint.</param>
             <param name="wasReused"><see langword="true"/> if an already-open pooled TCP connection handled the exchange successfully.</param>
+            <param name="socketAgeMs">Observed lifetime of the TCP socket in milliseconds.</param>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.RecordTcpTransportFault(System.Net.IPEndPoint,InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeStatus,System.Nullable{System.Net.Sockets.SocketError},System.Int64)">
             <summary>
             Records a TCP transport-level fault (refused handshake, connect/exchange timeout, or peer connection reset/EOF)
-            to trigger TCP-rejection throttling or adaptively shorten persistent TCP keep-alive durations.
+            to trigger TCP-rejection throttling, temporary/permanent TCP banning, or adaptively shorten persistent TCP keep-alive durations.
             </summary>
             <param name="endPoint">Remote upstream endpoint.</param>
             <param name="status">Classified <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeStatus"/> describing the TCP fault.</param>
@@ -6101,6 +6105,18 @@
             <para><b>Level:</b> Debug</para>
             </summary>
         </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.Log_TcpEstablishmentTemporarilyDisabled(System.Net.IPEndPoint,System.Int32,System.Double,System.Int32,System.Int32)">
+            <summary>
+            <para><b>Message:</b> Upstream server {EndPoint} failed to establish a long-term TCP connection ({Failures} consecutive failures, Cycle={Cycle}/{MaxCycles}); disabling TCP for {BanMinutes:0.#}m.</para>
+            <para><b>Level:</b> Warning</para>
+            </summary>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.Log_TcpEstablishmentPermanentlyDisabled(System.Net.IPEndPoint,System.Int32,System.Int32)">
+            <summary>
+            <para><b>Message:</b> Upstream server {EndPoint} permanently disabled for TCP after repeated long-term connection establishment failures ({Failures} failures in Cycle={Cycle}); TCP opens will no longer be attempted.</para>
+            <para><b>Level:</b> Warning</para>
+            </summary>
+        </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.Log_MarkedTcpRejected(System.Net.IPEndPoint,System.Int32,System.Int64)">
             <summary>
             <para><b>Message:</b> Upstream {EndPoint} consistently rejected TCP connections ({Count}x); marking TCP-rejected for {CooldownMs}ms.</para>
@@ -6110,7 +6126,7 @@
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.Log_ShrunkAdaptiveTcpKeepAlive(System.Net.IPEndPoint,System.Int64,System.Int64,System.String,System.Int64)">
             <summary>
             <para><b>Message:</b> Shrunk adaptive TCP keepalive for {EndPoint}: IdleTimeout={IdleMs}ms, KeepAlive={KeepAliveMs}ms (Trigger={Trigger}, SocketAgeMs={SocketAgeMs}ms).</para>
-            <para><b>Level:</b> Information</para>
+            <para><b>Level:</b> Debug</para>
             </summary>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.Log_AdaptiveTcpRecovered(System.Net.IPEndPoint,System.Int64)">
@@ -6118,6 +6134,9 @@
             <para><b>Message:</b> Relaxed adaptive TCP idle timeout for {EndPoint} to {IdleMs}ms after sustained connection reuse.</para>
             <para><b>Level:</b> Debug</para>
             </summary>
+        </member>
+        <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.__Log_TcpEstablishmentTemporarilyDisabledStruct">
+            <summary> This API supports the logging infrastructure and is not intended to be used directly from your code. It is subject to change in the future. </summary>
         </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamTransportExecutor">
             <summary>
@@ -6687,8 +6706,8 @@
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.OpenSocketAsync(System.Threading.CancellationToken)">
             <summary>
-            Attempts to open an outbound TCP connection to <see cref="F:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker._endPoint"/> with <c>NoDelay</c> and OS-level TCP keepalive
-            timers configured, catching OS socket/timeout errors cleanly into a <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.TcpSocketOpenResult"/>.
+            Attempts to open an outbound TCP connection to <see cref="F:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker._endPoint"/> using non-throwing <see cref="T:System.Net.Sockets.SocketAsyncEventArgs"/>,
+            configuring <c>NoDelay</c> and OS-level TCP keepalive timers cleanly into a <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.TcpSocketOpenResult"/>.
             </summary>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.DispatchQueryItemAsync(System.Net.Sockets.NetworkStream,InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpQueryWorkItem,System.Threading.CancellationToken)">
@@ -6719,18 +6738,6 @@
             <summary>
             Continuously reads length-prefixed upstream DNS-over-TCP response frames and dispatches each payload
             to its matching <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpQueryWorkItem"/> inside <see cref="F:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker._inFlight"/> by 16-bit transaction ID.
-            </summary>
-        </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.Log_WritingFrameTrace(System.String,System.Boolean,System.Int32,System.String)">
-            <summary>
-            <para><b>Message:</b> Writing upstream TCP DNS frame (UpstreamTxId={TxId}, Reused={Reused}, Length={Length}): {Hex}</para>
-            <para><b>Level:</b> Trace</para>
-            </summary>
-        </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.Log_ReceivedFrameTrace(System.Net.IPEndPoint,System.String,System.Int32,System.String)">
-            <summary>
-            <para><b>Message:</b> Received upstream TCP response frame from {EndPoint} (UpstreamTxId={TxId}, Length={Length}): {Hex}</para>
-            <para><b>Level:</b> Trace</para>
             </summary>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.Log_WaitingForPredecessor(System.Net.IPEndPoint)">
@@ -6838,6 +6845,12 @@
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.Log_DsoProbeFailed(System.Exception,System.Net.IPEndPoint)">
             <summary>
             <para><b>Message:</b> DSO KeepAlive probe to {EndPoint} failed/timed out; caching DSO-unsupported status.</para>
+            <para><b>Level:</b> Debug</para>
+            </summary>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.Log_DsoProbeTimedOut(System.Net.IPEndPoint)">
+            <summary>
+            <para><b>Message:</b> DSO KeepAlive probe to {EndPoint} timed out; caching DSO-unsupported status.</para>
             <para><b>Level:</b> Debug</para>
             </summary>
         </member>

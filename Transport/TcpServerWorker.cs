@@ -253,10 +253,11 @@ internal sealed partial class TcpServerWorker
             ("InternalScope", nameof(TcpServerWorker)),
             ("UpstreamWorker", _endPoint.ToString())));
 
-        TcpClient? tcpClient = null;
+        Socket? socket = null;
         NetworkStream? stream = null;
         CancellationTokenSource? readerDeadCts = null;
         Task? readerTask = null;
+        Task<bool>? pendingReadTask = null;
         bool connectionUsedYet = false;
         bool attemptedConnect = false;
 
@@ -304,15 +305,27 @@ internal sealed partial class TcpServerWorker
                     Interlocked.Exchange(ref _lastRealRequestTicks, Environment.TickCount64);
 
                     // Open or reopen the TCP socket lazily when needed.
-                    if (tcpClient is null || stream is null || (readerDeadCts?.IsCancellationRequested ?? true))
+                    if (socket is null || stream is null || (readerDeadCts?.IsCancellationRequested ?? true))
                     {
                         await CleanupCurrentSocketAsync();
                         attemptedConnect = true;
 
-                        TcpSocketOpenResult openResult = await OpenSocketAsync(_poolShutdownToken);
-                        if (!openResult.IsSuccess || openResult.Client is null || openResult.Stream is null)
+                        if (_healthManager.IsTcpDisabled(_endPoint, Environment.TickCount64))
                         {
-                            Log_OpenSocketFailed(_endPoint, openResult.FailureStatus.ToString(), openResult.ErrorMessage ?? "Connect failed");
+                            item.Completion.TrySetResult(TcpWorkerExchangeResult.Failed(
+                                TcpWorkerExchangeStatus.ConnectFailed,
+                                $"TCP connect to {_endPoint} skipped because TCP is disabled for this endpoint.",
+                                SocketError.TimedOut));
+                            continue;
+                        }
+
+                        TcpSocketOpenResult openResult = await OpenSocketAsync(_poolShutdownToken);
+                        if (!openResult.IsSuccess || openResult.Socket is null || openResult.Stream is null)
+                        {
+                            if (!_healthManager.IsTcpDisabled(_endPoint, Environment.TickCount64))
+                            {
+                                Log_OpenSocketFailed(_endPoint, openResult.FailureStatus.ToString(), openResult.ErrorMessage ?? "Connect failed");
+                            }
                             item.Completion.TrySetResult(TcpWorkerExchangeResult.Failed(
                                 openResult.FailureStatus,
                                 openResult.ErrorMessage ?? $"TCP connect to {_endPoint} failed.",
@@ -321,7 +334,7 @@ internal sealed partial class TcpServerWorker
                         }
 
                         _closingLocally = false;
-                        tcpClient = openResult.Client;
+                        socket = openResult.Socket;
                         stream = openResult.Stream;
                         Volatile.Write(ref _socketConnectedTicks, Environment.TickCount64);
                         readerDeadCts = CancellationTokenSource.CreateLinkedTokenSource(_poolShutdownToken);
@@ -356,7 +369,7 @@ internal sealed partial class TcpServerWorker
                 // Sweep expired in-flight requests and recycle hung connections after 2 consecutive timeouts.
                 SweepExpiredInFlightItems();
 
-                if (tcpClient is not null &&
+                if (socket is not null &&
                     _inFlight.IsEmpty &&
                     Volatile.Read(ref _consecutiveTimeouts) >= 2)
                 {
@@ -377,7 +390,7 @@ internal sealed partial class TcpServerWorker
                 }
 
                 // Exit immediately if no live socket remains and no work is queued or in flight after having attempted connect.
-                if (tcpClient is null && _inFlight.IsEmpty && (connectionUsedYet || attemptedConnect))
+                if (socket is null && _inFlight.IsEmpty && (connectionUsedYet || attemptedConnect))
                 {
                     lock (_lifecycleLock)
                     {
@@ -422,7 +435,7 @@ internal sealed partial class TcpServerWorker
 
                 // Determine active keep-alive probe mode (DSO or Dummy DNS query) and compute next timer wake deadline.
                 (KeepAliveProbeMode probeMode, long probeIntervalMs) = GetKeepAliveProbeModeAndInterval(_dsoState);
-                long keepAliveWaitMs = (tcpClient is not null && probeMode != KeepAliveProbeMode.None)
+                long keepAliveWaitMs = (socket is not null && probeMode != KeepAliveProbeMode.None)
                     ? Math.Max(0, probeIntervalMs - (now - Interlocked.Read(ref _lastKeepAliveTicks)))
                     : long.MaxValue;
 
@@ -435,45 +448,61 @@ internal sealed partial class TcpServerWorker
 
                 long waitMs = Math.Min(Math.Min(Math.Max(50, remainingIdleMs), Math.Max(50, keepAliveWaitMs)), nextExpiryMs);
 
-                using var waitCts = readerDeadCts is not null
+                pendingReadTask ??= _channel.Reader.WaitToReadAsync(CancellationToken.None).AsTask();
+                using var wakeCts = readerDeadCts is not null
                     ? CancellationTokenSource.CreateLinkedTokenSource(_poolShutdownToken, readerDeadCts.Token)
                     : CancellationTokenSource.CreateLinkedTokenSource(_poolShutdownToken);
-                waitCts.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(waitMs, int.MaxValue)));
 
-                try
+                Task delayTask = UpstreamServerHealthManager.TryDelayAsync(
+                    TimeSpan.FromMilliseconds(Math.Min(waitMs, int.MaxValue)),
+                    wakeCts.Token);
+
+                Task completed = await Task.WhenAny(pendingReadTask, delayTask);
+                if (completed == pendingReadTask)
                 {
-                    bool hasMore = await _channel.Reader.WaitToReadAsync(waitCts.Token);
+                    wakeCts.Cancel();
+                    bool hasMore = await pendingReadTask;
+                    pendingReadTask = null;
+                    if (!hasMore && _inFlight.IsEmpty)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
+                if (pendingReadTask.IsCompleted)
+                {
+                    bool hasMore = await pendingReadTask;
+                    pendingReadTask = null;
                     if (!hasMore && _inFlight.IsEmpty)
                     {
                         break;
                     }
                 }
-                catch (OperationCanceledException)
+
+                if (_poolShutdownToken.IsCancellationRequested)
                 {
-                    if (_poolShutdownToken.IsCancellationRequested)
-                    {
-                        break;
-                    }
+                    break;
+                }
 
-                    // Send due application-layer keep-alive probe (RFC 8490 DSO or configured Dummy DNS Query) while socket stays healthy.
-                    if (tcpClient is not null &&
-                        stream is not null &&
-                        readerDeadCts is { IsCancellationRequested: false })
+                // Send due application-layer keep-alive probe (RFC 8490 DSO or configured Dummy DNS Query) while socket stays healthy.
+                if (socket is not null &&
+                    stream is not null &&
+                    readerDeadCts is { IsCancellationRequested: false })
+                {
+                    (KeepAliveProbeMode dueMode, long dueIntervalMs) = GetKeepAliveProbeModeAndInterval(_dsoState);
+                    if (dueMode != KeepAliveProbeMode.None &&
+                        Environment.TickCount64 - Interlocked.Read(ref _lastKeepAliveTicks) >= dueIntervalMs)
                     {
-                        (KeepAliveProbeMode dueMode, long dueIntervalMs) = GetKeepAliveProbeModeAndInterval(_dsoState);
-                        if (dueMode != KeepAliveProbeMode.None &&
-                            Environment.TickCount64 - Interlocked.Read(ref _lastKeepAliveTicks) >= dueIntervalMs)
+                        (DsoSupportState nextDso, bool socketBroken) = await SendKeepAliveProbeAsync(
+                            stream, dueMode, _dsoState, _poolShutdownToken);
+                        _dsoState = nextDso;
+                        Interlocked.Exchange(ref _lastKeepAliveTicks, Environment.TickCount64);
+
+                        if (socketBroken)
                         {
-                            (DsoSupportState nextDso, bool socketBroken) = await SendKeepAliveProbeAsync(
-                                stream, dueMode, _dsoState, _poolShutdownToken);
-                            _dsoState = nextDso;
-                            Interlocked.Exchange(ref _lastKeepAliveTicks, Environment.TickCount64);
-
-                            if (socketBroken)
-                            {
-                                Log_KeepAliveDetectedBrokenSocket(_endPoint);
-                                await CleanupCurrentSocketAsync();
-                            }
+                            Log_KeepAliveDetectedBrokenSocket(_endPoint);
+                            await CleanupCurrentSocketAsync();
                         }
                     }
                 }
@@ -483,6 +512,22 @@ internal sealed partial class TcpServerWorker
         {
             // Drain remaining queued/in-flight callers safely and release all socket resources before signaling completion.
             BeginShutdown();
+
+            if (pendingReadTask is not null)
+            {
+                if (pendingReadTask.IsCompleted)
+                {
+                    _ = pendingReadTask.Exception;
+                }
+                else
+                {
+                    _ = pendingReadTask.ContinueWith(
+                        static t => _ = t.Exception,
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.OnlyOnFaulted,
+                        TaskScheduler.Default);
+                }
+            }
 
             while (_channel.Reader.TryRead(out TcpQueryWorkItem? leftover))
             {
@@ -513,8 +558,8 @@ internal sealed partial class TcpServerWorker
         async Task CleanupCurrentSocketAsync()
         {
             _closingLocally = true;
-            await CleanupSocketAsync(tcpClient, readerDeadCts, readerTask);
-            tcpClient = null;
+            await CleanupSocketAsync(socket, stream, readerDeadCts, readerTask);
+            socket = null;
             stream = null;
             readerDeadCts = null;
             readerTask = null;
@@ -617,82 +662,164 @@ internal sealed partial class TcpServerWorker
     }
 
     /// <summary>
-    /// Attempts to open an outbound TCP connection to <see cref="_endPoint"/> with <c>NoDelay</c> and OS-level TCP keepalive
-    /// timers configured, catching OS socket/timeout errors cleanly into a <see cref="TcpSocketOpenResult"/>.
+    /// Attempts to open an outbound TCP connection to <see cref="_endPoint"/> using non-throwing <see cref="SocketAsyncEventArgs"/>,
+    /// configuring <c>NoDelay</c> and OS-level TCP keepalive timers cleanly into a <see cref="TcpSocketOpenResult"/>.
     /// </summary>
     private async Task<TcpSocketOpenResult> OpenSocketAsync(CancellationToken shutdownToken)
     {
+        if (_healthManager.IsTcpDisabled(_endPoint, Environment.TickCount64))
+        {
+            return new TcpSocketOpenResult(
+                false,
+                null,
+                null,
+                TcpWorkerExchangeStatus.ConnectFailed,
+                SocketError.TimedOut,
+                $"TCP connect to {_endPoint} skipped because TCP is disabled for this endpoint.");
+        }
+
         Log_OpeningSocket(_endPoint, (long)Math.Round(_options.Upstream.ConnectTimeout.TotalMilliseconds));
 
-        var tcpClient = new TcpClient(_endPoint.AddressFamily) { NoDelay = true };
+        var socket = new Socket(_endPoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+        {
+            NoDelay = true
+        };
+
+        // Enable OS-level TCP keepalive probes (seconds) to detect silent half-open network drops.
         try
         {
-            // Enable OS-level TCP keepalive probes (seconds) to detect silent half-open network drops.
-            tcpClient.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
             try
             {
-                tcpClient.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 15);
-                tcpClient.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 5);
-                tcpClient.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 15);
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 5);
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
             }
             catch (Exception ex) when (ex is SocketException or PlatformNotSupportedException)
             {
                 Log_KeepAliveOptionsUnsupported(ex);
             }
 
-            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
-            connectCts.CancelAfter(_options.Upstream.ConnectTimeout);
+            long connectTimeoutMs = Math.Max(100L, (long)_options.Upstream.ConnectTimeout.TotalMilliseconds);
+            int abortReason = 0; // 1 = shutdown, 2 = timeout
+            bool connectFinished = false;
+            object gate = new();
 
-            await tcpClient.ConnectAsync(_endPoint.Address, _endPoint.Port, connectCts.Token);
-            Log_ConnectedSocket(tcpClient.Client.LocalEndPoint, _endPoint);
+            var tcs = new TaskCompletionSource<SocketError>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var saea = new SocketAsyncEventArgs { RemoteEndPoint = _endPoint };
 
-            return new TcpSocketOpenResult(true, tcpClient, tcpClient.GetStream(), TcpWorkerExchangeStatus.Success, null, null);
+            void OnCompleted(object? _, SocketAsyncEventArgs args)
+            {
+                lock (gate)
+                {
+                    connectFinished = true;
+                }
+                tcs.TrySetResult(args.SocketError);
+            }
+
+            saea.Completed += OnCompleted;
+            try
+            {
+                void AbortConnect(int reason)
+                {
+                    lock (gate)
+                    {
+                        if (connectFinished)
+                        {
+                            return;
+                        }
+                        if (abortReason == 0)
+                        {
+                            abortReason = reason;
+                        }
+                        try { socket.Dispose(); } catch (ObjectDisposedException) { }
+                    }
+                }
+
+                using var connectTimer = new Timer(
+                    static s => ((Action<int>)s!)(2),
+                    (Action<int>)AbortConnect,
+                    TimeSpan.FromMilliseconds(Math.Min(connectTimeoutMs, int.MaxValue)),
+                    Timeout.InfiniteTimeSpan);
+                using CancellationTokenRegistration shutdownReg = shutdownToken.Register(
+                    static s => ((Action<int>)s!)(1),
+                    (Action<int>)AbortConnect);
+
+                bool pending;
+                lock (gate)
+                {
+                    if (abortReason != 0 || shutdownToken.IsCancellationRequested)
+                    {
+                        socket.Dispose();
+                        return shutdownToken.IsCancellationRequested
+                            ? new TcpSocketOpenResult(false, null, null, TcpWorkerExchangeStatus.PoolDisposed, null, $"TCP connect to {_endPoint} canceled during pool shutdown.")
+                            : new TcpSocketOpenResult(false, null, null, TcpWorkerExchangeStatus.ConnectTimedOut, SocketError.TimedOut, $"Timed out connecting over TCP to {_endPoint}.");
+                    }
+
+                    pending = socket.ConnectAsync(saea);
+                    if (!pending)
+                    {
+                        connectFinished = true;
+                    }
+                }
+
+                SocketError connectErr = pending ? await tcs.Task : saea.SocketError;
+                if (connectErr == SocketError.Success)
+                {
+                    Log_ConnectedSocket(socket.LocalEndPoint, _endPoint);
+                    var netStream = new NetworkStream(socket, ownsSocket: true);
+                    return new TcpSocketOpenResult(true, socket, netStream, TcpWorkerExchangeStatus.Success, null, null);
+                }
+
+                socket.Dispose();
+
+                if (abortReason == 1 || shutdownToken.IsCancellationRequested)
+                {
+                    return new TcpSocketOpenResult(
+                        false,
+                        null,
+                        null,
+                        TcpWorkerExchangeStatus.PoolDisposed,
+                        null,
+                        $"TCP connect to {_endPoint} canceled during pool shutdown.");
+                }
+
+                if (abortReason == 2 || connectErr == SocketError.TimedOut)
+                {
+                    return new TcpSocketOpenResult(
+                        false,
+                        null,
+                        null,
+                        TcpWorkerExchangeStatus.ConnectTimedOut,
+                        SocketError.TimedOut,
+                        $"Timed out connecting over TCP to {_endPoint}.");
+                }
+
+                TcpWorkerExchangeStatus status = connectErr is SocketError.ConnectionRefused or SocketError.ConnectionReset
+                    ? TcpWorkerExchangeStatus.ConnectRefused
+                    : TcpWorkerExchangeStatus.ConnectFailed;
+                return new TcpSocketOpenResult(
+                    false,
+                    null,
+                    null,
+                    status,
+                    connectErr,
+                    $"TCP connect to {_endPoint} failed ({connectErr}).");
+            }
+            finally
+            {
+                saea.Completed -= OnCompleted;
+            }
         }
-        catch (OperationCanceledException) when (!shutdownToken.IsCancellationRequested)
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or PlatformNotSupportedException)
         {
-            tcpClient.Dispose();
-            return new TcpSocketOpenResult(
-                false,
-                null,
-                null,
-                TcpWorkerExchangeStatus.ConnectTimedOut,
-                SocketError.TimedOut,
-                $"Timed out connecting over TCP to {_endPoint}.");
-        }
-        catch (OperationCanceledException)
-        {
-            tcpClient.Dispose();
-            return new TcpSocketOpenResult(
-                false,
-                null,
-                null,
-                TcpWorkerExchangeStatus.PoolDisposed,
-                null,
-                $"TCP connect to {_endPoint} canceled during pool shutdown.");
-        }
-        catch (SocketException ex)
-        {
-            tcpClient.Dispose();
-            TcpWorkerExchangeStatus status = ex.SocketErrorCode is SocketError.ConnectionRefused or SocketError.ConnectionReset
-                ? TcpWorkerExchangeStatus.ConnectRefused
-                : (ex.SocketErrorCode == SocketError.TimedOut ? TcpWorkerExchangeStatus.ConnectTimedOut : TcpWorkerExchangeStatus.ConnectFailed);
-            return new TcpSocketOpenResult(
-                false,
-                null,
-                null,
-                status,
-                ex.SocketErrorCode,
-                $"TCP connect to {_endPoint} failed ({ex.SocketErrorCode}): {ex.Message}");
-        }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException or PlatformNotSupportedException)
-        {
-            tcpClient.Dispose();
+            socket.Dispose();
             return new TcpSocketOpenResult(
                 false,
                 null,
                 null,
                 TcpWorkerExchangeStatus.ConnectFailed,
-                null,
+                (ex as SocketException)?.SocketErrorCode,
                 $"TCP connect to {_endPoint} failed ({ex.GetType().Name}): {ex.Message}");
         }
     }
@@ -875,7 +1002,21 @@ internal sealed partial class TcpServerWorker
             await stream.WriteAsync(dsoFrame, cts.Token);
             await stream.FlushAsync(cts.Token);
 
-            TcpWorkerExchangeResult probeRes = await probeItem.Completion.Task.WaitAsync(cts.Token);
+            (bool timedOutOrCanceled, TcpWorkerExchangeResult? waitedProbeRes) =
+                await WaitForProbeCompletionAsync(probeItem.Completion.Task, probeTimeoutMs, shutdownToken);
+            if (timedOutOrCanceled || !waitedProbeRes.HasValue)
+            {
+                if (shutdownToken.IsCancellationRequested)
+                {
+                    return (dsoState, false);
+                }
+
+                Log_DsoProbeTimedOut(_endPoint);
+                _markEndpointDsoUnsupported();
+                return (DsoSupportState.Unsupported, false);
+            }
+
+            TcpWorkerExchangeResult probeRes = waitedProbeRes.Value;
             if (!probeRes.IsSuccess || probeRes.Payload is null)
             {
                 bool broken = probeRes.Status == TcpWorkerExchangeStatus.ConnectionBroken;
@@ -1012,7 +1153,20 @@ internal sealed partial class TcpServerWorker
             await stream.WriteAsync(framed, cts.Token);
             await stream.FlushAsync(cts.Token);
 
-            TcpWorkerExchangeResult probeRes = await probeItem.Completion.Task.WaitAsync(cts.Token);
+            (bool timedOutOrCanceled, TcpWorkerExchangeResult? waitedProbeRes) =
+                await WaitForProbeCompletionAsync(probeItem.Completion.Task, probeTimeoutMs, shutdownToken);
+            if (timedOutOrCanceled || !waitedProbeRes.HasValue)
+            {
+                if (shutdownToken.IsCancellationRequested)
+                {
+                    return false;
+                }
+
+                Log_DummyProbeFailed(_endPoint, $"0x{probeId:X4}", "Dummy keep-alive query timed out.");
+                return true;
+            }
+
+            TcpWorkerExchangeResult probeRes = waitedProbeRes.Value;
             if (!probeRes.IsSuccess || probeRes.Payload is null)
             {
                 Log_DummyProbeFailed(_endPoint, $"0x{probeId:X4}", probeRes.ErrorMessage ?? probeRes.Status.ToString());
@@ -1275,13 +1429,37 @@ internal sealed partial class TcpServerWorker
         }
     }
 
+    private static async Task<(bool TimedOutOrCanceled, TcpWorkerExchangeResult? Result)> WaitForProbeCompletionAsync(
+        Task<TcpWorkerExchangeResult> task,
+        long timeoutMs,
+        CancellationToken shutdownToken)
+    {
+        if (task.IsCompleted)
+        {
+            return (false, await task);
+        }
+
+        using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
+        Task delayTask = UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(timeoutMs), waitCts.Token);
+        Task winner = await Task.WhenAny(task, delayTask);
+        if (winner == task)
+        {
+            waitCts.Cancel();
+            return (false, await task);
+        }
+
+        return (true, null);
+    }
+
     private static async Task CleanupSocketAsync(
-        TcpClient? client,
+        Socket? socket,
+        NetworkStream? stream,
         CancellationTokenSource? readerCts,
         Task? readerTask)
     {
         try { readerCts?.Cancel(); } catch (ObjectDisposedException) { }
-        try { client?.Dispose(); } catch (Exception ex) when (ex is ObjectDisposedException or SocketException or IOException) { }
+        try { stream?.Dispose(); } catch (Exception ex) when (ex is ObjectDisposedException or SocketException or IOException) { }
+        try { socket?.Dispose(); } catch (Exception ex) when (ex is ObjectDisposedException or SocketException or IOException) { }
         if (readerTask is not null)
         {
             try { await readerTask; } catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or IOException or SocketException) { }
@@ -1291,7 +1469,7 @@ internal sealed partial class TcpServerWorker
 
     private readonly record struct TcpSocketOpenResult(
         bool IsSuccess,
-        TcpClient? Client,
+        Socket? Socket,
         NetworkStream? Stream,
         TcpWorkerExchangeStatus FailureStatus,
         SocketError? SocketErrorCode,
@@ -1376,6 +1554,9 @@ internal sealed partial class TcpServerWorker
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "DSO KeepAlive probe to {EndPoint} failed/timed out; caching DSO-unsupported status.")]
     private partial void Log_DsoProbeFailed(Exception ex, IPEndPoint endPoint);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "DSO KeepAlive probe to {EndPoint} timed out; caching DSO-unsupported status.")]
+    private partial void Log_DsoProbeTimedOut(IPEndPoint endPoint);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Sending dummy keep-alive DNS query (TxId={TxId}, Name={QName}, Type={QType}, RD=false, EDNS={Edns}) to idle upstream {EndPoint}.")]
     private partial void Log_SendingDummyProbe(string txId, string qName, string qType, bool edns, IPEndPoint endPoint);

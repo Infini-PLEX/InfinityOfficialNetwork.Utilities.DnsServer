@@ -18,9 +18,15 @@ Configured in `Program.Main` (`Program.cs`) and implemented in `Logging/DnsServe
 - **Synchronized Plain-Text File Logging**:
   - Automatically enabled when running with `--test` or `--log-file=<path>`.
   - Concurrently writes structured, uncolored multi-line log records to disk from the background worker (defaulting in `--test` mode to `./public/assets/aistudio/test-run-<timestamp>.log`).
-- **Per-Request Log Suppression Toggle (`Logging.EnableRequestLogging`)**:
+- **Per-Request & Query-Error Log Suppression Toggle (`Logging.EnableRequestLogging`)**:
   - Configurable via `appsettings.json` (`DnsServer:Logging:EnableRequestLogging`), environment variable (`DnsServer__Logging__EnableRequestLogging`), or CLI flags (`--request-logging` / `--no-request-logging`).
-  - When set to `false`, the logger suppresses all log records whose innermost active scope carries `ScopeType == "Request"`, eliminating high-volume query noise while preserving all internal lifecycle, telemetry, cache stats, upstream health stats, background scrubber sweeps, priority promotions/refreshes, and test sentinels.
+  - When set to `false`, `DnsServerLoggerProvider.WriteLog` suppresses all query-related log records (>99% log reduction during error/scrape bursts) across:
+    - Any scope where innermost `ScopeType == "Request"` or `DnsRequestContextAccessor.IsCurrentScopeRequest == true`.
+    - Any scope carrying query/transport attribution (`ResolutionId`, `ResolveTarget`, `ResolveType`, `ScrapeDomain`, `ScrapeQClass`, `UpstreamWorker`, `ProbeType`, `RequestId`, `QueryId`, `DnsTxId`, `QName`) or `DnsRequestContextAccessor.IsCurrentScopeQueryRelated == true`.
+    - Internal query sub-scopes (`DnsCacheScrubber.DomainScrape`, `DnsCacheScrubber.PriorityRefresh`, `TcpServerWorker*`, `TcpKeepAliveProbe*`).
+    - Dedicated resolution, wire, cache, and upstream transport categories (`DnsRecursiveResolver`, `UpstreamTransportExecutor`, `DnsTcpConnectionPool`, `UpstreamServerHealthManager`, `DnsSpecialUseHandler`, `DnssecValidator`, `DnsWireProtocol`, `DnsRecordCache`).
+    - Per-packet/per-client accept-loop drops, connection limit rejections, and `ReceiveFromAsync`/`AcceptTcpClientAsync` `SocketException`s in `DnsServerHost`.
+  - Pure operational lifecycle logs—startup/shutdown banners, UDP/TCP listener bind confirmations, `PRIORITY_DOMAINS.txt` file load/save summaries, unexpected accept-loop crashes, and periodic 1-minute `Cache Stats` and `Upstream Stats` summaries—remain preserved unconditionally.
 - **Minimum Level Filtering**:
   - **`DEBUG` builds (`#if DEBUG`)**: Minimum level defaults to `LogLevel.Debug`; passing `-v`/`--verbose` (or `Logging.Verbose = true`) lowers the threshold to `LogLevel.Trace`.
   - **`RELEASE` builds (`#else`)**: Minimum level defaults to `LogLevel.Information`; passing `-v` or `--verbose` on the CLI lowers the threshold to `LogLevel.Debug`.
@@ -41,6 +47,7 @@ Configured in `Program.Main` (`Program.cs`) and implemented in `Logging/DnsServe
   - `Merged`: Cumulative `IReadOnlyDictionary<string, object?>` merging all ancestor scopes in the current async control flow.
   - `FormattedScope`: Pre-rendered `DnsLogScope` for the merged map.
   - `IsCurrentScopeRequest`: Cached boolean indicating whether the active execution context represents a client request (`ScopeType=Request`) or internal background work (`ScopeType=Internal`).
+  - `IsCurrentScopeQueryRelated`: Cached boolean indicating whether the active async flow carries client request or background query/scrape/transport attribution (`ScopeType=Request` or any query/worker attribution keys).
 - **`Push(logger, params entries)`**: Updates `CurrentScopeObject` with the merged key-value map and opens a corresponding `logger.BeginScope(deltaScope)` token. Disposing the returned `PopScope` restores both `CurrentScope.Value` and the `ILogger` scope frame idempotently.
 - **`PushWithLoggerDelta(logger, loggerDeltaEntries, params extraContextEntries)`**: Prevents duplicate `Key=Value` lines in console output when an outer `ILogger` scope is already open.
 - **`GetValue(key)`**: Allows components to inspect context properties cleanly.
@@ -75,17 +82,17 @@ All background, startup, accept-loop, telemetry, cache scrubbing, priority refre
 | `"Program.Main"` | `Program` | `Service=Program` | Startup banner (`BindHost`, `UdpPort`, `TcpPort`, `ResolutionMode`, `Upstream`, `RoutingRules`, `EnableIPv6`, `UpstreamTransport` (`UDP-500ms-TCP` \| `TCP-Only`), `MaxRetries`, `Dnssec`, `MaximizeNamespace`, `PriorityThreshold`, `PriorityRefetch`, `ScrapeRpmPerUpstream`, `ScrubberInterval`, `CacheStatsInterval`, `FallbackNegTtl`, DSO & dummy keep-alive, `Verbose`, `RequestLogging`, `TestMode`, `TestTimeout`, `LogFile`, `BuildMode`), clean host exit, and startup errors. |
 | `"DnsServerHost.Start"` | `DnsServerHost` | `Service=DnsServerHost`, `BindIp`, `UdpPort`, `TcpPort` | UDP/TCP socket bind steps, listener endpoints, and test timeout timer arming (`TestTimeout`). |
 | `"DnsServerHost.Stop"` | `DnsServerHost` | `Service=DnsServerHost`, `Phase=Shutdown` | Active background task count, socket close steps, and listener shutdown. |
-| `"RunUdpAcceptLoopAsync"` | `DnsServerHost` | `Transport=UDP` | Loop active/exit endpoints and dropped invalid source packets. |
-| `"RunTcpAcceptLoopAsync"` | `DnsServerHost` | `Transport=TCP` | Loop active/exit endpoints and connection concurrency rejections. |
+| `"RunUdpAcceptLoopAsync"` | `DnsServerHost` | `Transport=UDP` | Loop active/exit endpoints (`Debug`), unexpected loop crashes (`Error`), and `EnableRequestLogging`-gated invalid-source packet drops & `SocketException`s. |
+| `"RunTcpAcceptLoopAsync"` | `DnsServerHost` | `Transport=TCP` | Loop active/exit endpoints (`Debug`), unexpected loop crashes (`Error`), and `EnableRequestLogging`-gated invalid-source rejections, connection-cap rejections, & `SocketException`s. |
 | `"TestTimeout"` | `DnsServerHost` | `Timeout=<duration>` | Emitted when `--timeout` expires in test mode, triggering automatic clean host shutdown. |
 | `"TestSentinel"` | `DnsServerHost` | `SentinelQuery=<0.0.0.0\|0.0.0.0.in-addr.arpa>`, `Transport=<UDP\|TCP>` | Emitted when receiving a sentinel shutdown query in test mode, initiating clean host shutdown. |
 | `"DnsServerTelemetryService"` | `DnsServerTelemetryService` | `Component=DnsServerTelemetryService` | Unconditional 60-second single-line combined `Upstream Stats ({ServerCount} servers): {Summary}` (`Information`), plus periodic aggregate telemetry and per-worker snapshots (`Debug`). |
-| `"DnsCacheScrubberService"` | `DnsCacheScrubberService` | `Component=DnsCacheScrubberService` | Activation cadence (scrub/refetch/scrape RPM/max failures/stats/capacity), startup `PRIORITY_DOMAINS.txt` load/enqueue summaries, expired sweep counts, unconditional periodic `Cache Stats`, 75%/10m priority target refreshes, failed scrape tail-requeues, 10-failure 10-minute deferrals, disk persistence errors, and priority promotions. |
-| `"DnsCacheScrubber.PriorityRefresh"` | `DnsCacheScrubberService` | `PriorityDomain=<fqdn>`, `PriorityQType=<mnemonic>` | Proactive pre-expiry refresh triggers (`75%` elapsed or `10m` lead) and outcome diagnostics. |
-| `"DnsCacheScrubber.DomainScrape"` | `DnsCacheScrubberService` | `ScrapeDomain=<fqdn>`, `ScrapeQClass=<mnemonic>`, `DnssecOk=<bool>` | Background zone scrape worker consumption, NSEC bitmap type enumeration, and RPM-throttled per-type queries under inner `ResolutionId` / `ResolveType=SCRAPE`. |
-| `"TcpServerWorker"` | `TcpServerWorker`, `UpstreamServerHealthManager` | `UpstreamWorker=<ip:port>` | TCP connect timing, OS keep-alive tuning, idle eviction, connection resets, TCP rejection flags, and adaptive keep-alive shrinking/recovery. |
+| `"DnsCacheScrubberService"` | `DnsCacheScrubberService` | `Component=DnsCacheScrubberService` | Activation cadence (scrub/refetch/scrape RPM/max failures/stats/capacity), startup `PRIORITY_DOMAINS.txt` load/enqueue summaries, expired sweep counts, unconditional periodic `Cache Stats`, and disk persistence diagnostics. |
+| `"DnsCacheScrubber.PriorityRefresh"` | `DnsCacheScrubberService` | `PriorityDomain=<fqdn>`, `PriorityQType=<mnemonic>` | Proactive pre-expiry refresh triggers (`75%` elapsed or `10m` lead) and outcome diagnostics (suppressed when `EnableRequestLogging=false`). |
+| `"DnsCacheScrubber.DomainScrape"` | `DnsCacheScrubberService` | `ScrapeDomain=<fqdn>`, `ScrapeQClass=<mnemonic>`, `DnssecOk=<bool>` | Background zone scrape worker consumption, NSEC bitmap type enumeration, tail requeues, 10-failure deferrals, due deferral releases, and RPM-throttled per-type queries (suppressed when `EnableRequestLogging=false`). |
+| `"TcpServerWorker"` | `TcpServerWorker`, `UpstreamServerHealthManager` | `UpstreamWorker=<ip:port>` | TCP connect timing, OS keep-alive tuning, idle eviction, connection resets, TCP rejection flags, temporary/permanent TCP establishment bans (`Log_TcpEstablishmentTemporarilyDisabled`, `Log_TcpEstablishmentPermanentlyDisabled`), and adaptive keep-alive shrinking/recovery (suppressed when `EnableRequestLogging=false`). |
 | `"TcpServerWorker.Reader"` | `TcpServerWorker` | `UpstreamWorker=<ip:port>` | Clean peer FIN/EOF, frame parsing, and idle resets. |
-| `"TcpKeepAliveProbe"` | `TcpServerWorker` | `ProbeType=<RFC8490-DSO-KeepAlive\|DummyDnsQuery>` | DSO KeepAlive and dummy query probe transmissions and timeout responses. |
+| `"TcpKeepAliveProbe"` | `TcpServerWorker` | `ProbeType=<RFC8490-DSO-KeepAlive\|DummyDnsQuery>` | DSO KeepAlive (`Log_DsoProbeTimedOut` on probe timeout) and dummy query probe transmissions and timeout responses. |
 
 ---
 
