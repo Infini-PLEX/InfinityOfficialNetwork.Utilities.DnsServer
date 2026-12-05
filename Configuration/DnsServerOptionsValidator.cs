@@ -24,6 +24,8 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Configuration;
 /// </remarks>
 internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOptions>
 {
+    private static readonly TimeSpan MaxSupportedTimerDuration = TimeSpan.FromDays(30);
+
     /// <summary>
     /// Validates every configuration section on <paramref name="options"/> and returns aggregated failures if any check fails.
     /// </summary>
@@ -32,15 +34,28 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
     /// <returns><see cref="ValidateOptionsResult.Success"/> or <see cref="ValidateOptionsResult.Fail(IEnumerable{string})"/>.</returns>
     public ValidateOptionsResult Validate(string? name, DnsServerOptions options)
     {
+        if (options is null)
+        {
+            return ValidateOptionsResult.Fail("DnsServer configuration section cannot be null.");
+        }
+
         var failures = new List<string>();
 
-        DnsListenerOptions listener = options.Listener;
-        DnsResolutionOptions resolution = options.Resolution;
-        DnsUpstreamOptions upstream = options.Upstream;
-        DnssecOptions dnssec = options.Dnssec;
-        DnsCacheOptions cache = options.Cache;
-        DnsRoutingOptions routing = options.Routing;
-        DnsLoggingOptions logging = options.Logging;
+        DnsListenerOptions listener = options.Listener ?? new DnsListenerOptions();
+        DnsResolutionOptions resolution = options.Resolution ?? new DnsResolutionOptions();
+        DnsUpstreamOptions upstream = options.Upstream ?? new DnsUpstreamOptions();
+        DnssecOptions dnssec = options.Dnssec ?? new DnssecOptions();
+        DnsCacheOptions cache = options.Cache ?? new DnsCacheOptions();
+        DnsRoutingOptions routing = options.Routing ?? new DnsRoutingOptions();
+        DnsLoggingOptions logging = options.Logging ?? new DnsLoggingOptions();
+
+        if (options.Listener is null) failures.Add("DnsServer.Listener section cannot be null.");
+        if (options.Resolution is null) failures.Add("DnsServer.Resolution section cannot be null.");
+        if (options.Upstream is null) failures.Add("DnsServer.Upstream section cannot be null.");
+        if (options.Dnssec is null) failures.Add("DnsServer.Dnssec section cannot be null.");
+        if (options.Cache is null) failures.Add("DnsServer.Cache section cannot be null.");
+        if (options.Routing is null) failures.Add("DnsServer.Routing section cannot be null.");
+        if (options.Logging is null) failures.Add("DnsServer.Logging section cannot be null.");
 
         if (listener.EnableIPv6.HasValue) options.EnableIPv6 = listener.EnableIPv6.Value;
         if (resolution.EnableIPv6.HasValue) options.EnableIPv6 = resolution.EnableIPv6.Value;
@@ -94,71 +109,86 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
             }
             else
             {
+                int activeProtocolEndpoints = 0;
                 foreach (string entry in resolution.PredefinedUpstreamServers)
                 {
-                    ValidateUpstreamEndpointEntry(
+                    if (ValidateUpstreamEndpointEntry(
                         "Resolution.PredefinedUpstreamServers",
                         entry,
                         bindIp,
+                        listener.UdpPort,
                         listener.TcpPort,
-                        failures);
+                        options.EnableIPv6,
+                        failures))
+                    {
+                        activeProtocolEndpoints++;
+                    }
+                }
+
+                if (!options.EnableIPv6 && activeProtocolEndpoints == 0)
+                {
+                    failures.Add("Resolution.PredefinedUpstreamServers must include at least one IPv4 endpoint when EnableIPv6 is false.");
                 }
             }
         }
 
-        if (resolution.PerClientQueryBudget <= TimeSpan.Zero)
-            failures.Add("Resolution.PerClientQueryBudget must be positive.");
+        if (resolution.PerClientQueryBudget <= TimeSpan.Zero || resolution.PerClientQueryBudget > MaxSupportedTimerDuration)
+            failures.Add("Resolution.PerClientQueryBudget must be positive and <= 30 days.");
 
         // Validate upstream transport, retry/backoff, TCP rejection, and keep-alive settings.
-        if (upstream.UdpFallbackDelay < TimeSpan.Zero)
-            failures.Add("Upstream.UdpFallbackDelay cannot be negative.");
+        if (upstream.UdpFallbackDelay < TimeSpan.Zero || upstream.UdpFallbackDelay > MaxSupportedTimerDuration)
+            failures.Add("Upstream.UdpFallbackDelay must be between 0 and 30 days.");
 
-        if (upstream.ConnectTimeout <= TimeSpan.Zero)
-            failures.Add("Upstream.ConnectTimeout must be positive.");
+        if (upstream.ConnectTimeout <= TimeSpan.Zero || upstream.ConnectTimeout > MaxSupportedTimerDuration)
+            failures.Add("Upstream.ConnectTimeout must be positive and <= 30 days.");
 
-        if (upstream.QueryTimeout <= TimeSpan.Zero)
-            failures.Add("Upstream.QueryTimeout must be positive.");
+        if (upstream.QueryTimeout <= TimeSpan.Zero || upstream.QueryTimeout > MaxSupportedTimerDuration)
+            failures.Add("Upstream.QueryTimeout must be positive and <= 30 days.");
 
-        DnsUpstreamRetryOptions retry = upstream.Retry;
+        DnsUpstreamRetryOptions retry = upstream.Retry ?? new DnsUpstreamRetryOptions();
+        if (upstream.Retry is null) failures.Add("DnsServer.Upstream.Retry section cannot be null.");
+
         if (retry.MaxRetries < 0 || retry.MaxRetries > 20)
             failures.Add("Upstream.Retry.MaxRetries must be between 0 and 20.");
 
-        if (retry.RetryBaseDelay < TimeSpan.Zero)
-            failures.Add("Upstream.Retry.RetryBaseDelay cannot be negative.");
+        if (retry.RetryBaseDelay < TimeSpan.Zero || retry.RetryBaseDelay > MaxSupportedTimerDuration)
+            failures.Add("Upstream.Retry.RetryBaseDelay must be between 0 and 30 days.");
 
-        if (retry.RetryMaxDelay < retry.RetryBaseDelay)
-            failures.Add("Upstream.Retry.RetryMaxDelay must be >= RetryBaseDelay.");
+        if (retry.RetryMaxDelay < retry.RetryBaseDelay || retry.RetryMaxDelay > MaxSupportedTimerDuration)
+            failures.Add("Upstream.Retry.RetryMaxDelay must be >= RetryBaseDelay and <= 30 days.");
 
-        if (retry.BaseBackoffDuration < TimeSpan.Zero)
-            failures.Add("Upstream.Retry.BaseBackoffDuration cannot be negative.");
+        if (retry.BaseBackoffDuration < TimeSpan.Zero || retry.BaseBackoffDuration > MaxSupportedTimerDuration)
+            failures.Add("Upstream.Retry.BaseBackoffDuration must be between 0 and 30 days.");
 
-        if (retry.MaxBackoffDuration < retry.BaseBackoffDuration)
-            failures.Add("Upstream.Retry.MaxBackoffDuration must be >= BaseBackoffDuration.");
+        if (retry.MaxBackoffDuration < retry.BaseBackoffDuration || retry.MaxBackoffDuration > MaxSupportedTimerDuration)
+            failures.Add("Upstream.Retry.MaxBackoffDuration must be >= BaseBackoffDuration and <= 30 days.");
 
         if (retry.TcpRejectionThreshold < 1)
             failures.Add("Upstream.Retry.TcpRejectionThreshold must be >= 1.");
 
-        if (retry.TcpRejectionCooldown < TimeSpan.Zero)
-            failures.Add("Upstream.Retry.TcpRejectionCooldown cannot be negative.");
+        if (retry.TcpRejectionCooldown < TimeSpan.Zero || retry.TcpRejectionCooldown > MaxSupportedTimerDuration)
+            failures.Add("Upstream.Retry.TcpRejectionCooldown must be between 0 and 30 days.");
 
         if (retry.TcpEstablishmentFailureThreshold < 1)
             failures.Add("Upstream.Retry.TcpEstablishmentFailureThreshold must be >= 1.");
 
-        if (retry.TcpEstablishmentBanDuration < TimeSpan.Zero)
-            failures.Add("Upstream.Retry.TcpEstablishmentBanDuration cannot be negative.");
+        if (retry.TcpEstablishmentBanDuration < TimeSpan.Zero || retry.TcpEstablishmentBanDuration > MaxSupportedTimerDuration)
+            failures.Add("Upstream.Retry.TcpEstablishmentBanDuration must be between 0 and 30 days.");
 
         if (retry.TcpEstablishmentPermanentDisableCycles < 0)
             failures.Add("Upstream.Retry.TcpEstablishmentPermanentDisableCycles cannot be negative.");
 
-        DnsUpstreamKeepAliveOptions keepAlive = upstream.KeepAlive;
-        if (keepAlive.IdleTimeout <= TimeSpan.Zero)
-            failures.Add("Upstream.KeepAlive.IdleTimeout must be positive.");
+        DnsUpstreamKeepAliveOptions keepAlive = upstream.KeepAlive ?? new DnsUpstreamKeepAliveOptions();
+        if (upstream.KeepAlive is null) failures.Add("DnsServer.Upstream.KeepAlive section cannot be null.");
+
+        if (keepAlive.IdleTimeout <= TimeSpan.Zero || keepAlive.IdleTimeout > MaxSupportedTimerDuration)
+            failures.Add("Upstream.KeepAlive.IdleTimeout must be positive and <= 30 days.");
 
         if (keepAlive.MinAdaptiveIdleTimeout <= TimeSpan.Zero || keepAlive.MinAdaptiveIdleTimeout > keepAlive.IdleTimeout)
             failures.Add("Upstream.KeepAlive.MinAdaptiveIdleTimeout must be > 0 and <= IdleTimeout.");
 
-        if (keepAlive.Interval <= TimeSpan.Zero)
-            failures.Add("Upstream.KeepAlive.Interval must be positive.");
+        if (keepAlive.Interval <= TimeSpan.Zero || keepAlive.Interval > MaxSupportedTimerDuration)
+            failures.Add("Upstream.KeepAlive.Interval must be positive and <= 30 days.");
 
         if (keepAlive.MinAdaptiveInterval <= TimeSpan.Zero || keepAlive.MinAdaptiveInterval > keepAlive.Interval)
             failures.Add("Upstream.KeepAlive.MinAdaptiveInterval must be > 0 and <= Interval.");
@@ -166,8 +196,8 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         if (keepAlive.AdaptiveShrinkFactor is < 0.2 or > 0.95)
             failures.Add("Upstream.KeepAlive.AdaptiveShrinkFactor must be between 0.2 and 0.95.");
 
-        if (keepAlive.DummyQueryInterval <= TimeSpan.Zero)
-            failures.Add("Upstream.KeepAlive.DummyQueryInterval must be positive.");
+        if (keepAlive.DummyQueryInterval <= TimeSpan.Zero || keepAlive.DummyQueryInterval > MaxSupportedTimerDuration)
+            failures.Add("Upstream.KeepAlive.DummyQueryInterval must be positive and <= 30 days.");
 
         if (keepAlive.EnableDummyQuery)
         {
@@ -198,8 +228,8 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         if (cache.MaxDelegationCacheEntries < 100)
             failures.Add("Cache.MaxDelegationCacheEntries must be >= 100.");
 
-        if (cache.ScrapeTimeout <= TimeSpan.Zero)
-            failures.Add("Cache.ScrapeTimeout must be positive.");
+        if (cache.ScrapeTimeout <= TimeSpan.Zero || cache.ScrapeTimeout > MaxSupportedTimerDuration)
+            failures.Add("Cache.ScrapeTimeout must be positive and <= 30 days.");
 
         if (cache.MaxScrapeRequestsPerUpstreamPerMinute < 0)
             failures.Add("Cache.MaxScrapeRequestsPerUpstreamPerMinute cannot be negative.");
@@ -207,8 +237,8 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         if (cache.MaxConsecutiveScrapeFailures < 1)
             failures.Add("Cache.MaxConsecutiveScrapeFailures must be >= 1.");
 
-        if (cache.ScrapeFailureDeferralDuration < TimeSpan.Zero)
-            failures.Add("Cache.ScrapeFailureDeferralDuration cannot be negative.");
+        if (cache.ScrapeFailureDeferralDuration < TimeSpan.Zero || cache.ScrapeFailureDeferralDuration > MaxSupportedTimerDuration)
+            failures.Add("Cache.ScrapeFailureDeferralDuration must be between 0 and 30 days.");
 
         if (cache.MaximizeNamespaceResponses && cache.ScrapeTypes is not null)
         {
@@ -228,14 +258,14 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         if (cache.PriorityRefetchTtlPercentElapsed is < 1 or > 99)
             failures.Add("Cache.PriorityRefetchTtlPercentElapsed must be between 1 and 99.");
 
-        if (cache.PriorityRefetchMaxLeadTimeSeconds < 1)
-            failures.Add("Cache.PriorityRefetchMaxLeadTimeSeconds must be >= 1.");
+        if (cache.PriorityRefetchMaxLeadTimeSeconds is < 1 or > 2_592_000)
+            failures.Add("Cache.PriorityRefetchMaxLeadTimeSeconds must be between 1 and 2592000 (30 days).");
 
-        if (cache.ScrubberIntervalSeconds < 1)
-            failures.Add("Cache.ScrubberIntervalSeconds must be >= 1.");
+        if (cache.ScrubberIntervalSeconds is < 1 or > 2_592_000)
+            failures.Add("Cache.ScrubberIntervalSeconds must be between 1 and 2592000 (30 days).");
 
-        if (cache.StatsIntervalSeconds < 1)
-            failures.Add("Cache.StatsIntervalSeconds must be >= 1.");
+        if (cache.StatsIntervalSeconds is < 1 or > 2_592_000)
+            failures.Add("Cache.StatsIntervalSeconds must be between 1 and 2592000 (30 days).");
 
         // Validate conditional forward domain and reverse CIDR/ARPA routing rules.
         if (routing.Rules is not null)
@@ -265,22 +295,33 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
                 }
                 else
                 {
+                    int usableProtocolCount = 0;
                     foreach (string nsEntry in rule.Nameservers)
                     {
-                        ValidateUpstreamEndpointEntry(
+                        if (ValidateUpstreamEndpointEntry(
                             $"Routing.Rules[{i}].Nameservers",
                             nsEntry,
                             bindIp,
+                            listener.UdpPort,
                             listener.TcpPort,
-                            failures);
+                            options.EnableIPv6,
+                            failures))
+                        {
+                            usableProtocolCount++;
+                        }
+                    }
+
+                    if (!options.EnableIPv6 && usableProtocolCount == 0)
+                    {
+                        failures.Add($"Routing.Rules[{i}].Nameservers must contain at least one IPv4 endpoint when EnableIPv6 is false.");
                     }
                 }
             }
         }
 
         // Validate logging and telemetry cadence.
-        if (logging.TelemetryIntervalSeconds < 0)
-            failures.Add("Logging.TelemetryIntervalSeconds cannot be negative.");
+        if (logging.TelemetryIntervalSeconds is < 0 or > 2_592_000)
+            failures.Add("Logging.TelemetryIntervalSeconds must be between 0 and 2592000 (30 days).");
 
         return failures.Count == 0
             ? ValidateOptionsResult.Success
@@ -321,29 +362,34 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
     }
 
     /// <summary>
-    /// Validates a single configured upstream IP/IP:Port endpoint string and verifies it does not self-loop onto this server's listening port.
+    /// Validates a single configured upstream IP/IP:Port endpoint string and verifies it does not self-loop onto this server's listening ports.
     /// </summary>
-    private static void ValidateUpstreamEndpointEntry(
+    private static bool ValidateUpstreamEndpointEntry(
         string settingPath,
         string entry,
         IPAddress? bindIp,
+        int udpPort,
         int tcpPort,
+        bool enableIPv6,
         List<string> failures)
     {
         if (!TryParseUpstreamIpEndPoint(entry, out IPEndPoint? ep) || ep is null)
         {
             failures.Add($"{settingPath} entry '{entry}' must be a valid IP address or IP:Port with port 1..65535 (hostnames are disallowed because system DNS is disabled).");
-            return;
+            return false;
         }
 
-        if (bindIp is not null && ep.Port == tcpPort)
+        IPAddress epIp = ep.Address.IsIPv4MappedToIPv6 ? ep.Address.MapToIPv4() : ep.Address;
+        if (bindIp is not null && (ep.Port == tcpPort || ep.Port == udpPort))
         {
-            IPAddress epIp = ep.Address.IsIPv4MappedToIPv6 ? ep.Address.MapToIPv4() : ep.Address;
             if (epIp.Equals(bindIp) ||
                 ((bindIp.Equals(IPAddress.Any) || bindIp.Equals(IPAddress.IPv6Any)) && IPAddress.IsLoopback(epIp)))
             {
                 failures.Add($"{settingPath} entry '{entry}' points to this DNS server's own listening port.");
+                return false;
             }
         }
+
+        return enableIPv6 || epIp.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6;
     }
 }

@@ -503,30 +503,37 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         bool effectiveDnssecOk = _options.Dnssec.Enabled;
         var activeNs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        SingleFlightResult refreshed = await ExecuteModeLookupAsync(
-            normalized,
-            qtype,
-            qclass,
-            nsDepth: 0,
-            useEdns: true,
-            dnssecOk: effectiveDnssecOk,
-            _options.Upstream.QueryTimeout,
-            activeNs,
-            budgetCts.Token,
-            checkingDisabled: false,
-            skipDnssecValidation: false,
-            skipCacheStore: false,
-            harvestSupplementary: false,
-            isScrapeRequest: false);
+        try
+        {
+            SingleFlightResult refreshed = await ExecuteModeLookupAsync(
+                normalized,
+                qtype,
+                qclass,
+                nsDepth: 0,
+                useEdns: true,
+                dnssecOk: effectiveDnssecOk,
+                _options.Upstream.QueryTimeout,
+                activeNs,
+                budgetCts.Token,
+                checkingDisabled: false,
+                skipDnssecValidation: false,
+                skipCacheStore: false,
+                harvestSupplementary: false,
+                isScrapeRequest: false);
 
-        Log_PriorityRefreshCompleted(
-            normalized,
-            DnsTypes.FormatRecordType(qtype),
-            DnsTypes.FormatRCode(refreshed.Message.EffectiveResponseCode),
-            refreshed.Message.DnssecStatus,
-            refreshed.NetworkQueries,
-            refreshed.LastResponder?.ToString() ?? "none",
-            refreshed.IsFailure);
+            Log_PriorityRefreshCompleted(
+                normalized,
+                DnsTypes.FormatRecordType(qtype),
+                DnsTypes.FormatRCode(refreshed.Message.EffectiveResponseCode),
+                refreshed.Message.DnssecStatus,
+                refreshed.NetworkQueries,
+                refreshed.LastResponder?.ToString() ?? "none",
+                refreshed.IsFailure);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            Log_PriorityRefreshTimedOut(normalized, DnsTypes.FormatRecordType(qtype));
+        }
     }
 
     /// <summary>
@@ -625,7 +632,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             ("ResolveType", "SCRAPE"));
 
         long startTicks = Environment.TickCount64;
-        long timeoutMs = Math.Max(1000L, (long)_options.Cache.ScrapeTimeout.TotalMilliseconds);
+        long timeoutMs = Math.Clamp(UpstreamServerHealthManager.ToClampedMilliseconds(_options.Cache.ScrapeTimeout), 1000L, int.MaxValue);
         using var scrapeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         scrapeCts.CancelAfter(TimeSpan.FromMilliseconds(timeoutMs));
 
@@ -1302,9 +1309,9 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             key =>
             {
                 createdNew = true;
-                return new SingleFlightEntry(
-                    currentReqId,
-                    () => RunCoalescedLookupAndCleanupAsync(key, useEdns, perExchangeTimeout));
+                var newEntry = new SingleFlightEntry(currentReqId);
+                newEntry.SetFactory(() => RunCoalescedLookupAndCleanupAsync(key, newEntry, useEdns, perExchangeTimeout));
+                return newEntry;
             });
 
         if (!createdNew)
@@ -1325,8 +1332,8 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         }
         else
         {
-            Task cancelSignal = WaitForCancellationSignalAsync(callerToken);
-            Task finished = await Task.WhenAny(sfTask, cancelSignal);
+            using var cancelSignal = new CancellationSignal(callerToken);
+            Task finished = await Task.WhenAny(sfTask, cancelSignal.Task);
             if (finished != sfTask)
             {
                 ObserveTaskFault(sfTask);
@@ -1395,6 +1402,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
     private async Task<SingleFlightResult> RunCoalescedLookupAndCleanupAsync(
         SingleFlightKey sfKey,
+        SingleFlightEntry entry,
         bool useEdns,
         TimeSpan perExchangeTimeout)
     {
@@ -1424,9 +1432,26 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 harvestSupplementary: true,
                 isScrapeRequest: false);
         }
+        catch (OperationCanceledException)
+        {
+            return BuildFailureStepResult(
+                new DnsQuerySpec(sfKey.QName, sfKey.QType, sfKey.QClass),
+                0,
+                null,
+                "SingleFlight shared lookup timed out.");
+        }
+        catch (Exception ex)
+        {
+            Log_SingleFlightUnexpectedError(ex, sfKey.QName, DnsTypes.FormatRecordType(sfKey.QType), ex.Message);
+            return BuildFailureStepResult(
+                new DnsQuerySpec(sfKey.QName, sfKey.QType, sfKey.QClass),
+                0,
+                null,
+                $"Internal error during resolution: {ex.GetType().Name}");
+        }
         finally
         {
-            _inFlightLookups.TryRemove(sfKey, out _);
+            _inFlightLookups.TryRemove(new KeyValuePair<SingleFlightKey, SingleFlightEntry>(sfKey, entry));
         }
     }
 
@@ -1880,7 +1905,15 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 Log_AllZoneServersFailed(zoneCut, qname, reason);
                 if (!string.Equals(zoneCut, ".", StringComparison.Ordinal))
                 {
-                    _unreachableZoneCache[zoneCut] = Environment.TickCount64 + 30_000L;
+                    if (_unreachableZoneCache.Count >= 10_000)
+                    {
+                        ScrubTransientState();
+                    }
+
+                    if (_unreachableZoneCache.Count < 10_000)
+                    {
+                        _unreachableZoneCache[zoneCut] = Environment.TickCount64 + 30_000L;
+                    }
                 }
                 return BuildFailureStepResult(wireSpec, totalNetworkQueries, null, reason);
             }
@@ -2727,7 +2760,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             return false;
         }
 
-        if (ep.Port == _options.Listener.TcpPort &&
+        if ((ep.Port == _options.Listener.TcpPort || ep.Port == _options.Listener.UdpPort) &&
             (ip.Equals(_selfBindIp) ||
              ((_selfBindIp.Equals(IPAddress.Any) || _selfBindIp.Equals(IPAddress.IPv6Any)) && IPAddress.IsLoopback(ip))))
         {
@@ -2773,7 +2806,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             return false;
         }
 
-        if (port == _options.Listener.TcpPort &&
+        if ((port == _options.Listener.TcpPort || port == _options.Listener.UdpPort) &&
             (ip.Equals(_selfBindIp) ||
              ((_selfBindIp.Equals(IPAddress.Any) || _selfBindIp.Equals(IPAddress.IPv6Any)) && IPAddress.IsLoopback(ip))))
         {
@@ -2920,26 +2953,34 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             rcode: 2,
             dnssecStatus: DnssecStatus.Indeterminate);
 
-    private static Task WaitForCancellationSignalAsync(CancellationToken cancellationToken)
+    private sealed class CancellationSignal : IDisposable
     {
-        if (cancellationToken.IsCancellationRequested)
+        private readonly CancellationTokenRegistration _registration;
+
+        public Task Task { get; }
+
+        public CancellationSignal(CancellationToken cancellationToken)
         {
-            return Task.CompletedTask;
+            if (cancellationToken.IsCancellationRequested)
+            {
+                Task = Task.CompletedTask;
+                return;
+            }
+
+            if (!cancellationToken.CanBeCanceled)
+            {
+                Task = System.Threading.Tasks.Task.Delay(Timeout.InfiniteTimeSpan);
+                return;
+            }
+
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task = tcs.Task;
+            _registration = cancellationToken.Register(
+                static state => ((TaskCompletionSource)state!).TrySetResult(),
+                tcs);
         }
 
-        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        CancellationTokenRegistration reg = cancellationToken.Register(
-            static state => ((TaskCompletionSource)state!).TrySetResult(),
-            tcs);
-
-        _ = tcs.Task.ContinueWith(
-            static (_, state) => ((CancellationTokenRegistration)state!).Dispose(),
-            reg,
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-
-        return tcs.Task;
+        public void Dispose() => _registration.Dispose();
     }
 
     private static void ObserveTaskFault(Task task)
@@ -2991,16 +3032,21 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     private sealed class SingleFlightEntry
     {
         private int _metricsClaimed;
+        private Func<Task<SingleFlightResult>>? _factory;
 
         public object? InitiatorRequestId { get; }
 
         public Lazy<Task<SingleFlightResult>> LazyTask { get; }
 
-        public SingleFlightEntry(object? initiatorRequestId, Func<Task<SingleFlightResult>> factory)
+        public SingleFlightEntry(object? initiatorRequestId)
         {
             InitiatorRequestId = initiatorRequestId;
-            LazyTask = new Lazy<Task<SingleFlightResult>>(factory, LazyThreadSafetyMode.ExecutionAndPublication);
+            LazyTask = new Lazy<Task<SingleFlightResult>>(
+                () => _factory!(),
+                LazyThreadSafetyMode.ExecutionAndPublication);
         }
+
+        public void SetFactory(Func<Task<SingleFlightResult>> factory) => _factory = factory;
 
         public bool TryClaimLeaderMetrics() => Interlocked.CompareExchange(ref _metricsClaimed, 1, 0) == 0;
     }
@@ -3054,6 +3100,12 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Priority background refresh completed for ({QName}, {QType}): RCode={RCode}, Dnssec={Dnssec}, Queries={Queries}, Server={Server}, Failed={Failed}.")]
     private partial void Log_PriorityRefreshCompleted(string qname, string qtype, string rcode, DnssecStatus dnssec, int queries, string server, bool failed);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Priority background refresh timed out for ({QName}, {QType}).")]
+    private partial void Log_PriorityRefreshTimedOut(string qname, string qtype);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Unexpected internal error during SingleFlight lookup for ({QName}, {QType}): {Message}")]
+    private partial void Log_SingleFlightUnexpectedError(Exception ex, string qname, string qtype, string message);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Starting background non-recursive scrape of {Count} uncached RR types for exact domain '{Domain}' (BudgetMs={BudgetMs}ms).")]
     private partial void Log_DomainScrapeStarting(int count, string domain, long budgetMs);

@@ -36,8 +36,10 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
 {
     private const int MaxObservedQueryTypesPerDomain = 24;
     private const int LruEvictionBatchSize = 1000;
+    private const int DomainTrackerPruneBatchSize = 2000;
     private const int ScrapeQueueCapacity = 4096;
     private const long ScrapeDedupWindowMs = 60_000L;
+    private const long ObservedQueryStaleMs = 1_800_000L;
     private static readonly IComparer<long> DescendingLongComparer = Comparer<long>.Create(static (a, b) => b.CompareTo(a));
 
     private readonly DnsServerOptions _options;
@@ -63,6 +65,9 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
 
     private int _recordEvictionInProgress;
     private int _delegationEvictionInProgress;
+    private int _domainTrackerPruneInProgress;
+
+    private int MaxTrackedDomains => Math.Max(50_000, _options.Cache.MaxRecordCacheEntries * 4);
 
     /// <summary>
     /// Initializes a new <see cref="DnsRecordCache"/> bound to server cache TTL and capacity limits.
@@ -311,11 +316,11 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             ttlMs,
             now);
 
-        // Clear any stale NXDOMAIN proof for this domain partition when authoritative positive records are stored.
+        // Clear only older/equal NXDOMAIN proofs for this domain partition when authoritative positive records are stored.
         if (credibility == CredibilityRank.Authoritative)
         {
             var nxKey = new DomainKey(norm, qclass, dnssecOk);
-            if (_nxDomains.TryGetValue(nxKey, out CachedRecordEntry? staleNx))
+            if (_nxDomains.TryGetValue(nxKey, out CachedRecordEntry? staleNx) && staleNx.CreatedAtTicks <= now)
             {
                 _nxDomains.TryRemove(new KeyValuePair<DomainKey, CachedRecordEntry>(nxKey, staleNx));
             }
@@ -422,11 +427,12 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                 ttlMs,
                 now);
 
-            // Evict any stale positive/NODATA entries for this domain partition so GetNamespaceRecords stays consistent.
+            // Evict any older positive/NODATA entries for this domain partition so GetNamespaceRecords stays consistent.
             foreach (KeyValuePair<CacheKey, CachedRecordEntry> kvp in _records)
             {
                 if (kvp.Key.QClass == qclass &&
                     kvp.Key.DnssecOk == dnssecOk &&
+                    kvp.Value.CreatedAtTicks <= now &&
                     string.Equals(kvp.Key.QName, norm, StringComparison.Ordinal))
                 {
                     _records.TryRemove(kvp);
@@ -532,6 +538,12 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
 
         string norm = DnsNameUtil.NormalizeFqdn(domainName);
         long now = Environment.TickCount64;
+
+        if (!_domainRequestTickers.ContainsKey(norm) && _domainRequestTickers.Count >= MaxTrackedDomains)
+        {
+            PruneNonPriorityDomainTrackers(now);
+        }
+
         long newCount = _domainRequestTickers.AddOrUpdate(norm, 1L, static (_, current) => current + 1L);
 
         // Track concrete query signatures (skip ANY=255) so pre-expiry refresh knows which types to refresh.
@@ -781,6 +793,37 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             }
         }
 
+        // Prune stale per-domain observed-query maps for non-priority domains to prevent random-subdomain heap growth.
+        if (_domainObservedQueries.Count > 1000)
+        {
+            foreach (KeyValuePair<string, ConcurrentDictionary<ObservedQueryKey, long>> kvp in _domainObservedQueries)
+            {
+                if (_priorityDomains.ContainsKey(kvp.Key))
+                {
+                    continue;
+                }
+
+                long newestObserved = 0;
+                foreach (long obsTicks in kvp.Value.Values)
+                {
+                    if (obsTicks > newestObserved)
+                    {
+                        newestObserved = obsTicks;
+                    }
+                }
+
+                if (now - newestObserved > ObservedQueryStaleMs)
+                {
+                    _domainObservedQueries.TryRemove(new KeyValuePair<string, ConcurrentDictionary<ObservedQueryKey, long>>(kvp.Key, kvp.Value));
+                }
+            }
+        }
+
+        if (_domainRequestTickers.Count > MaxTrackedDomains)
+        {
+            PruneNonPriorityDomainTrackers(now);
+        }
+
         return removed;
     }
 
@@ -851,18 +894,14 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
 
                     if (_priorityRefreshHistory.TryGetValue(cacheKey, out RefreshCooldownState? hist))
                     {
-                        if (hist.RefreshedForExpiresAtTicks == existing.ExpiresAtTicks && remainingMs > 0)
+                        long baseCooldownMs = ComputeCooldownMs(existing.EffectiveTtlMs);
+                        long effectiveCooldownMs = hist.RefreshedForExpiresAtTicks == existing.ExpiresAtTicks && remainingMs > 0
+                            ? Math.Max(baseCooldownMs, 15_000L)
+                            : baseCooldownMs;
+
+                        if (now - hist.LastAttemptTicks < effectiveCooldownMs)
                         {
                             continue;
-                        }
-
-                        if (hist.RefreshedForExpiresAtTicks == existing.ExpiresAtTicks || remainingMs <= 0)
-                        {
-                            long cooldownMs = ComputeCooldownMs(existing.EffectiveTtlMs);
-                            if (now - hist.LastAttemptTicks < cooldownMs)
-                            {
-                                continue;
-                            }
                         }
                     }
 
@@ -1217,6 +1256,88 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     }
 
     /// <summary>
+    /// Prunes low-count/stale non-priority domain request counters and observed-query dictionaries when tracked
+    /// domains exceed <see cref="MaxTrackedDomains"/>, strictly preserving all promoted priority domains.
+    /// </summary>
+    /// <param name="now">Current monotonic tick count in milliseconds.</param>
+    private void PruneNonPriorityDomainTrackers(long now)
+    {
+        if (Interlocked.CompareExchange(ref _domainTrackerPruneInProgress, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            int limit = MaxTrackedDomains;
+            if (_domainRequestTickers.Count < limit)
+            {
+                return;
+            }
+
+            int pruned = 0;
+
+            // Pass 1: Evict single-hit or stale non-priority entries first.
+            foreach (KeyValuePair<string, long> kvp in _domainRequestTickers)
+            {
+                if (_priorityDomains.ContainsKey(kvp.Key))
+                {
+                    continue;
+                }
+
+                bool isSingleHit = kvp.Value <= 1L;
+                bool isStaleObserved = _domainObservedQueries.TryGetValue(kvp.Key, out ConcurrentDictionary<ObservedQueryKey, long>? obs) &&
+                                       obs.Values.All(ts => now - ts > ObservedQueryStaleMs);
+
+                if (isSingleHit || isStaleObserved)
+                {
+                    if (_domainRequestTickers.TryRemove(kvp))
+                    {
+                        _domainObservedQueries.TryRemove(kvp.Key, out _);
+                        pruned++;
+                    }
+                }
+
+                if (_domainRequestTickers.Count < limit - (DomainTrackerPruneBatchSize / 2) && pruned >= DomainTrackerPruneBatchSize)
+                {
+                    break;
+                }
+            }
+
+            // Pass 2: If still at or above limit (e.g., repeated flood hits below threshold), trim lowest-count non-priority entries.
+            if (_domainRequestTickers.Count >= limit)
+            {
+                var victims = new List<KeyValuePair<string, long>>(DomainTrackerPruneBatchSize);
+                foreach (KeyValuePair<string, long> kvp in _domainRequestTickers)
+                {
+                    if (_priorityDomains.ContainsKey(kvp.Key))
+                    {
+                        continue;
+                    }
+
+                    victims.Add(kvp);
+                    if (victims.Count >= DomainTrackerPruneBatchSize * 2)
+                    {
+                        break;
+                    }
+                }
+
+                foreach (KeyValuePair<string, long> victim in victims.OrderBy(static v => v.Value).Take(DomainTrackerPruneBatchSize))
+                {
+                    if (_domainRequestTickers.TryRemove(victim))
+                    {
+                        _domainObservedQueries.TryRemove(victim.Key, out _);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _domainTrackerPruneInProgress, 0);
+        }
+    }
+
+    /// <summary>
     /// Computes the minimum backoff cooldown between consecutive failed priority pre-expiry refresh attempts for expired records.
     /// </summary>
     /// <param name="effectiveTtlMs">Original cached TTL duration in milliseconds.</param>
@@ -1448,6 +1569,9 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         /// <summary>Cached authority SOA/NS proof records.</summary>
         public IReadOnlyList<DnsResourceRecord> AuthorityRecords { get; }
 
+        /// <summary>Monotonic millisecond creation instant from <c>Environment.TickCount64</c>.</summary>
+        public long CreatedAtTicks { get; }
+
         /// <summary>Monotonic millisecond expiration instant from <c>Environment.TickCount64</c>.</summary>
         public long ExpiresAtTicks { get; }
 
@@ -1477,6 +1601,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             DnssecStatus = dnssecStatus;
             Records = records;
             AuthorityRecords = authorityRecords;
+            CreatedAtTicks = createdAtTicks;
             ExpiresAtTicks = expiresAtTicks;
             EffectiveTtlMs = effectiveTtlMs;
             _lastAccessedTicks = createdAtTicks;

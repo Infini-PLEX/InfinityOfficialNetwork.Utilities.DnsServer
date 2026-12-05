@@ -188,15 +188,11 @@ internal static class DnssecCryptoVerifier
             return false;
         }
 
-        byte[] exponent = publicKey.Slice(offset, expLen).ToArray();
-        byte[] modulus = publicKey[(offset + expLen)..].ToArray();
-        if (modulus.Length < 64 || modulus[0] == 0)
+        byte[] exponent = TrimLeadingZeros(publicKey.Slice(offset, expLen));
+        byte[] modulus = TrimLeadingZeros(publicKey[(offset + expLen)..]);
+        if (exponent.Length == 0 || modulus.Length < 64)
         {
-            // Trim leading zero padding octets if present while enforcing non-empty modulus.
-            int firstNonZero = 0;
-            while (firstNonZero < modulus.Length && modulus[firstNonZero] == 0) firstNonZero++;
-            if (firstNonZero >= modulus.Length) return false;
-            if (firstNonZero > 0) modulus = modulus[firstNonZero..];
+            return false;
         }
 
         try
@@ -205,10 +201,20 @@ internal static class DnssecCryptoVerifier
             rsa.ImportParameters(new RSAParameters { Exponent = exponent, Modulus = modulus });
             return rsa.VerifyData(signedData, signature, hashAlgorithm, RSASignaturePadding.Pkcs1);
         }
-        catch (CryptographicException)
+        catch (Exception ex) when (ex is CryptographicException or ArgumentException)
         {
             return false;
         }
+    }
+
+    private static byte[] TrimLeadingZeros(ReadOnlySpan<byte> bytes)
+    {
+        int firstNonZero = 0;
+        while (firstNonZero < bytes.Length && bytes[firstNonZero] == 0)
+        {
+            firstNonZero++;
+        }
+        return firstNonZero >= bytes.Length ? Array.Empty<byte>() : bytes[firstNonZero..].ToArray();
     }
 
     /// <summary>
@@ -253,7 +259,7 @@ internal static class DnssecCryptoVerifier
                 hashAlgorithm,
                 DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
         }
-        catch (CryptographicException)
+        catch (Exception ex) when (ex is CryptographicException or ArgumentException)
         {
             return false;
         }

@@ -293,7 +293,7 @@ internal sealed partial class UpstreamServerHealthManager
                     banCount = entry.TcpEstablishmentBanCount;
 
                     permBanCycles = Math.Max(0, _options.Upstream.Retry.TcpEstablishmentPermanentDisableCycles);
-                    long banMs = Math.Max(0L, (long)_options.Upstream.Retry.TcpEstablishmentBanDuration.TotalMilliseconds);
+                    long banMs = Math.Max(0L, ToClampedMilliseconds(_options.Upstream.Retry.TcpEstablishmentBanDuration));
 
                     if (banMs == 0 || (permBanCycles > 0 && entry.TcpEstablishmentBanCount >= permBanCycles))
                     {
@@ -303,7 +303,7 @@ internal sealed partial class UpstreamServerHealthManager
                     }
                     else
                     {
-                        entry.TcpDisabledUntilTicks = now + banMs;
+                        entry.TcpDisabledUntilTicks = AddTickDurationClamped(now, banMs);
                         banMinutes = banMs / 60000.0;
                         logTcpTempDisabled = true;
                     }
@@ -316,8 +316,8 @@ internal sealed partial class UpstreamServerHealthManager
                 int threshold = Math.Max(1, _options.Upstream.Retry.TcpRejectionThreshold);
                 if (entry.ConsecutiveTcpRejections >= threshold)
                 {
-                    rejCooldownMs = Math.Max(1000L, (long)_options.Upstream.Retry.TcpRejectionCooldown.TotalMilliseconds);
-                    entry.TcpRejectedUntilTicks = now + rejCooldownMs;
+                    rejCooldownMs = Math.Max(1000L, ToClampedMilliseconds(_options.Upstream.Retry.TcpRejectionCooldown));
+                    entry.TcpRejectedUntilTicks = AddTickDurationClamped(now, rejCooldownMs);
                     logTcpRejected = true;
                     rejCount = entry.ConsecutiveTcpRejections;
                 }
@@ -422,8 +422,8 @@ internal sealed partial class UpstreamServerHealthManager
         entry.Stats.IncrementFailure();
 
         long now = Environment.TickCount64;
-        long baseMs = Math.Max(100L, (long)_options.Upstream.Retry.BaseBackoffDuration.TotalMilliseconds);
-        long maxMs = Math.Max(baseMs, (long)_options.Upstream.Retry.MaxBackoffDuration.TotalMilliseconds);
+        long baseMs = Math.Max(100L, ToClampedMilliseconds(_options.Upstream.Retry.BaseBackoffDuration));
+        long maxMs = Math.Max(baseMs, ToClampedMilliseconds(_options.Upstream.Retry.MaxBackoffDuration));
 
         int failures;
         long appliedBackoffMs;
@@ -439,7 +439,7 @@ internal sealed partial class UpstreamServerHealthManager
             long jitterMs = Random.Shared.Next(0, maxJitterMs + 1);
             appliedBackoffMs = Math.Min(maxMs, deterministicMs + jitterMs);
 
-            entry.BackoffUntilTicks = now + appliedBackoffMs;
+            entry.BackoffUntilTicks = AddTickDurationClamped(now, appliedBackoffMs);
             entry.EwmaRttMs = Math.Min(5000.0, (entry.EwmaRttMs * 0.7) + (1500.0 * 0.3));
         }
 
@@ -511,7 +511,43 @@ internal sealed partial class UpstreamServerHealthManager
     }
 
     /// <summary>
-    /// Waits for <paramref name="delay"/> without throwing <see cref="OperationCanceledException"/> when canceled.
+    /// Adds a non-negative millisecond duration to <paramref name="nowTicks"/>, saturating at <see cref="long.MaxValue"/>.
+    /// </summary>
+    /// <param name="nowTicks">Current monotonic millisecond tick count.</param>
+    /// <param name="durationMs">Duration in milliseconds.</param>
+    /// <returns>Clamped deadline tick value.</returns>
+    public static long AddTickDurationClamped(long nowTicks, long durationMs)
+    {
+        if (durationMs <= 0)
+        {
+            return nowTicks;
+        }
+
+        return durationMs > long.MaxValue - nowTicks
+            ? long.MaxValue
+            : nowTicks + durationMs;
+    }
+
+    /// <summary>
+    /// Converts a <see cref="TimeSpan"/> to clamped 64-bit milliseconds without <see cref="double"/> overflow.
+    /// </summary>
+    /// <param name="duration">Duration to convert.</param>
+    /// <returns>Clamped millisecond count (<c>0..long.MaxValue/2</c>).</returns>
+    public static long ToClampedMilliseconds(TimeSpan duration)
+    {
+        if (duration <= TimeSpan.Zero)
+        {
+            return 0L;
+        }
+
+        double totalMs = duration.TotalMilliseconds;
+        const double maxSafeMs = 4_611_686_018_427_387_903.0; // long.MaxValue / 2
+        return totalMs >= maxSafeMs ? (long)maxSafeMs : (long)totalMs;
+    }
+
+    /// <summary>
+    /// Waits for <paramref name="delay"/> without throwing <see cref="OperationCanceledException"/> when canceled,
+    /// chunking delays above <see cref="int.MaxValue"/> milliseconds to avoid <see cref="Timer"/> limits.
     /// </summary>
     /// <param name="delay">Delay duration.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
@@ -523,22 +559,39 @@ internal sealed partial class UpstreamServerHealthManager
             return false;
         }
 
-        if (delay <= TimeSpan.Zero)
+        long remainingMs = ToClampedMilliseconds(delay);
+        if (remainingMs <= 0L)
         {
             return true;
         }
 
-        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var timer = new Timer(
-            static state => ((TaskCompletionSource<bool>)state!).TrySetResult(true),
-            tcs,
-            delay,
-            Timeout.InfiniteTimeSpan);
-        using CancellationTokenRegistration reg = cancellationToken.Register(
-            static state => ((TaskCompletionSource<bool>)state!).TrySetResult(false),
-            tcs);
+        while (remainingMs > 0L)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
 
-        return await tcs.Task;
+            long stepMs = Math.Min(remainingMs, int.MaxValue);
+            remainingMs -= stepMs;
+
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var timer = new Timer(
+                static state => ((TaskCompletionSource<bool>)state!).TrySetResult(true),
+                tcs,
+                TimeSpan.FromMilliseconds(stepMs),
+                Timeout.InfiniteTimeSpan);
+            using CancellationTokenRegistration reg = cancellationToken.Register(
+                static state => ((TaskCompletionSource<bool>)state!).TrySetResult(false),
+                tcs);
+
+            if (!await tcs.Task)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private EndpointHealthEntry GetOrCreateEntry(IPEndPoint endPoint) =>

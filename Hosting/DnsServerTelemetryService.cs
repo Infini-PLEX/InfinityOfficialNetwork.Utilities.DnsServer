@@ -86,64 +86,75 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
         {
             while (await timer.WaitForNextTickAsync(stoppingToken))
             {
-                long nowTicks = Environment.TickCount64;
-
-                if (telIntervalSeconds > 0 &&
-                    (nowTicks - lastTelemetryTicks) >= telIntervalMs &&
-                    (_options.Logging.Verbose || _logger.IsEnabled(LogLevel.Debug)))
+                try
                 {
-                    lastTelemetryTicks = nowTicks;
+                    long nowTicks = Environment.TickCount64;
 
-                    DnsRecordCacheStats stats = _cache.GetStats();
-                    IReadOnlyList<ConnectionSnapshot> workers = _pool.GetSnapshots();
-                    int backoffCount = _resolver.GetActiveBackoffCount();
-
-                    Log_ServerTelemetrySnapshot(
-                        _options.Resolution.Mode,
-                        workers.Count,
-                        stats.RecordEntries,
-                        stats.NxDomainEntries,
-                        stats.DelegationEntries,
-                        backoffCount);
-
-                    if (_logger.IsEnabled(LogLevel.Debug))
+                    if (telIntervalSeconds > 0 &&
+                        (nowTicks - lastTelemetryTicks) >= telIntervalMs &&
+                        (_options.Logging.Verbose || _logger.IsEnabled(LogLevel.Debug)))
                     {
-                        foreach (ConnectionSnapshot w in workers)
+                        lastTelemetryTicks = nowTicks;
+
+                        DnsRecordCacheStats stats = _cache.GetStats();
+                        IReadOnlyList<ConnectionSnapshot> workers = _pool.GetSnapshots();
+                        int backoffCount = _resolver.GetActiveBackoffCount();
+
+                        Log_ServerTelemetrySnapshot(
+                            _options.Resolution.Mode,
+                            workers.Count,
+                            stats.RecordEntries,
+                            stats.NxDomainEntries,
+                            stats.DelegationEntries,
+                            backoffCount);
+
+                        if (_logger.IsEnabled(LogLevel.Debug))
                         {
-                            Log_WorkerSnapshot(
-                                w.RemoteEndPoint,
-                                w.IsUsable,
-                                w.ServerRequestedClose,
-                                (long)Math.Round(w.IdleElapsed.TotalMilliseconds),
-                                (long)Math.Round(w.IdleTimeout.TotalMilliseconds),
-                                w.TimeoutSource,
-                                w.QueriesCompleted,
-                                w.InFlightCount);
+                            foreach (ConnectionSnapshot w in workers)
+                            {
+                                Log_WorkerSnapshot(
+                                    w.RemoteEndPoint,
+                                    w.IsUsable,
+                                    w.ServerRequestedClose,
+                                    (long)Math.Round(w.IdleElapsed.TotalMilliseconds),
+                                    (long)Math.Round(w.IdleTimeout.TotalMilliseconds),
+                                    w.TimeoutSource,
+                                    w.QueriesCompleted,
+                                    w.InFlightCount);
+                            }
+                        }
+                    }
+                    else if (telIntervalSeconds > 0 && (nowTicks - lastTelemetryTicks) >= telIntervalMs)
+                    {
+                        lastTelemetryTicks = nowTicks;
+                    }
+
+                    if ((nowTicks - lastUpstreamStatsTicks) >= UpstreamStatsIntervalMs)
+                    {
+                        lastUpstreamStatsTicks = nowTicks;
+
+                        IReadOnlyList<Models.UpstreamEndpointStats> endpointStats = _resolver.GetUpstreamEndpointStatsSnapshot();
+                        if (endpointStats.Count > 0)
+                        {
+                            string summary = string.Join(
+                                "; ",
+                                endpointStats.Select(ep =>
+                                    $"{ep.EndPoint}={ep.SuccessfulRequests}/{ep.TotalRequests} ({ep.SuccessRate:0.#}%) [fail={ep.FailedRequests}]"));
+                            Log_UpstreamServersStatsSummary(endpointStats.Count, summary);
+                        }
+                        else
+                        {
+                            Log_UpstreamServersStatsEmpty();
                         }
                     }
                 }
-                else if (telIntervalSeconds > 0 && (nowTicks - lastTelemetryTicks) >= telIntervalMs)
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
-                    lastTelemetryTicks = nowTicks;
+                    throw;
                 }
-
-                if ((nowTicks - lastUpstreamStatsTicks) >= UpstreamStatsIntervalMs)
+                catch (Exception ex)
                 {
-                    lastUpstreamStatsTicks = nowTicks;
-
-                    IReadOnlyList<Models.UpstreamEndpointStats> endpointStats = _resolver.GetUpstreamEndpointStatsSnapshot();
-                    if (endpointStats.Count > 0)
-                    {
-                        string summary = string.Join(
-                            "; ",
-                            endpointStats.Select(ep =>
-                                $"{ep.EndPoint}={ep.SuccessfulRequests}/{ep.TotalRequests} ({ep.SuccessRate:0.#}%) [fail={ep.FailedRequests}]"));
-                        Log_UpstreamServersStatsSummary(endpointStats.Count, summary);
-                    }
-                    else
-                    {
-                        Log_UpstreamServersStatsEmpty();
-                    }
+                    Log_TelemetryTickUnexpectedError(ex, ex.Message);
                 }
             }
         }
@@ -221,4 +232,10 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
         Level = LogLevel.Debug,
         Message = "Telemetry background service stopping.")]
     private partial void Log_TelemetryServiceStopping();
+
+    /// <summary>Logs an unexpected exception during a periodic telemetry timer tick.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Error,
+        Message = "Unexpected error in telemetry service tick: {Message}")]
+    private partial void Log_TelemetryTickUnexpectedError(Exception ex, string message);
 }

@@ -103,6 +103,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         long lastStatsTicks = lastScrubTicks;
         long lastPriorityPersistTicks = lastScrubTicks;
 
+        using var workerCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         using var scrapeGate = new SemaphoreSlim(MaxConcurrentDomainScrapes, MaxConcurrentDomainScrapes);
         Task? scrapeConsumerTask = null;
 
@@ -112,7 +113,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
             using (ExecutionContext.SuppressFlow())
             {
                 scrapeConsumerTask = Task.Run(
-                    () => ConsumeScrapeChannelAsync(scrapeGate, stoppingToken),
+                    () => ConsumeScrapeChannelAsync(scrapeGate, workerCts.Token),
                     CancellationToken.None);
             }
 
@@ -121,52 +122,64 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
 
             while (!stoppingToken.IsCancellationRequested)
             {
-                // Phase 1 & 2: Run periodic cache/DNSSEC expiration sweeps and priority pre-expiry refreshes on schedule.
-                long nowTicks = Environment.TickCount64;
-                if (nowTicks - lastScrubTicks >= scrubIntervalMs)
+                try
                 {
-                    lastScrubTicks = nowTicks;
-
-                    int evictedCacheEntries = _cache.ScrubExpiredEntries();
-                    int evictedZoneStates = _dnssecValidator.ScrubExpiredZoneTrustStates();
-                    _ = _resolver.ScrubTransientState();
-                    if (evictedCacheEntries > 0 || evictedZoneStates > 0)
+                    // Phase 1 & 2: Run periodic cache/DNSSEC expiration sweeps and priority pre-expiry refreshes on schedule.
+                    long nowTicks = Environment.TickCount64;
+                    if (nowTicks - lastScrubTicks >= scrubIntervalMs)
                     {
-                        Log_ScrubberSweptExpired(evictedCacheEntries, evictedZoneStates);
+                        lastScrubTicks = nowTicks;
+
+                        int evictedCacheEntries = _cache.ScrubExpiredEntries();
+                        int evictedZoneStates = _dnssecValidator.ScrubExpiredZoneTrustStates();
+                        _ = _resolver.ScrubTransientState();
+                        if (evictedCacheEntries > 0 || evictedZoneStates > 0)
+                        {
+                            Log_ScrubberSweptExpired(evictedCacheEntries, evictedZoneStates);
+                        }
+
+                        await RefreshExpiringPriorityDomainsAsync(workerCts.Token);
                     }
 
-                    await RefreshExpiringPriorityDomainsAsync(stoppingToken);
+                    // Phase 3: Emit unconditional cache summary statistics every Cache.StatsIntervalSeconds (default 60s).
+                    nowTicks = Environment.TickCount64;
+                    if (nowTicks - lastStatsTicks >= statsIntervalMs)
+                    {
+                        lastStatsTicks = nowTicks;
+                        EmitCacheStats();
+                    }
+
+                    // Phase 4: Persist the Priority Domain List to PRIORITY_DOMAINS.txt every 60 seconds.
+                    nowTicks = Environment.TickCount64;
+                    if (nowTicks - lastPriorityPersistTicks >= PriorityDomainsPersistIntervalMs)
+                    {
+                        lastPriorityPersistTicks = nowTicks;
+                        PersistPriorityDomainsToDisk();
+                    }
+
+                    // Phase 5: Re-enqueue any priority domains whose 10-minute consecutive-failure deferral timer has elapsed.
+                    nowTicks = Environment.TickCount64;
+                    long nextDeferredRemainingMs = ReleaseDueDeferredScrapes(nowTicks);
+
+                    nowTicks = Environment.TickCount64;
+                    long scrubRemainingMs = Math.Max(0L, (lastScrubTicks + scrubIntervalMs) - nowTicks);
+                    long statsRemainingMs = Math.Max(0L, (lastStatsTicks + statsIntervalMs) - nowTicks);
+                    long persistRemainingMs = Math.Max(0L, (lastPriorityPersistTicks + PriorityDomainsPersistIntervalMs) - nowTicks);
+                    long waitMs = Math.Min(scrubRemainingMs, Math.Min(statsRemainingMs, Math.Min(persistRemainingMs, nextDeferredRemainingMs)));
+
+                    if (waitMs > 0)
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(waitMs, int.MaxValue)), stoppingToken);
+                    }
                 }
-
-                // Phase 3: Emit unconditional cache summary statistics every Cache.StatsIntervalSeconds (default 60s).
-                nowTicks = Environment.TickCount64;
-                if (nowTicks - lastStatsTicks >= statsIntervalMs)
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
-                    lastStatsTicks = nowTicks;
-                    EmitCacheStats();
+                    throw;
                 }
-
-                // Phase 4: Persist the Priority Domain List to PRIORITY_DOMAINS.txt every 60 seconds.
-                nowTicks = Environment.TickCount64;
-                if (nowTicks - lastPriorityPersistTicks >= PriorityDomainsPersistIntervalMs)
+                catch (Exception ex)
                 {
-                    lastPriorityPersistTicks = nowTicks;
-                    PersistPriorityDomainsToDisk();
-                }
-
-                // Phase 5: Re-enqueue any priority domains whose 10-minute consecutive-failure deferral timer has elapsed.
-                nowTicks = Environment.TickCount64;
-                long nextDeferredRemainingMs = ReleaseDueDeferredScrapes(nowTicks);
-
-                nowTicks = Environment.TickCount64;
-                long scrubRemainingMs = Math.Max(0L, (lastScrubTicks + scrubIntervalMs) - nowTicks);
-                long statsRemainingMs = Math.Max(0L, (lastStatsTicks + statsIntervalMs) - nowTicks);
-                long persistRemainingMs = Math.Max(0L, (lastPriorityPersistTicks + PriorityDomainsPersistIntervalMs) - nowTicks);
-                long waitMs = Math.Min(scrubRemainingMs, Math.Min(statsRemainingMs, Math.Min(persistRemainingMs, nextDeferredRemainingMs)));
-
-                if (waitMs > 0)
-                {
-                    await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(waitMs, int.MaxValue)), stoppingToken);
+                    Log_ScrubberIterationUnexpectedError(ex, ex.Message);
+                    await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
                 }
             }
         }
@@ -176,13 +189,15 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         }
         finally
         {
+            workerCts.Cancel();
+
             if (scrapeConsumerTask is not null)
             {
                 try
                 {
                     await scrapeConsumerTask;
                 }
-                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                catch (OperationCanceledException) when (workerCts.IsCancellationRequested)
                 {
                     // Consumer canceled cleanly during host shutdown.
                 }
@@ -200,7 +215,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                 {
                     await Task.WhenAll(activeScrapes);
                 }
-                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                catch (OperationCanceledException) when (workerCts.IsCancellationRequested)
                 {
                     // Individual scrape tasks canceled cleanly during host shutdown.
                 }
@@ -260,6 +275,10 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
             // Expected shutdown cancellation while waiting on scrape channel or semaphore.
+        }
+        catch (Exception ex)
+        {
+            Log_ScrapeWorkerUnexpectedError(ex, ex.Message);
         }
     }
 
@@ -349,8 +368,8 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         if (streak >= maxConsecutive)
         {
             _consecutiveScrapeFailures.TryRemove(key, out _);
-            long deferMs = Math.Max(1000L, (long)_options.Cache.ScrapeFailureDeferralDuration.TotalMilliseconds);
-            _deferredScrapes[key] = (Environment.TickCount64 + deferMs, target);
+            long deferMs = Math.Max(1000L, UpstreamServerHealthManager.ToClampedMilliseconds(_options.Cache.ScrapeFailureDeferralDuration));
+            _deferredScrapes[key] = (UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, deferMs), target);
 
             Log_DomainScrapeDeferredAfterFailures(
                 target.Domain,
@@ -744,4 +763,16 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         Level = LogLevel.Debug,
         Message = "Scrubber shutdown warning while awaiting {Component}.")]
     private partial void Log_ScrubberShutdownWarning(Exception ex, string component);
+
+    /// <summary>Logs an unexpected exception caught during a periodic scrubber loop tick.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Error,
+        Message = "Unexpected error in cache scrubber iteration: {Message}")]
+    private partial void Log_ScrubberIterationUnexpectedError(Exception ex, string message);
+
+    /// <summary>Logs an unexpected exception terminating the priority domain scrape channel worker.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Error,
+        Message = "Unexpected error in priority domain scrape channel worker: {Message}")]
+    private partial void Log_ScrapeWorkerUnexpectedError(Exception ex, string message);
 }

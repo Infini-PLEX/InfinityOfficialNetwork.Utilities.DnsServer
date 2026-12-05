@@ -101,8 +101,8 @@ internal sealed partial class UpstreamTransportExecutor
         string? lastErr = null;
         (DnsMessage Message, IPEndPoint Responder, double RttMs)? bestSoftFallback = null;
 
-        long retryBaseMs = Math.Max(1L, (long)_options.Upstream.Retry.RetryBaseDelay.TotalMilliseconds);
-        long retryMaxMs = Math.Max(retryBaseMs, (long)_options.Upstream.Retry.RetryMaxDelay.TotalMilliseconds);
+        long retryBaseMs = Math.Max(1L, UpstreamServerHealthManager.ToClampedMilliseconds(_options.Upstream.Retry.RetryBaseDelay));
+        long retryMaxMs = Math.Max(retryBaseMs, UpstreamServerHealthManager.ToClampedMilliseconds(_options.Upstream.Retry.RetryMaxDelay));
 
         for (int round = 0; round <= maxRetries; round++)
         {
@@ -425,6 +425,7 @@ internal sealed partial class UpstreamTransportExecutor
             delayCts.Cancel();
             if (cancellationToken.IsCancellationRequested)
             {
+                try { udpCts.Cancel(); } catch (ObjectDisposedException) { }
                 ObserveAndDisposeCts(udpTask, udpCts);
                 return UpstreamExchangeResult.Failed(TcpWorkerExchangeStatus.Canceled, "Upstream UDP attempt canceled.");
             }
@@ -465,6 +466,7 @@ internal sealed partial class UpstreamTransportExecutor
 
         if (cancellationToken.IsCancellationRequested)
         {
+            try { udpCts.Cancel(); } catch (ObjectDisposedException) { }
             ObserveAndDisposeCts(udpTask, udpCts);
             return UpstreamExchangeResult.Failed(TcpWorkerExchangeStatus.Canceled, "Upstream exchange canceled while waiting for UDP fallback delay.");
         }
@@ -511,7 +513,8 @@ internal sealed partial class UpstreamTransportExecutor
             CancellationToken.None,
             checkingDisabled);
 
-        Task cancelSignalTask = WaitForCancellationSignalAsync(cancellationToken);
+        using var cancelSignal = new CancellationSignal(cancellationToken);
+        Task cancelSignalTask = cancelSignal.Task;
         Task parallelWinner = await Task.WhenAny(udpTask, tcpTask, cancelSignalTask);
 
         if (parallelWinner == cancelSignalTask || cancellationToken.IsCancellationRequested)
@@ -556,7 +559,9 @@ internal sealed partial class UpstreamTransportExecutor
                 return lateUdp;
             }
 
-            if (lateUdp.IsSuccess && lateUdp.Result!.Message.Header.Truncated)
+            if (lateUdp.IsSuccess &&
+                lateUdp.Result!.Message.Header.Truncated &&
+                !_healthManager.IsTcpDisabled(ep, Environment.TickCount64))
             {
                 return await _pool.QueryEndPointAsync(
                     ep,
@@ -588,7 +593,8 @@ internal sealed partial class UpstreamTransportExecutor
         CancellationToken cancellationToken)
     {
         bool attemptEdns = useEdns;
-        long deadlineTicks = Environment.TickCount64 + Math.Max(1L, (long)perExchangeTimeout.TotalMilliseconds);
+        long clampedTimeoutMs = Math.Max(1L, UpstreamServerHealthManager.ToClampedMilliseconds(perExchangeTimeout));
+        long deadlineTicks = UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, clampedTimeoutMs);
         ushort udpPayloadSize = (ushort)Math.Clamp(_options.Listener.MaxResponseUdpSize, 512, 4096);
 
         for (int ednsAttempt = 0; ednsAttempt < 2; ednsAttempt++)
@@ -850,26 +856,34 @@ internal sealed partial class UpstreamTransportExecutor
         }
     }
 
-    private static Task WaitForCancellationSignalAsync(CancellationToken cancellationToken)
+    private sealed class CancellationSignal : IDisposable
     {
-        if (cancellationToken.IsCancellationRequested)
+        private readonly CancellationTokenRegistration _registration;
+
+        public Task Task { get; }
+
+        public CancellationSignal(CancellationToken cancellationToken)
         {
-            return Task.CompletedTask;
+            if (cancellationToken.IsCancellationRequested)
+            {
+                Task = Task.CompletedTask;
+                return;
+            }
+
+            if (!cancellationToken.CanBeCanceled)
+            {
+                Task = System.Threading.Tasks.Task.Delay(Timeout.InfiniteTimeSpan);
+                return;
+            }
+
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task = tcs.Task;
+            _registration = cancellationToken.Register(
+                static state => ((TaskCompletionSource)state!).TrySetResult(),
+                tcs);
         }
 
-        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        CancellationTokenRegistration reg = cancellationToken.Register(
-            static state => ((TaskCompletionSource)state!).TrySetResult(),
-            tcs);
-
-        _ = tcs.Task.ContinueWith(
-            static (_, state) => ((CancellationTokenRegistration)state!).Dispose(),
-            reg,
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-
-        return tcs.Task;
+        public void Dispose() => _registration.Dispose();
     }
 
     private static async Task<UpstreamExchangeResult> AwaitTaskWithCancellationAsync(

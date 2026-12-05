@@ -131,11 +131,13 @@ internal static class DnsTypes
         // Support RFC 3597 generic TYPE<N> syntax.
         if (trimmed.StartsWith("TYPE", StringComparison.OrdinalIgnoreCase))
         {
-            return ushort.TryParse(trimmed.AsSpan(4), NumberStyles.None, CultureInfo.InvariantCulture, out rrType);
+            return ushort.TryParse(trimmed.AsSpan(4), NumberStyles.None, CultureInfo.InvariantCulture, out rrType) &&
+                   rrType != 0;
         }
 
-        // Also accept raw unsigned numeric literals.
-        return ushort.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out rrType);
+        // Also accept raw unsigned numeric literals (excluding reserved TYPE0).
+        return ushort.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out rrType) &&
+               rrType != 0;
     }
 
     /// <summary>

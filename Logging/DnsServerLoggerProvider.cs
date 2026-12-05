@@ -61,7 +61,7 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
 
     private IExternalScopeProvider _scopeProvider = new LoggerExternalScopeProvider();
     private int _droppedLogsCount;
-    private bool _disposed;
+    private int _disposeState;
 
     /// <summary>
     /// Initializes a new <see cref="DnsServerLoggerProvider"/>, starts the background logging consumer thread,
@@ -136,7 +136,7 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         ArgumentNullException.ThrowIfNull(categoryName);
         ArgumentNullException.ThrowIfNull(formatter);
 
-        if (logLevel == LogLevel.None || Volatile.Read(ref _disposed))
+        if (logLevel == LogLevel.None || Volatile.Read(ref _disposeState) != 0)
         {
             return;
         }
@@ -314,6 +314,31 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         {
             // Channel completed and fully drained.
         }
+        catch (ObjectDisposedException)
+        {
+            // CancellationTokenSource was already torn down after worker wait timeout.
+        }
+        finally
+        {
+            // Close the file writer strictly on the sole consumer thread to avoid StreamWriter races with Dispose().
+            try
+            {
+                _fileWriter?.Flush();
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+                // File stream may already be closed during process exit.
+            }
+
+            try
+            {
+                _fileWriter?.Dispose();
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+                // Ignore teardown I/O faults cleanly.
+            }
+        }
     }
 
     /// <summary>
@@ -417,32 +442,33 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
     /// </summary>
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
         _channel.Writer.TryComplete();
 
-        // Wait up to 1.5 seconds for the background worker to drain pending items cleanly before signaling cancellation.
+        // Wait up to 1.5 seconds for the background worker to drain pending items and dispose _fileWriter cleanly.
+        bool workerExited = true;
         if (_workerThread.IsAlive && !_workerThread.Join(TimeSpan.FromMilliseconds(1500)))
         {
-            _cts.Cancel();
-            _workerThread.Join(TimeSpan.FromMilliseconds(250));
+            try
+            {
+                _cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Ignore if already canceled/disposed.
+            }
+
+            workerExited = _workerThread.Join(TimeSpan.FromMilliseconds(500));
         }
 
-        try
+        if (workerExited)
         {
-            _fileWriter?.Flush();
+            _cts.Dispose();
         }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
-        {
-            // File stream may already be closed during process exit.
-        }
-
-        _fileWriter?.Dispose();
-        _cts.Dispose();
     }
 
     private static string RenderPlainEntry(

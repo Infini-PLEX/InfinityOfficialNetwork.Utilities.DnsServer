@@ -129,23 +129,47 @@ internal sealed partial class TcpServerWorker
     /// </summary>
     public void EnsureStarted()
     {
+        List<TcpQueryWorkItem>? abortedItems = null;
+
         lock (_lifecycleLock)
         {
             if (_started || !_accepting || _poolShutdownToken.IsCancellationRequested)
             {
                 if (!_started)
                 {
+                    _accepting = false;
+                    _channel.Writer.TryComplete();
+                    while (_channel.Reader.TryRead(out TcpQueryWorkItem? aborted))
+                    {
+                        abortedItems ??= new List<TcpQueryWorkItem>();
+                        abortedItems.Add(aborted);
+                    }
                     _drainingRegistry.TryRemove(new KeyValuePair<IPEndPoint, Task>(_endPoint, _exitTcs.Task));
                     _exitTcs.TrySetResult();
                 }
-                return;
             }
-
-            // Suppress ExecutionContext so the worker runs strictly under explicit internal/request scopes.
-            _started = true;
-            using (ExecutionContext.SuppressFlow())
+            else
             {
-                _ = Task.Run(RunWorkerAsync);
+                // Suppress ExecutionContext so the worker runs strictly under explicit internal/request scopes.
+                _started = true;
+                using (ExecutionContext.SuppressFlow())
+                {
+                    _ = Task.Run(RunWorkerAsync);
+                }
+            }
+        }
+
+        if (abortedItems is not null)
+        {
+            TcpWorkerExchangeResult poolDisposed = TcpWorkerExchangeResult.Failed(
+                TcpWorkerExchangeStatus.PoolDisposed,
+                $"TCP worker for {_endPoint} shut down before starting.");
+            foreach (TcpQueryWorkItem aborted in abortedItems)
+            {
+                if (!aborted.IsCancelled && !aborted.IsTimedOut)
+                {
+                    aborted.Completion.TrySetResult(poolDisposed);
+                }
             }
         }
     }
@@ -280,6 +304,7 @@ internal sealed partial class TcpServerWorker
             while (!_poolShutdownToken.IsCancellationRequested)
             {
                 // Drain all currently queued work items onto the cached TCP stream.
+                TcpWorkerExchangeResult? batchConnectFailure = null;
                 while (_channel.Reader.TryRead(out TcpQueryWorkItem? item))
                 {
                     using IDisposable? itemScope = item.RequestScope is not null
@@ -307,15 +332,22 @@ internal sealed partial class TcpServerWorker
                     // Open or reopen the TCP socket lazily when needed.
                     if (socket is null || stream is null || (readerDeadCts?.IsCancellationRequested ?? true))
                     {
+                        if (batchConnectFailure is { } fastFail)
+                        {
+                            item.Completion.TrySetResult(fastFail);
+                            continue;
+                        }
+
                         await CleanupCurrentSocketAsync();
                         attemptedConnect = true;
 
                         if (_healthManager.IsTcpDisabled(_endPoint, Environment.TickCount64))
                         {
-                            item.Completion.TrySetResult(TcpWorkerExchangeResult.Failed(
+                            batchConnectFailure = TcpWorkerExchangeResult.Failed(
                                 TcpWorkerExchangeStatus.ConnectFailed,
                                 $"TCP connect to {_endPoint} skipped because TCP is disabled for this endpoint.",
-                                SocketError.TimedOut));
+                                SocketError.TimedOut);
+                            item.Completion.TrySetResult(batchConnectFailure.Value);
                             continue;
                         }
 
@@ -326,10 +358,11 @@ internal sealed partial class TcpServerWorker
                             {
                                 Log_OpenSocketFailed(_endPoint, openResult.FailureStatus.ToString(), openResult.ErrorMessage ?? "Connect failed");
                             }
-                            item.Completion.TrySetResult(TcpWorkerExchangeResult.Failed(
+                            batchConnectFailure = TcpWorkerExchangeResult.Failed(
                                 openResult.FailureStatus,
                                 openResult.ErrorMessage ?? $"TCP connect to {_endPoint} failed.",
-                                openResult.SocketErrorCode));
+                                openResult.SocketErrorCode);
+                            item.Completion.TrySetResult(batchConnectFailure.Value);
                             continue;
                         }
 
@@ -1220,6 +1253,15 @@ internal sealed partial class TcpServerWorker
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
         {
             Log_DummyProbeFailed(_endPoint, $"0x{probeId:X4}", ex.Message);
+            if (!_closingLocally && !_serverRequestedClose && !_poolShutdownToken.IsCancellationRequested && ex is IOException or SocketException)
+            {
+                SocketError? sockErr = (ex as SocketException)?.SocketErrorCode ?? (ex.InnerException as SocketException)?.SocketErrorCode;
+                _healthManager.RecordTcpTransportFault(
+                    _endPoint,
+                    TcpWorkerExchangeStatus.ConnectionBroken,
+                    sockErr,
+                    GetCurrentSocketAgeMs());
+            }
             return true;
         }
         finally
@@ -1371,7 +1413,9 @@ internal sealed partial class TcpServerWorker
         }
         finally
         {
-            if (peerInitiatedDrop && _inFlight.IsEmpty && terminalFailure is { } failInfo)
+            if (peerInitiatedDrop &&
+                terminalFailure is { } failInfo &&
+                !_inFlight.Values.Any(static item => !item.IsInternalProbe))
             {
                 _healthManager.RecordTcpTransportFault(
                     _endPoint,

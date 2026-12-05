@@ -77,12 +77,14 @@ internal static partial class Program
                 }
             }
 
-            builder.Configuration.Sources.Insert(insertIndex, new JsonConfigurationSource
+            var baseJsonSource = new JsonConfigurationSource
             {
                 Path = baseSettingsPath,
                 Optional = true,
                 ReloadOnChange = true
-            });
+            };
+            baseJsonSource.ResolveFileProvider();
+            builder.Configuration.Sources.Insert(insertIndex, baseJsonSource);
         }
 
         // Resolve early Logging + RuntimeControl settings before registering custom logger provider.

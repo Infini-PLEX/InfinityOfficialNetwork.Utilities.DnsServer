@@ -31,6 +31,7 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Dnssec;
 internal sealed partial class DnssecValidator : IDnssecValidator
 {
     private const ushort MaxNsec3Iterations = 150; // RFC 9276 / operational CPU-DoS ceiling
+    private const int MaxZoneTrustCacheEntries = 20_000;
 
     private readonly DnsServerOptions _options;
     private readonly ILogger<DnssecValidator> _logger;
@@ -153,6 +154,10 @@ internal sealed partial class DnssecValidator : IDnssecValidator
     [LoggerMessage(Level = LogLevel.Debug, Message = "RRSIG expired or not yet valid (KeyTag={KeyTag}, Signer={Signer}).")]
     private partial void LogRrsigTimestampInvalid(ushort keyTag, string signer);
 
+    /// <summary>Logs an unexpected exception during DNSSEC chain-of-trust resolution.</summary>
+    [LoggerMessage(Level = LogLevel.Warning, Message = "DNSSEC chain validation encountered unexpected error for zone '{Zone}'.")]
+    private partial void LogChainValidationUnexpectedError(Exception ex, string zone);
+
     /// <summary>
     /// Removes expired zone trust states from the internal validator cache using atomic compare-and-remove.
     /// </summary>
@@ -231,10 +236,9 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                 ushort rrType = rrSetGroup.Key.Type;
 
                 List<DnsResourceRecord> matchingSigs = message.Answers
-                    .Where(r => r.Type == 46 &&
-                                DnsNameUtil.NormalizeFqdn(r.Name) == owner &&
-                                r.ParsedData is RrsigRecordData sig &&
-                                BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == rrType)
+                    .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                                coveredType == rrType &&
+                                DnsNameUtil.NormalizeFqdn(r.Name) == owner)
                     .ToList();
 
                 // No RRSIG attached: check whether the owner's chain of trust is legitimately Insecure or Bogus.
@@ -425,10 +429,9 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             foreach (var group in nsecRecords.GroupBy(r => DnsNameUtil.NormalizeFqdn(r.Name)))
             {
                 List<DnsResourceRecord> nsecSigs = authorities
-                    .Where(r => r.Type == 46 &&
-                                DnsNameUtil.NormalizeFqdn(r.Name) == group.Key &&
-                                r.ParsedData is RrsigRecordData sig &&
-                                BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == 47)
+                    .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                                coveredType == 47 &&
+                                DnsNameUtil.NormalizeFqdn(r.Name) == group.Key)
                     .ToList();
 
                 if (!VerifyRrSetWithTrustedKeys(group.ToList(), nsecSigs, signerTrust.ZoneName, signerTrust.Dnskeys, nowUnix))
@@ -481,10 +484,9 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             foreach (var group in nsec3Records.GroupBy(r => DnsNameUtil.NormalizeFqdn(r.Name)))
             {
                 List<DnsResourceRecord> nsec3Sigs = authorities
-                    .Where(r => r.Type == 46 &&
-                                DnsNameUtil.NormalizeFqdn(r.Name) == group.Key &&
-                                r.ParsedData is RrsigRecordData sig &&
-                                BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == 50)
+                    .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                                coveredType == 50 &&
+                                DnsNameUtil.NormalizeFqdn(r.Name) == group.Key)
                     .ToList();
 
                 if (!VerifyRrSetWithTrustedKeys(group.ToList(), nsec3Sigs, signerTrust.ZoneName, signerTrust.Dnskeys, nowUnix))
@@ -678,11 +680,11 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         DnsResourceRecord? soa = authorities.FirstOrDefault(a => a.Type == 6 && DnsNameUtil.IsSubdomainOrEqual(qname, a.Name));
         if (soa is not null)
         {
+            string soaOwner = DnsNameUtil.NormalizeFqdn(soa.Name);
             List<DnsResourceRecord> soaSigs = authorities
-                .Where(r => r.Type == 46 &&
-                            DnsNameUtil.NormalizeFqdn(r.Name) == DnsNameUtil.NormalizeFqdn(soa.Name) &&
-                            r.ParsedData is RrsigRecordData sig &&
-                            BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == 6)
+                .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                            coveredType == 6 &&
+                            DnsNameUtil.NormalizeFqdn(r.Name) == soaOwner)
                 .ToList();
 
             if (!VerifyRrSetWithTrustedKeys(new[] { soa }, soaSigs, trustedSigner, zoneTrust.Dnskeys, nowUnix))
@@ -707,10 +709,9 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             foreach (var group in nsecRecords.GroupBy(r => DnsNameUtil.NormalizeFqdn(r.Name)))
             {
                 List<DnsResourceRecord> nsecSigs = authorities
-                    .Where(r => r.Type == 46 &&
-                                DnsNameUtil.NormalizeFqdn(r.Name) == group.Key &&
-                                r.ParsedData is RrsigRecordData sig &&
-                                BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == 47)
+                    .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                                coveredType == 47 &&
+                                DnsNameUtil.NormalizeFqdn(r.Name) == group.Key)
                     .ToList();
 
                 if (!VerifyRrSetWithTrustedKeys(group.ToList(), nsecSigs, trustedSigner, zoneTrust.Dnskeys, nowUnix))
@@ -732,10 +733,9 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         foreach (var group in nsec3Records.GroupBy(r => DnsNameUtil.NormalizeFqdn(r.Name)))
         {
             List<DnsResourceRecord> nsec3Sigs = authorities
-                .Where(r => r.Type == 46 &&
-                            DnsNameUtil.NormalizeFqdn(r.Name) == group.Key &&
-                            r.ParsedData is RrsigRecordData sig &&
-                            BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == 50)
+                .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                            coveredType == 50 &&
+                            DnsNameUtil.NormalizeFqdn(r.Name) == group.Key)
                 .ToList();
 
             if (!VerifyRrSetWithTrustedKeys(group.ToList(), nsec3Sigs, trustedSigner, zoneTrust.Dnskeys, nowUnix))
@@ -922,28 +922,22 @@ internal sealed partial class DnssecValidator : IDnssecValidator
     /// <param name="fetchRecordAsync">Non-validating DNSKEY fetcher.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Root <see cref="ZoneTrustEntry"/> (<see cref="DnssecStatus.Secure"/> or <see cref="DnssecStatus.Bogus"/>).</returns>
-    private async Task<ZoneTrustEntry> GetOrValidateRootTrustAsync(
+    private Task<ZoneTrustEntry> GetOrValidateRootTrustAsync(
         DnssecRecordFetchAsync fetchRecordAsync,
         CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested)
         {
-            return new ZoneTrustEntry(".", DnssecStatus.Indeterminate, Array.Empty<DnskeyWithRaw>(), 0);
+            return Task.FromResult(new ZoneTrustEntry(".", DnssecStatus.Indeterminate, Array.Empty<DnskeyWithRaw>(), 0));
         }
 
         long now = Environment.TickCount64;
         if (_zoneTrustCache.TryGetValue(".", out ZoneTrustEntry? cached) && now < cached.ExpiresAtTicks)
         {
-            return cached;
+            return Task.FromResult(cached);
         }
 
-        Lazy<Task<ZoneTrustEntry>> lazy = _inFlightZoneChecks.GetOrAdd(
-            ".",
-            _ => new Lazy<Task<ZoneTrustEntry>>(
-                () => ComputeAndCacheRootTrustAsync(fetchRecordAsync),
-                LazyThreadSafetyMode.ExecutionAndPublication));
-
-        return await AwaitZoneTrustWithCancellationAsync(".", lazy.Value, cancellationToken);
+        return RunSingleFlightZoneCheckAsync(".", () => ComputeAndCacheRootTrustAsync(fetchRecordAsync), cancellationToken);
     }
 
     /// <summary>
@@ -970,16 +964,15 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                 .ToList();
 
             List<DnsResourceRecord> keySigs = keyMsg.Answers
-                .Where(r => r.Type == 46 &&
-                            DnsNameUtil.NormalizeFqdn(r.Name) == "." &&
-                            r.ParsedData is RrsigRecordData sig &&
-                            BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == 48)
+                .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                            coveredType == 48 &&
+                            DnsNameUtil.NormalizeFqdn(r.Name) == ".")
                 .ToList();
 
             if (keys.Count == 0 || keySigs.Count == 0)
             {
                 LogRootBootstrapEmpty(keys.Count, keySigs.Count);
-                return new ZoneTrustEntry(".", DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
+                return new ZoneTrustEntry(".", DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, 10_000));
             }
 
             // Match at least one root DNSKEY against hardcoded IANA root DS anchors.
@@ -1000,7 +993,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             if (anchorMatchedKeys.Count == 0)
             {
                 LogRootAnchorMismatch();
-                return new ZoneTrustEntry(".", DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
+                return new ZoneTrustEntry(".", DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, 10_000));
             }
 
             // Self-validate the complete root DNSKEY RRSet using the trust-anchor matched KSK(s).
@@ -1008,20 +1001,29 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             if (!VerifyRrSetWithTrustedKeys(keys, keySigs, ".", anchorMatchedKeys, nowUnix))
             {
                 LogRootDnskeyRrsigFailed();
-                return new ZoneTrustEntry(".", DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
+                return new ZoneTrustEntry(".", DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, 10_000));
             }
 
-            uint minTtl = Math.Clamp(keys.Min(k => k.Ttl), 60u, _options.Cache.MaxPositiveTtlSeconds);
+            uint minTtl = ClampTrustTtlSeconds(keys.Min(k => k.Ttl), _options.Cache.MaxPositiveTtlSeconds);
             List<DnskeyWithRaw> allRootKeys = keys.Select(k => new DnskeyWithRaw((DnskeyRecordData)k.ParsedData!, k.RawRData)).ToList();
-            var entry = new ZoneTrustEntry(".", DnssecStatus.Secure, allRootKeys, Environment.TickCount64 + (minTtl * 1000L));
-            _zoneTrustCache["."] = entry;
+            long rootExp = minTtl > 0 ? UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, minTtl * 1000L) : 0;
+            var entry = new ZoneTrustEntry(".", DnssecStatus.Secure, allRootKeys, rootExp);
+            if (minTtl > 0)
+            {
+                StoreZoneTrustEntry(".", entry);
+            }
 
             LogRootTrustValidated(allRootKeys.Count, minTtl);
             return entry;
         }
-        finally
+        catch (OperationCanceledException)
         {
-            _inFlightZoneChecks.TryRemove(".", out _);
+            return new ZoneTrustEntry(".", DnssecStatus.Indeterminate, Array.Empty<DnskeyWithRaw>(), 0);
+        }
+        catch (Exception ex)
+        {
+            LogChainValidationUnexpectedError(ex, ".");
+            return new ZoneTrustEntry(".", DnssecStatus.Indeterminate, Array.Empty<DnskeyWithRaw>(), 0);
         }
     }
 
@@ -1034,7 +1036,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
     /// <param name="fetchRecordAsync">Non-validating chain fetcher delegate.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Trust state of <paramref name="childName"/>.</returns>
-    private async Task<ZoneTrustEntry> ValidateChildStepAsync(
+    private Task<ZoneTrustEntry> ValidateChildStepAsync(
         string childName,
         ZoneTrustEntry parentTrust,
         DnssecRecordFetchAsync fetchRecordAsync,
@@ -1042,16 +1044,40 @@ internal sealed partial class DnssecValidator : IDnssecValidator
     {
         if (cancellationToken.IsCancellationRequested)
         {
-            return new ZoneTrustEntry(childName, DnssecStatus.Indeterminate, Array.Empty<DnskeyWithRaw>(), 0);
+            return Task.FromResult(new ZoneTrustEntry(childName, DnssecStatus.Indeterminate, Array.Empty<DnskeyWithRaw>(), 0));
         }
 
-        Lazy<Task<ZoneTrustEntry>> lazy = _inFlightZoneChecks.GetOrAdd(
+        return RunSingleFlightZoneCheckAsync(
             childName,
-            _ => new Lazy<Task<ZoneTrustEntry>>(
-                () => ComputeAndCacheChildStepAsync(childName, parentTrust, fetchRecordAsync),
-                LazyThreadSafetyMode.ExecutionAndPublication));
+            () => ComputeAndCacheChildStepAsync(childName, parentTrust, fetchRecordAsync),
+            cancellationToken);
+    }
 
-        return await AwaitZoneTrustWithCancellationAsync(childName, lazy.Value, cancellationToken);
+    private Task<ZoneTrustEntry> RunSingleFlightZoneCheckAsync(
+        string zoneKey,
+        Func<Task<ZoneTrustEntry>> factory,
+        CancellationToken cancellationToken)
+    {
+        Lazy<Task<ZoneTrustEntry>>? created = null;
+        created = new Lazy<Task<ZoneTrustEntry>>(
+            async () =>
+            {
+                try
+                {
+                    return await factory().ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (created is not null)
+                    {
+                        _inFlightZoneChecks.TryRemove(new KeyValuePair<string, Lazy<Task<ZoneTrustEntry>>>(zoneKey, created));
+                    }
+                }
+            },
+            LazyThreadSafetyMode.ExecutionAndPublication);
+
+        Lazy<Task<ZoneTrustEntry>> active = _inFlightZoneChecks.GetOrAdd(zoneKey, created);
+        return AwaitZoneTrustWithCancellationAsync(zoneKey, active.Value, cancellationToken);
     }
 
     private static async Task<ZoneTrustEntry> AwaitZoneTrustWithCancellationAsync(
@@ -1128,16 +1154,15 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             if (dsRecords.Count > 0)
             {
                 List<DnsResourceRecord> dsSigs = dsMsg.Answers
-                    .Where(r => r.Type == 46 &&
-                                DnsNameUtil.NormalizeFqdn(r.Name) == childName &&
-                                r.ParsedData is RrsigRecordData sig &&
-                                BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == 43)
+                    .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                                coveredType == 43 &&
+                                DnsNameUtil.NormalizeFqdn(r.Name) == childName)
                     .ToList();
 
                 if (!VerifyRrSetWithTrustedKeys(dsRecords, dsSigs, parentTrust.ZoneName, parentTrust.Dnskeys, nowUnix))
                 {
                     LogChildDsSigFailed(childName, parentTrust.ZoneName);
-                    return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), now + 10_000);
+                    return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), UpstreamServerHealthManager.AddTickDurationClamped(now, 10_000));
                 }
 
                 // Check RFC 6840 §5.11: if ALL DS entries use unsupported digest/signing algorithms, child treats as Insecure.
@@ -1149,9 +1174,13 @@ internal sealed partial class DnssecValidator : IDnssecValidator
 
                 if (supportedDs.Count == 0)
                 {
-                    uint insTtl = Math.Clamp(dsRecords.Min(d => d.Ttl), 60u, _options.Cache.MaxPositiveTtlSeconds);
-                    var insEntry = new ZoneTrustEntry(childName, DnssecStatus.Insecure, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + (insTtl * 1000L));
-                    _zoneTrustCache[childName] = insEntry;
+                    uint insTtl = ClampTrustTtlSeconds(dsRecords.Min(d => d.Ttl), _options.Cache.MaxPositiveTtlSeconds);
+                    long insExp = insTtl > 0 ? UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, insTtl * 1000L) : 0;
+                    var insEntry = new ZoneTrustEntry(childName, DnssecStatus.Insecure, Array.Empty<DnskeyWithRaw>(), insExp);
+                    if (insTtl > 0)
+                    {
+                        StoreZoneTrustEntry(childName, insEntry);
+                    }
                     return insEntry;
                 }
 
@@ -1167,16 +1196,15 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                     .ToList();
 
                 List<DnsResourceRecord> childKeySigs = keyMsg.Answers
-                    .Where(r => r.Type == 46 &&
-                                DnsNameUtil.NormalizeFqdn(r.Name) == childName &&
-                                r.ParsedData is RrsigRecordData sig &&
-                                BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == 48)
+                    .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                                coveredType == 48 &&
+                                DnsNameUtil.NormalizeFqdn(r.Name) == childName)
                     .ToList();
 
                 if (childKeys.Count == 0 || childKeySigs.Count == 0)
                 {
                     LogChildMissingDnskey(childName);
-                    return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
+                    return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, 10_000));
                 }
 
                 var matchedSepKeys = new List<DnskeyWithRaw>();
@@ -1196,19 +1224,23 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                 if (matchedSepKeys.Count == 0)
                 {
                     LogChildDsDigestMismatch(childName, childKeys.Count, supportedDs.Count);
-                    return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
+                    return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, 10_000));
                 }
 
                 if (!VerifyRrSetWithTrustedKeys(childKeys, childKeySigs, childName, matchedSepKeys, nowUnix))
                 {
                     LogChildDnskeySigFailed(childName);
-                    return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
+                    return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, 10_000));
                 }
 
-                uint ttl = Math.Clamp(Math.Min(dsRecords.Min(d => d.Ttl), childKeys.Min(k => k.Ttl)), 60u, _options.Cache.MaxPositiveTtlSeconds);
+                uint ttl = ClampTrustTtlSeconds(Math.Min(dsRecords.Min(d => d.Ttl), childKeys.Min(k => k.Ttl)), _options.Cache.MaxPositiveTtlSeconds);
                 List<DnskeyWithRaw> allChildKeys = childKeys.Select(k => new DnskeyWithRaw((DnskeyRecordData)k.ParsedData!, k.RawRData)).ToList();
-                var secureEntry = new ZoneTrustEntry(childName, DnssecStatus.Secure, allChildKeys, Environment.TickCount64 + (ttl * 1000L));
-                _zoneTrustCache[childName] = secureEntry;
+                long secExp = ttl > 0 ? UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, ttl * 1000L) : 0;
+                var secureEntry = new ZoneTrustEntry(childName, DnssecStatus.Secure, allChildKeys, secExp);
+                if (ttl > 0)
+                {
+                    StoreZoneTrustEntry(childName, secureEntry);
+                }
 
                 LogChildTrustVerified(childName, allChildKeys.Count, ttl);
                 return secureEntry;
@@ -1217,9 +1249,15 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             // Subcase B1: Parent returned a signed intra-zone CNAME/DNAME alias on DS query (node lives in parent zone).
             if (TryVerifyIntraZoneAliasOnDsResponse(childName, dsMsg.Answers, parentTrust, nowUnix, out uint aliasTtl))
             {
-                long aliasExp = Math.Min(parentTrust.ExpiresAtTicks, Environment.TickCount64 + (Math.Clamp(aliasTtl, 60u, _options.Cache.MaxPositiveTtlSeconds) * 1000L));
+                uint clampedAliasTtl = ClampTrustTtlSeconds(aliasTtl, _options.Cache.MaxPositiveTtlSeconds);
+                long aliasExp = clampedAliasTtl > 0
+                    ? Math.Min(parentTrust.ExpiresAtTicks, UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, clampedAliasTtl * 1000L))
+                    : 0;
                 var intraAliasEntry = new ZoneTrustEntry(parentTrust.ZoneName, DnssecStatus.Secure, parentTrust.Dnskeys, aliasExp);
-                _zoneTrustCache[childName] = intraAliasEntry;
+                if (aliasExp > Environment.TickCount64)
+                {
+                    StoreZoneTrustEntry(childName, intraAliasEntry);
+                }
                 LogIntraZoneAliasVerified(childName, parentTrust.ZoneName);
                 return intraAliasEntry;
             }
@@ -1236,30 +1274,44 @@ internal sealed partial class DnssecValidator : IDnssecValidator
 
             if (dsDenialStatus is DnssecStatus.Secure or DnssecStatus.Insecure)
             {
-                uint negTtl = Math.Clamp(ExtractSoaOrDefaultTtl(dsMsg.Authorities, _options.Cache.MaxNegativeTtlSeconds), 60u, _options.Cache.MaxNegativeTtlSeconds);
-                long negExpiry = Environment.TickCount64 + (negTtl * 1000L);
+                uint negTtl = ClampTrustTtlSeconds(ExtractSoaOrDefaultTtl(dsMsg.Authorities, _options.Cache.MaxNegativeTtlSeconds), _options.Cache.MaxNegativeTtlSeconds);
+                long negExpiry = negTtl > 0
+                    ? UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, negTtl * 1000L)
+                    : 0;
 
                 // Unsigned delegation cut (signed NS without DS, or NSEC3 Opt-Out NODATA covering childName; never on NXDOMAIN).
                 if (isOptOutInsecure || IsUnsignedDelegationProof(childName, parentTrust.ZoneName, dsMsg.EffectiveResponseCode == 3, dsMsg.Authorities))
                 {
                     var insecureEntry = new ZoneTrustEntry(childName, DnssecStatus.Insecure, Array.Empty<DnskeyWithRaw>(), negExpiry);
-                    _zoneTrustCache[childName] = insecureEntry;
+                    if (negTtl > 0)
+                    {
+                        StoreZoneTrustEntry(childName, insecureEntry);
+                    }
                     LogUnsignedDelegationVerified(childName, parentTrust.ZoneName);
                     return insecureEntry;
                 }
 
                 // Intra-zone non-cut node (e.g. "www.signedzone.org"): cache inherited parent zone keys to avoid repeat DS probes.
-                var intraZoneEntry = new ZoneTrustEntry(parentTrust.ZoneName, DnssecStatus.Secure, parentTrust.Dnskeys, Math.Min(parentTrust.ExpiresAtTicks, negExpiry));
-                _zoneTrustCache[childName] = intraZoneEntry;
+                long intraExp = Math.Min(parentTrust.ExpiresAtTicks, negExpiry);
+                var intraZoneEntry = new ZoneTrustEntry(parentTrust.ZoneName, DnssecStatus.Secure, parentTrust.Dnskeys, intraExp);
+                if (intraExp > Environment.TickCount64)
+                {
+                    StoreZoneTrustEntry(childName, intraZoneEntry);
+                }
                 return intraZoneEntry;
             }
 
             LogChildDsDenialFailed(childName, parentTrust.ZoneName);
-            return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), Environment.TickCount64 + 10_000);
+            return new ZoneTrustEntry(childName, DnssecStatus.Bogus, Array.Empty<DnskeyWithRaw>(), UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, 10_000));
         }
-        finally
+        catch (OperationCanceledException)
         {
-            _inFlightZoneChecks.TryRemove(childName, out _);
+            return new ZoneTrustEntry(childName, DnssecStatus.Indeterminate, Array.Empty<DnskeyWithRaw>(), 0);
+        }
+        catch (Exception ex)
+        {
+            LogChainValidationUnexpectedError(ex, childName);
+            return new ZoneTrustEntry(childName, DnssecStatus.Indeterminate, Array.Empty<DnskeyWithRaw>(), 0);
         }
     }
 
@@ -1293,10 +1345,9 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         if (cnames.Count > 0)
         {
             List<DnsResourceRecord> cnameSigs = answers
-                .Where(r => r.Type == 46 &&
-                            DnsNameUtil.NormalizeFqdn(r.Name) == childName &&
-                            r.ParsedData is RrsigRecordData sig &&
-                            BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == 5)
+                .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                            coveredType == 5 &&
+                            DnsNameUtil.NormalizeFqdn(r.Name) == childName)
                 .ToList();
 
             if (VerifyRrSetWithTrustedKeys(cnames, cnameSigs, parentTrust.ZoneName, parentTrust.Dnskeys, nowUnix))
@@ -1316,10 +1367,9 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         {
             List<DnsResourceRecord> dnames = dnameGroup.ToList();
             List<DnsResourceRecord> dnameSigs = answers
-                .Where(r => r.Type == 46 &&
-                            DnsNameUtil.NormalizeFqdn(r.Name) == dnameGroup.Key &&
-                            r.ParsedData is RrsigRecordData sig &&
-                            BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == 39)
+                .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                            coveredType == 39 &&
+                            DnsNameUtil.NormalizeFqdn(r.Name) == dnameGroup.Key)
                 .ToList();
 
             if (VerifyRrSetWithTrustedKeys(dnames, dnameSigs, parentTrust.ZoneName, parentTrust.Dnskeys, nowUnix))
@@ -1606,14 +1656,14 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                                 if (!DnssecCanonicalizer.TypeBitmapContains(wcData.TypeBitMaps, qtype) &&
                                     (allowCnameOnDs || !DnssecCanonicalizer.TypeBitmapContains(wcData.TypeBitMaps, 5)))
                                 {
-                                    isOptOutInsecure = false;
+                                    isOptOutInsecure = (data.Flags & 0x01) != 0;
                                     return true;
                                 }
                                 return false;
                             }
                         }
 
-                        // Unsigned DS delegation requires RFC 5155 Opt-Out bit; ENT NODATA applies when qtype != 43.
+                        // RFC 5155 §7.2.4 / §9.2: Unsigned DS delegation requires Opt-Out; any Opt-Out span forces Insecure (AD=0).
                         if (qtype == 43)
                         {
                             if ((data.Flags & 0x01) != 0)
@@ -1624,7 +1674,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                             return false;
                         }
 
-                        isOptOutInsecure = false;
+                        isOptOutInsecure = (data.Flags & 0x01) != 0;
                         return true;
                     }
                 }
@@ -1645,12 +1695,14 @@ internal sealed partial class DnssecValidator : IDnssecValidator
 
             byte[] nextCloserHash = DnssecCanonicalizer.ComputeNsec3Sha1Hash(nxNextCloser!, paramRef.Salt, paramRef.Iterations);
             bool nextCloserCovered = false;
+            bool nextCloserOptOut = false;
 
             foreach ((byte[] ownerHash, Nsec3RecordData data) in parsedEntries)
             {
                 if (DnssecCanonicalizer.Nsec3CoversHash(ownerHash, data.NextHashedOwnerName, nextCloserHash))
                 {
                     nextCloserCovered = true;
+                    nextCloserOptOut = (data.Flags & 0x01) != 0;
                     break;
                 }
             }
@@ -1669,11 +1721,12 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                 continue;
             }
 
-            // RFC 5155 §7.2.2 strictly requires an NSEC3 covering *.closestEncloser even in Opt-Out zones.
+            // RFC 5155 §7.2.2 & §9.2: require an NSEC3 covering *.closestEncloser; mark Insecure when Opt-Out is present.
             foreach ((byte[] ownerHash, Nsec3RecordData data) in parsedEntries)
             {
                 if (DnssecCanonicalizer.Nsec3CoversHash(ownerHash, data.NextHashedOwnerName, wildcardHash))
                 {
+                    isOptOutInsecure = nextCloserOptOut || ((data.Flags & 0x01) != 0);
                     return true;
                 }
             }
@@ -1877,6 +1930,64 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             return Math.Min(Math.Min(soa.Ttl, soaData.Minimum), fallback);
         }
         return fallback;
+    }
+
+    private static bool TryGetRrsigTypeCovered(DnsResourceRecord rr, out ushort typeCovered)
+    {
+        if (rr.Type == 46 && rr.ParsedData is RrsigRecordData sig && sig.Header18.Length == 18)
+        {
+            typeCovered = BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2));
+            return true;
+        }
+
+        typeCovered = 0;
+        return false;
+    }
+
+    private static uint ClampTrustTtlSeconds(uint ttl, uint maxSeconds)
+    {
+        if (maxSeconds == 0)
+        {
+            return 0;
+        }
+
+        uint floor = Math.Min(60u, maxSeconds);
+        return Math.Clamp(ttl, floor, maxSeconds);
+    }
+
+    private void StoreZoneTrustEntry(string zoneName, ZoneTrustEntry entry)
+    {
+        if (_zoneTrustCache.Count >= MaxZoneTrustCacheEntries && !_zoneTrustCache.ContainsKey(zoneName))
+        {
+            long now = Environment.TickCount64;
+            foreach (KeyValuePair<string, ZoneTrustEntry> kvp in _zoneTrustCache)
+            {
+                if (kvp.Key != "." && now >= kvp.Value.ExpiresAtTicks)
+                {
+                    _zoneTrustCache.TryRemove(kvp);
+                }
+            }
+
+            if (_zoneTrustCache.Count >= MaxZoneTrustCacheEntries)
+            {
+                int targetRemove = Math.Min(2000, _zoneTrustCache.Count / 10);
+                int removed = 0;
+                foreach (KeyValuePair<string, ZoneTrustEntry> kvp in _zoneTrustCache)
+                {
+                    if (removed >= targetRemove)
+                    {
+                        break;
+                    }
+
+                    if (kvp.Key != "." && _zoneTrustCache.TryRemove(kvp))
+                    {
+                        removed++;
+                    }
+                }
+            }
+        }
+
+        _zoneTrustCache[zoneName] = entry;
     }
 
     /// <summary>Pairs parsed <see cref="DnskeyRecordData"/> with its raw wire RDATA bytes for DS hashing.</summary>

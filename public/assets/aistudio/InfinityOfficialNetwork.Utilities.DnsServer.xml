@@ -280,6 +280,13 @@
             </summary>
             <param name="now">Current monotonic tick count in milliseconds.</param>
         </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.PruneNonPriorityDomainTrackers(System.Int64)">
+            <summary>
+            Prunes low-count/stale non-priority domain request counters and observed-query dictionaries when tracked
+            domains exceed <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.MaxTrackedDomains"/>, strictly preserving all promoted priority domains.
+            </summary>
+            <param name="now">Current monotonic tick count in milliseconds.</param>
+        </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.ComputeCooldownMs(System.Int64)">
             <summary>
             Computes the minimum backoff cooldown between consecutive failed priority pre-expiry refresh attempts for expired records.
@@ -559,6 +566,9 @@
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.CachedRecordEntry.AuthorityRecords">
             <summary>Cached authority SOA/NS proof records.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.CachedRecordEntry.CreatedAtTicks">
+            <summary>Monotonic millisecond creation instant from <c>Environment.TickCount64</c>.</summary>
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.CachedRecordEntry.ExpiresAtTicks">
             <summary>Monotonic millisecond expiration instant from <c>Environment.TickCount64</c>.</summary>
@@ -1317,9 +1327,9 @@
             <param name="endPoint">When successful, receives the parsed <see cref="T:System.Net.IPEndPoint"/>; otherwise <see langword="null"/>.</param>
             <returns><see langword="true"/> if <paramref name="raw"/> is a valid upstream IP endpoint.</returns>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsServerOptionsValidator.ValidateUpstreamEndpointEntry(System.String,System.String,System.Net.IPAddress,System.Int32,System.Collections.Generic.List{System.String})">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsServerOptionsValidator.ValidateUpstreamEndpointEntry(System.String,System.String,System.Net.IPAddress,System.Int32,System.Int32,System.Boolean,System.Collections.Generic.List{System.String})">
             <summary>
-            Validates a single configured upstream IP/IP:Port endpoint string and verifies it does not self-loop onto this server's listening port.
+            Validates a single configured upstream IP/IP:Port endpoint string and verifies it does not self-loop onto this server's listening ports.
             </summary>
         </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamOptions">
@@ -1876,6 +1886,12 @@
             <summary>
             <para><b>Message:</b> RRSIG expired or not yet valid (KeyTag={KeyTag}, Signer={Signer}).</para>
             <para><b>Level:</b> Debug</para>
+            </summary>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator.LogChainValidationUnexpectedError(System.Exception,System.String)">
+            <summary>
+            <para><b>Message:</b> DNSSEC chain validation encountered unexpected error for zone &apos;{Zone}&apos;.</para>
+            <para><b>Level:</b> Warning</para>
             </summary>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecValidator.ScrubExpiredZoneTrustStates">
@@ -2500,6 +2516,18 @@
             <summary>
             <para><b>Message:</b> Scrubber shutdown warning while awaiting {Component}.</para>
             <para><b>Level:</b> Debug</para>
+            </summary>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsCacheScrubberService.Log_ScrubberIterationUnexpectedError(System.Exception,System.String)">
+            <summary>
+            <para><b>Message:</b> Unexpected error in cache scrubber iteration: {Message}</para>
+            <para><b>Level:</b> Error</para>
+            </summary>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsCacheScrubberService.Log_ScrapeWorkerUnexpectedError(System.Exception,System.String)">
+            <summary>
+            <para><b>Message:</b> Unexpected error in priority domain scrape channel worker: {Message}</para>
+            <para><b>Level:</b> Error</para>
             </summary>
         </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsCacheScrubberService.__Log_ServiceActiveStruct">
@@ -3232,6 +3260,12 @@
             <summary>
             <para><b>Message:</b> Telemetry background service stopping.</para>
             <para><b>Level:</b> Debug</para>
+            </summary>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerTelemetryService.Log_TelemetryTickUnexpectedError(System.Exception,System.String)">
+            <summary>
+            <para><b>Message:</b> Unexpected error in telemetry service tick: {Message}</para>
+            <para><b>Level:</b> Error</para>
             </summary>
         </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerTelemetryService.__Log_WorkerSnapshotStruct">
@@ -5347,6 +5381,18 @@
             <para><b>Level:</b> Debug</para>
             </summary>
         </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.Log_PriorityRefreshTimedOut(System.String,System.String)">
+            <summary>
+            <para><b>Message:</b> Priority background refresh timed out for ({QName}, {QType}).</para>
+            <para><b>Level:</b> Debug</para>
+            </summary>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.Log_SingleFlightUnexpectedError(System.Exception,System.String,System.String,System.String)">
+            <summary>
+            <para><b>Message:</b> Unexpected internal error during SingleFlight lookup for ({QName}, {QType}): {Message}</para>
+            <para><b>Level:</b> Error</para>
+            </summary>
+        </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.Log_DomainScrapeStarting(System.Int32,System.String,System.Int64)">
             <summary>
             <para><b>Message:</b> Starting background non-recursive scrape of {Count} uncached RR types for exact domain &apos;{Domain}&apos; (BudgetMs={BudgetMs}ms).</para>
@@ -6091,9 +6137,25 @@
             <param name="cancellationToken">Cancellation token aborting wait cleanly.</param>
             <returns><see langword="true"/> if a scrape request permit was granted; <see langword="false"/> if canceled.</returns>
         </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.AddTickDurationClamped(System.Int64,System.Int64)">
+            <summary>
+            Adds a non-negative millisecond duration to <paramref name="nowTicks"/>, saturating at <see cref="F:System.Int64.MaxValue"/>.
+            </summary>
+            <param name="nowTicks">Current monotonic millisecond tick count.</param>
+            <param name="durationMs">Duration in milliseconds.</param>
+            <returns>Clamped deadline tick value.</returns>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.ToClampedMilliseconds(System.TimeSpan)">
+            <summary>
+            Converts a <see cref="T:System.TimeSpan"/> to clamped 64-bit milliseconds without <see cref="T:System.Double"/> overflow.
+            </summary>
+            <param name="duration">Duration to convert.</param>
+            <returns>Clamped millisecond count (<c>0..long.MaxValue/2</c>).</returns>
+        </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.TryDelayAsync(System.TimeSpan,System.Threading.CancellationToken)">
             <summary>
-            Waits for <paramref name="delay"/> without throwing <see cref="T:System.OperationCanceledException"/> when canceled.
+            Waits for <paramref name="delay"/> without throwing <see cref="T:System.OperationCanceledException"/> when canceled,
+            chunking delays above <see cref="F:System.Int32.MaxValue"/> milliseconds to avoid <see cref="T:System.Threading.Timer"/> limits.
             </summary>
             <param name="delay">Delay duration.</param>
             <param name="cancellationToken">Cancellation token.</param>

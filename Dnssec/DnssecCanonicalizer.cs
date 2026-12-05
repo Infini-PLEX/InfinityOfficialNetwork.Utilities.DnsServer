@@ -177,7 +177,7 @@ internal static class DnssecCanonicalizer
                     return combined;
                 }
 
-            case NaptrRecordData naptr:
+            case NaptrRecordData naptr when naptr.Flags.Length <= 255 && naptr.Services.Length <= 255 && naptr.Regexp.Length <= 255:
                 {
                     byte[] rep = EncodeCanonicalDomainName(naptr.Replacement);
                     int total = 4 + 1 + naptr.Flags.Length + 1 + naptr.Services.Length + 1 + naptr.Regexp.Length + rep.Length;
@@ -198,7 +198,7 @@ internal static class DnssecCanonicalizer
                     return combined;
                 }
 
-            case RrsigRecordData sig:
+            case RrsigRecordData sig when sig.Header18.Length == 18:
                 {
                     byte[] signer = EncodeCanonicalDomainName(sig.Signer);
                     byte[] combined = new byte[18 + signer.Length + sig.Signature.Length];
@@ -297,6 +297,11 @@ internal static class DnssecCanonicalizer
     /// <returns><see langword="true"/> when currently valid; otherwise <see langword="false"/>.</returns>
     public static bool IsWithinValidityWindow(RrsigRecordData rrsig, long utcNowSeconds, int clockSkewSeconds)
     {
+        if (rrsig.Header18.Length != 18)
+        {
+            return false;
+        }
+
         uint expiration = BinaryPrimitives.ReadUInt32BigEndian(rrsig.Header18.AsSpan(8, 4));
         uint inception = BinaryPrimitives.ReadUInt32BigEndian(rrsig.Header18.AsSpan(12, 4));
 
@@ -551,6 +556,13 @@ internal static class DnssecCanonicalizer
                 output.Add((byte)((buffer >> (bitsLeft - 8)) & 0xFF));
                 bitsLeft -= 8;
             }
+        }
+
+        // Reject non-canonical excess bits (>= 5 trailing pad bits) or non-zero unused trailing bits per RFC 4648 §3.5.
+        if (bitsLeft >= 5 || (bitsLeft > 0 && (buffer & ((1 << bitsLeft) - 1)) != 0))
+        {
+            bytes = Array.Empty<byte>();
+            return false;
         }
 
         bytes = output.ToArray();

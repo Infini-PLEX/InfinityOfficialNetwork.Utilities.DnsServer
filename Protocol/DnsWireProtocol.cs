@@ -574,7 +574,7 @@ internal static partial class DnsWireProtocol
                 writer.WriteUInt16(6);
                 writer.WriteUInt16(11);
                 writer.WriteUInt16(2);
-                writer.WriteUInt16((ushort)Math.Min(ushort.MaxValue, tcpKeepaliveSeconds * 10));
+                writer.WriteUInt16((ushort)Math.Clamp((long)tcpKeepaliveSeconds * 10L, 0L, ushort.MaxValue));
             }
             else
             {
@@ -586,7 +586,9 @@ internal static partial class DnsWireProtocol
 
         // Stamp final 12-byte wire header flags including RFC 6840 §5.7-5.8 validated AD bit (always 0 when DNSSEC is globally disabled).
         bool setAdBit = dnssecEnabled && resolved.IsAuthenticData && !isBadVers && (clientDnssecOk || request.AuthenticData);
-        byte lowRcode = (byte)(resolved.EffectiveResponseCode & 0x0F);
+        byte lowRcode = (!includeClientOpt && resolved.EffectiveResponseCode > 15)
+            ? (byte)2
+            : (byte)(resolved.EffectiveResponseCode & 0x0F);
         ushort flags = (ushort)(
             0x8000 |                                // QR=1
             ((request.Opcode & 0x0F) << 11) |       // Opcode
@@ -2143,6 +2145,10 @@ internal static partial class DnsWireProtocol
 
         private bool WriteNaptr(NaptrRecordData naptr)
         {
+            if (naptr.Flags.Length > 255 || naptr.Services.Length > 255 || naptr.Regexp.Length > 255)
+            {
+                return false;
+            }
             WriteUInt16(naptr.Order);
             WriteUInt16(naptr.Preference);
             WriteCharString(naptr.Flags);
@@ -2153,6 +2159,10 @@ internal static partial class DnsWireProtocol
 
         private bool WriteRrsig(RrsigRecordData rrsig)
         {
+            if (rrsig.Header18.Length != 18)
+            {
+                return false;
+            }
             WriteBytes(rrsig.Header18);
             if (!TryWriteDomainNameUncompressed(rrsig.Signer))
             {

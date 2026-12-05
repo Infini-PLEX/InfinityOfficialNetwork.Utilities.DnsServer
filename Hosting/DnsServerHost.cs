@@ -216,7 +216,13 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             ("Timeout", testTimeout.ToString())));
 
         Log_TestTimeoutElapsed(testTimeout.ToString());
-        _lifetime.StopApplication();
+        try
+        {
+            _lifetime.StopApplication();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     /// <summary>
@@ -337,7 +343,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             {
                 break;
             }
-            catch (ObjectDisposedException)
+            catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested || Volatile.Read(ref _disposeState) != 0)
             {
                 break;
             }
@@ -378,46 +384,63 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             try
             {
                 TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
-                EndPoint? remoteEp = client.Client.RemoteEndPoint;
-
-                if (remoteEp is IPEndPoint ipEp && !IsValidClientSourceEndPoint(ipEp))
+                bool acquiredConnPermit = false;
+                try
                 {
-                    if (_runtimeControl.EnableRequestLogging)
+                    EndPoint? remoteEp = client.Client.RemoteEndPoint;
+
+                    if (remoteEp is IPEndPoint ipEp && !IsValidClientSourceEndPoint(ipEp))
                     {
-                        Log_RejectedInvalidTcpSource(ipEp);
+                        if (_runtimeControl.EnableRequestLogging)
+                        {
+                            Log_RejectedInvalidTcpSource(ipEp);
+                        }
+                        client.Dispose();
+                        continue;
                     }
-                    client.Dispose();
-                    continue;
-                }
 
-                if (!_tcpConnectionLimit.Wait(0))
-                {
-                    if (_runtimeControl.EnableRequestLogging)
+                    if (!_tcpConnectionLimit.Wait(0))
                     {
-                        Log_TcpConnectionLimitReached(
-                            _options.Listener.MaxConcurrentTcpConnections,
-                            remoteEp?.ToString() ?? "unknown");
+                        if (_runtimeControl.EnableRequestLogging)
+                        {
+                            Log_TcpConnectionLimitReached(
+                                _options.Listener.MaxConcurrentTcpConnections,
+                                remoteEp?.ToString() ?? "unknown");
+                        }
+                        client.Dispose();
+                        continue;
                     }
-                    client.Dispose();
-                    continue;
+                    acquiredConnPermit = true;
+
+                    client.NoDelay = true;
+                    long connId = Interlocked.Increment(ref _nextTcpConnSeq);
+
+                    // Suppress ExecutionContext flow so child TCP connection handler does not inherit the accept loop's Internal scope.
+                    using (ExecutionContext.SuppressFlow())
+                    {
+                        TrackBackgroundTask(Task.Run(
+                            () => HandleTcpClientSafeAsync(client, connId, cancellationToken),
+                            CancellationToken.None));
+                    }
                 }
-
-                client.NoDelay = true;
-                long connId = Interlocked.Increment(ref _nextTcpConnSeq);
-
-                // Suppress ExecutionContext flow so child TCP connection handler does not inherit the accept loop's Internal scope.
-                using (ExecutionContext.SuppressFlow())
+                catch (Exception ex) when (ex is ObjectDisposedException or SocketException)
                 {
-                    TrackBackgroundTask(Task.Run(
-                        () => HandleTcpClientSafeAsync(client, connId, cancellationToken),
-                        CancellationToken.None));
+                    if (acquiredConnPermit)
+                    {
+                        _tcpConnectionLimit.Release();
+                    }
+                    try { client.Dispose(); } catch (Exception disposeEx) when (disposeEx is ObjectDisposedException or SocketException or IOException) { }
+                    if (_runtimeControl.EnableRequestLogging && ex is SocketException sockEx)
+                    {
+                        Log_TcpAcceptError(sockEx, sockEx.SocketErrorCode, sockEx.Message);
+                    }
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 break;
             }
-            catch (ObjectDisposedException)
+            catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested || Volatile.Read(ref _disposeState) != 0)
             {
                 break;
             }
@@ -775,60 +798,63 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
         bool acquiredGlobalGate = false;
         string clientEpText = clientEp?.ToString() ?? "unknown";
 
-        // Add only RequestId to the ILogger delta scope (ConnectionId/Transport/ClientEndPoint are inherited from connScope),
-        // while keeping full properties inside DnsRequestContextAccessor.CurrentScopeObject for downstream workers.
-        using IDisposable scope = DnsRequestContextAccessor.PushWithLoggerDelta(
-            _logger,
-            [("RequestId", reqId)],
-            ("ScopeType", "Request"),
-            ("ConnectionId", connId),
-            ("Transport", "TCP"),
-            ("ClientEndPoint", clientEpText));
-
         try
         {
-            // Enforce global concurrency cap across UDP and TCP handlers.
-            if (!await _clientConcurrencyLimit.WaitAsync(TimeSpan.FromSeconds(1), serverToken))
-            {
-                Log_GlobalConcurrencySaturated(_options.Listener.MaxConcurrentClientHandlers);
+            // Add only RequestId to the ILogger delta scope (ConnectionId/Transport/ClientEndPoint are inherited from connScope),
+            // while keeping full properties inside DnsRequestContextAccessor.CurrentScopeObject for downstream workers.
+            using IDisposable scope = DnsRequestContextAccessor.PushWithLoggerDelta(
+                _logger,
+                [("RequestId", reqId)],
+                ("ScopeType", "Request"),
+                ("ConnectionId", connId),
+                ("Transport", "TCP"),
+                ("ClientEndPoint", clientEpText));
 
-                if (queryBuffer.Length >= 12 && (queryBuffer[2] & 0x80) == 0)
+            try
+            {
+                // Enforce global concurrency cap across UDP and TCP handlers.
+                if (!await _clientConcurrencyLimit.WaitAsync(TimeSpan.FromSeconds(1), serverToken))
                 {
-                    byte[] busyResp = DnsWireProtocol.BuildSimpleErrorResponse(queryBuffer, rcode: 2);
-                    await WriteTcpFramedResponseAsync(stream, writeLock, busyResp, serverToken);
+                    Log_GlobalConcurrencySaturated(_options.Listener.MaxConcurrentClientHandlers);
+
+                    if (queryBuffer.Length >= 12 && (queryBuffer[2] & 0x80) == 0)
+                    {
+                        byte[] busyResp = DnsWireProtocol.BuildSimpleErrorResponse(queryBuffer, rcode: 2);
+                        await WriteTcpFramedResponseAsync(stream, writeLock, busyResp, serverToken);
+                    }
+                    return;
                 }
-                return;
-            }
-            acquiredGlobalGate = true;
+                acquiredGlobalGate = true;
 
-            byte[] responseBytes = await ProcessQueryPacketAsync(
-                queryBuffer,
-                isTcp: true,
-                clientEp,
-                serverToken);
+                byte[] responseBytes = await ProcessQueryPacketAsync(
+                    queryBuffer,
+                    isTcp: true,
+                    clientEp,
+                    serverToken);
 
-            if (responseBytes.Length > 0)
-            {
+                if (responseBytes.Length > 0)
+                {
 #if DEBUG
-                if (_logger.IsEnabled(LogLevel.Trace))
-                {
-                    Log_SendingTcpResponseTrace(responseBytes.Length, clientEp, Convert.ToHexString(responseBytes));
-                }
+                    if (_logger.IsEnabled(LogLevel.Trace))
+                    {
+                        Log_SendingTcpResponseTrace(responseBytes.Length, clientEp, Convert.ToHexString(responseBytes));
+                    }
 #endif
-                await WriteTcpFramedResponseAsync(stream, writeLock, responseBytes, serverToken);
+                    await WriteTcpFramedResponseAsync(stream, writeLock, responseBytes, serverToken);
+                }
             }
-        }
-        catch (OperationCanceledException) when (serverToken.IsCancellationRequested)
-        {
-            Log_TcpFrameCanceled();
-        }
-        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
-        {
-            Log_TcpClientDisconnectedEarly(clientEp);
-        }
-        catch (Exception ex)
-        {
-            Log_TcpFrameUnexpectedError(ex, clientEp, ex.Message);
+            catch (OperationCanceledException) when (serverToken.IsCancellationRequested)
+            {
+                Log_TcpFrameCanceled();
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+            {
+                Log_TcpClientDisconnectedEarly(clientEp);
+            }
+            catch (Exception ex)
+            {
+                Log_TcpFrameUnexpectedError(ex, clientEp, ex.Message);
+            }
         }
         finally
         {
@@ -1089,7 +1115,13 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                 _ = Task.Run(async () =>
                 {
                     await Task.Delay(75);
-                    _lifetime.StopApplication();
+                    try
+                    {
+                        _lifetime.StopApplication();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
                 });
             }
 
