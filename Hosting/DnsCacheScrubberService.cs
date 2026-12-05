@@ -102,22 +102,25 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
             _options.Cache.MaxRecordCacheEntries);
 
         long scrubIntervalMs = Math.Max(1, _options.Cache.ScrubberIntervalSeconds) * 1000L;
-        long statsIntervalMs = Math.Max(1, _options.Cache.StatsIntervalSeconds) * 1000L;
         long lastScrubTicks = Environment.TickCount64;
-        long lastStatsTicks = lastScrubTicks;
         long lastPriorityPersistTicks = lastScrubTicks;
 
         using var workerCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         using var scrapeGate = new SemaphoreSlim(MaxConcurrentDomainScrapes, MaxConcurrentDomainScrapes);
         Task? scrapeConsumerTask = null;
+        Task? cacheStatsTask = null;
 
         try
         {
-            // Spin up a dedicated background channel consumer worker for promoted priority domain zone scrapes.
+            // Spin up dedicated background tasks for domain scrapes and cache stats emission so priority refreshes never stall stats logging.
             using (ExecutionContext.SuppressFlow())
             {
                 scrapeConsumerTask = Task.Run(
                     () => ConsumeScrapeChannelAsync(scrapeGate, workerCts.Token),
+                    CancellationToken.None);
+
+                cacheStatsTask = Task.Run(
+                    () => RunCacheStatsLoopAsync(workerCts.Token),
                     CancellationToken.None);
             }
 
@@ -145,15 +148,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                         }
                     }
 
-                    // Phase 3: Emit unconditional cache summary statistics every Cache.StatsIntervalSeconds (default 60s).
-                    nowTicks = Environment.TickCount64;
-                    if (nowTicks - lastStatsTicks >= statsIntervalMs)
-                    {
-                        lastStatsTicks = nowTicks;
-                        EmitCacheStats();
-                    }
-
-                    // Phase 4: Persist the Priority Domain List to PRIORITY_DOMAINS.txt every 60 seconds.
+                    // Phase 3: Persist the Priority Domain List to PRIORITY_DOMAINS.txt every 60 seconds.
                     nowTicks = Environment.TickCount64;
                     if (nowTicks - lastPriorityPersistTicks >= PriorityDomainsPersistIntervalMs)
                     {
@@ -161,15 +156,14 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                         PersistPriorityDomainsToDisk();
                     }
 
-                    // Phase 5: Re-enqueue any priority domains whose 10-minute consecutive-failure deferral timer has elapsed.
+                    // Phase 4: Re-enqueue any priority domains whose 10-minute consecutive-failure deferral timer has elapsed.
                     nowTicks = Environment.TickCount64;
                     long nextDeferredRemainingMs = ReleaseDueDeferredScrapes(nowTicks);
 
                     nowTicks = Environment.TickCount64;
                     long scrubRemainingMs = Math.Max(0L, (lastScrubTicks + scrubIntervalMs) - nowTicks);
-                    long statsRemainingMs = Math.Max(0L, (lastStatsTicks + statsIntervalMs) - nowTicks);
                     long persistRemainingMs = Math.Max(0L, (lastPriorityPersistTicks + PriorityDomainsPersistIntervalMs) - nowTicks);
-                    long waitMs = Math.Min(scrubRemainingMs, Math.Min(statsRemainingMs, Math.Min(persistRemainingMs, nextDeferredRemainingMs)));
+                    long waitMs = Math.Min(scrubRemainingMs, Math.Min(persistRemainingMs, nextDeferredRemainingMs));
 
                     if (waitMs > 0)
                     {
@@ -194,6 +188,22 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         finally
         {
             workerCts.Cancel();
+
+            if (cacheStatsTask is not null)
+            {
+                try
+                {
+                    await cacheStatsTask;
+                }
+                catch (OperationCanceledException) when (workerCts.IsCancellationRequested)
+                {
+                    // Cache stats task canceled cleanly during host shutdown.
+                }
+                catch (Exception ex)
+                {
+                    Log_ScrubberShutdownWarning(ex, "cache stats task");
+                }
+            }
 
             if (scrapeConsumerTask is not null)
             {
@@ -550,6 +560,46 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
     }
 
     /// <summary>
+    /// Independent background timer loop emitting cache statistics on <see cref="DnsCacheOptions.StatsIntervalSeconds"/>
+    /// cadence without ever blocking behind priority domain refreshes or scrubbing sweeps.
+    /// </summary>
+    /// <param name="stoppingToken">Linked shutdown cancellation token.</param>
+    /// <returns>A task completing when host shutdown is signaled.</returns>
+    private async Task RunCacheStatsLoopAsync(CancellationToken stoppingToken)
+    {
+        using IDisposable? statsScope = _logger.BeginScope(new DnsLogScope(
+            ("ScopeType", "Internal"),
+            ("InternalScope", "DnsCacheScrubber.CacheStats"),
+            ("Component", nameof(DnsCacheScrubberService))));
+
+        int statsIntervalSeconds = Math.Max(1, _options.Cache.StatsIntervalSeconds);
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(statsIntervalSeconds));
+
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stoppingToken))
+            {
+                try
+                {
+                    EmitCacheStats();
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Log_CacheStatsUnexpectedError(ex, ex.Message);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Normal termination when the host signals shutdown.
+        }
+    }
+
+    /// <summary>
     /// Samples live cache occupancy and priority tracking counters and emits an unconditional
     /// <see cref="LogLevel.Information"/> summary entry plus optional debug priority-domain details.
     /// </summary>
@@ -800,4 +850,10 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         Level = LogLevel.Error,
         Message = "Unexpected error in priority domain scrape channel worker: {Message}")]
     private partial void Log_ScrapeWorkerUnexpectedError(Exception ex, string message);
+
+    /// <summary>Logs an unexpected exception caught during a periodic cache statistics emission tick.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Error,
+        Message = "Unexpected error emitting periodic cache stats: {Message}")]
+    private partial void Log_CacheStatsUnexpectedError(Exception ex, string message);
 }

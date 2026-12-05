@@ -52,11 +52,13 @@ internal sealed partial class UpstreamServerHealthManager
     /// <summary>
     /// Returns a point-in-time list of cumulative request success/failure counters across all contacted upstream endpoints.
     /// </summary>
-    /// <returns>Immutable snapshot ordered by total request count descending, then endpoint string.</returns>
+    /// <returns>Immutable snapshot of endpoints with at least one recorded request, ordered by total request count descending.</returns>
     public IReadOnlyList<UpstreamEndpointStats> GetStatsSnapshot() =>
         _endpoints.Values
             .Select(e => e.Stats)
+            .Where(s => s.TotalRequests > 0)
             .OrderByDescending(s => s.TotalRequests)
+            .ThenByDescending(s => s.SuccessfulRequests)
             .ThenBy(s => s.EndPoint.ToString(), StringComparer.Ordinal)
             .ToList();
 

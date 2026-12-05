@@ -326,6 +326,9 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         if (logging.TelemetryIntervalSeconds is < 0 or > 2_592_000)
             failures.Add("Logging.TelemetryIntervalSeconds must be between 0 and 2592000 (30 days).");
 
+        if (logging.UpstreamStatsIntervalSeconds is < 0 or > 2_592_000)
+            failures.Add("Logging.UpstreamStatsIntervalSeconds must be between 0 and 2592000 (30 days).");
+
         return failures.Count == 0
             ? ValidateOptionsResult.Success
             : ValidateOptionsResult.Fail(failures);

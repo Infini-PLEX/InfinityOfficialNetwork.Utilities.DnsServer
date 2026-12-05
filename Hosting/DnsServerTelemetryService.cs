@@ -23,12 +23,14 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Hosting;
 /// <para>
 /// <b>Contract:</b> Emits periodic aggregate telemetry when <see cref="DnsLoggingOptions.TelemetryIntervalSeconds"/>
 /// is positive and <see cref="DnsLoggingOptions.Verbose"/> (or <see cref="LogLevel.Debug"/>) is active,
-/// and unconditionally emits per-upstream-server health tickers (<see cref="Models.UpstreamEndpointStats"/>) every 60 seconds
-/// at <see cref="LogLevel.Information"/>.
+/// and emits top-50 per-upstream-server health tickers (<see cref="Models.UpstreamEndpointStats"/>) every
+/// <see cref="DnsLoggingOptions.UpstreamStatsIntervalSeconds"/> seconds at <see cref="LogLevel.Information"/>.
 /// </para>
 /// </remarks>
 internal sealed partial class DnsServerTelemetryService : BackgroundService
 {
+    private const int TopUpstreamServersLimit = 50;
+
     private readonly IDnsTcpConnectionPool _pool;
     private readonly IDnsRecordCache _cache;
     private readonly IDnsRecursiveResolver _resolver;
@@ -59,7 +61,7 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
     }
 
     /// <summary>
-    /// Runs the periodic telemetry and unconditional 60-second upstream server stats timer loop under an explicit <c>Internal</c> scope until host shutdown.
+    /// Runs the periodic telemetry and configured upstream server stats timer loop under an explicit <c>Internal</c> scope until host shutdown.
     /// </summary>
     /// <param name="stoppingToken">Cancellation token signaled when the generic host begins shutdown.</param>
     /// <returns>A task representing the background telemetry loop lifetime.</returns>
@@ -72,75 +74,104 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
             ("Component", nameof(DnsServerTelemetryService))));
 
         int telIntervalSeconds = _options.Logging.TelemetryIntervalSeconds;
-        int tickSeconds = telIntervalSeconds > 0 ? Math.Min(telIntervalSeconds, 60) : 60;
+        int upstreamStatsIntervalSeconds = _options.Logging.UpstreamStatsIntervalSeconds;
         long telIntervalMs = telIntervalSeconds > 0 ? telIntervalSeconds * 1000L : long.MaxValue;
-        const long UpstreamStatsIntervalMs = 60_000L;
+        long upstreamStatsIntervalMs = upstreamStatsIntervalSeconds > 0 ? upstreamStatsIntervalSeconds * 1000L : long.MaxValue;
 
-        Log_TelemetryServiceActive(telIntervalSeconds, _options.Logging.Verbose);
+        Log_TelemetryServiceActive(telIntervalSeconds, upstreamStatsIntervalSeconds, _options.Logging.Verbose);
+
+        if (telIntervalSeconds <= 0 && upstreamStatsIntervalSeconds <= 0)
+        {
+            try
+            {
+                await Task.Delay(Timeout.Infinite, stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                Log_TelemetryServiceStopping();
+            }
+            return;
+        }
 
         long lastTelemetryTicks = Environment.TickCount64;
-        long lastUpstreamStatsTicks = Environment.TickCount64;
+        long lastUpstreamStatsTicks = lastTelemetryTicks;
 
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(tickSeconds));
         try
         {
-            while (await timer.WaitForNextTickAsync(stoppingToken))
+            while (!stoppingToken.IsCancellationRequested)
             {
+                long nowTicks = Environment.TickCount64;
+                long telRemainingMs = telIntervalSeconds > 0
+                    ? Math.Max(0L, telIntervalMs - (nowTicks - lastTelemetryTicks))
+                    : long.MaxValue;
+                long upstreamRemainingMs = upstreamStatsIntervalSeconds > 0
+                    ? Math.Max(0L, upstreamStatsIntervalMs - (nowTicks - lastUpstreamStatsTicks))
+                    : long.MaxValue;
+                long waitMs = Math.Min(telRemainingMs, upstreamRemainingMs);
+
+                if (waitMs > 0 && waitMs < long.MaxValue)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(waitMs, int.MaxValue)), stoppingToken);
+                }
+
                 try
                 {
-                    long nowTicks = Environment.TickCount64;
+                    nowTicks = Environment.TickCount64;
 
-                    if (telIntervalSeconds > 0 &&
-                        (nowTicks - lastTelemetryTicks) >= telIntervalMs &&
-                        (_options.Logging.Verbose || _logger.IsEnabled(LogLevel.Debug)))
+                    if (telIntervalSeconds > 0 && (nowTicks - lastTelemetryTicks) >= telIntervalMs)
                     {
                         lastTelemetryTicks = nowTicks;
 
-                        DnsRecordCacheStats stats = _cache.GetStats();
-                        IReadOnlyList<ConnectionSnapshot> workers = _pool.GetSnapshots();
-                        int backoffCount = _resolver.GetActiveBackoffCount();
-
-                        Log_ServerTelemetrySnapshot(
-                            _options.Resolution.Mode,
-                            workers.Count,
-                            stats.RecordEntries,
-                            stats.NxDomainEntries,
-                            stats.DelegationEntries,
-                            backoffCount);
-
-                        if (_logger.IsEnabled(LogLevel.Debug))
+                        if (_options.Logging.Verbose || _logger.IsEnabled(LogLevel.Debug))
                         {
-                            foreach (ConnectionSnapshot w in workers)
+                            DnsRecordCacheStats stats = _cache.GetStats();
+                            IReadOnlyList<ConnectionSnapshot> workers = _pool.GetSnapshots();
+                            int backoffCount = _resolver.GetActiveBackoffCount();
+
+                            Log_ServerTelemetrySnapshot(
+                                _options.Resolution.Mode,
+                                workers.Count,
+                                stats.RecordEntries,
+                                stats.NxDomainEntries,
+                                stats.DelegationEntries,
+                                backoffCount);
+
+                            if (_logger.IsEnabled(LogLevel.Debug))
                             {
-                                Log_WorkerSnapshot(
-                                    w.RemoteEndPoint,
-                                    w.IsUsable,
-                                    w.ServerRequestedClose,
-                                    (long)Math.Round(w.IdleElapsed.TotalMilliseconds),
-                                    (long)Math.Round(w.IdleTimeout.TotalMilliseconds),
-                                    w.TimeoutSource,
-                                    w.QueriesCompleted,
-                                    w.InFlightCount);
+                                foreach (ConnectionSnapshot w in workers)
+                                {
+                                    Log_WorkerSnapshot(
+                                        w.RemoteEndPoint,
+                                        w.IsUsable,
+                                        w.ServerRequestedClose,
+                                        (long)Math.Round(w.IdleElapsed.TotalMilliseconds),
+                                        (long)Math.Round(w.IdleTimeout.TotalMilliseconds),
+                                        w.TimeoutSource,
+                                        w.QueriesCompleted,
+                                        w.InFlightCount);
+                                }
                             }
                         }
                     }
-                    else if (telIntervalSeconds > 0 && (nowTicks - lastTelemetryTicks) >= telIntervalMs)
-                    {
-                        lastTelemetryTicks = nowTicks;
-                    }
 
-                    if ((nowTicks - lastUpstreamStatsTicks) >= UpstreamStatsIntervalMs)
+                    if (upstreamStatsIntervalSeconds > 0 && (nowTicks - lastUpstreamStatsTicks) >= upstreamStatsIntervalMs)
                     {
                         lastUpstreamStatsTicks = nowTicks;
 
                         IReadOnlyList<Models.UpstreamEndpointStats> endpointStats = _resolver.GetUpstreamEndpointStatsSnapshot();
-                        if (endpointStats.Count > 0)
+                        List<Models.UpstreamEndpointStats> topServers = endpointStats
+                            .Where(ep => ep.TotalRequests > 0)
+                            .OrderByDescending(ep => ep.TotalRequests)
+                            .ThenByDescending(ep => ep.SuccessfulRequests)
+                            .ThenBy(ep => ep.EndPoint.ToString(), StringComparer.Ordinal)
+                            .Take(TopUpstreamServersLimit)
+                            .ToList();
+
+                        if (topServers.Count > 0)
                         {
                             string summary = string.Join(
                                 "; ",
-                                endpointStats.OrderBy(ep => ep.TotalRequests)
-                                             .Take(50)
-                                             .Select(ep => $"{ep.EndPoint}={ep.SuccessfulRequests}/{ep.TotalRequests} ({ep.SuccessRate:0.#}%) [fail={ep.FailedRequests}]"));
+                                topServers.Select(ep => $"{ep.EndPoint}={ep.SuccessfulRequests}/{ep.TotalRequests} ({ep.SuccessRate:0.#}%) [fail={ep.FailedRequests}]"));
                             Log_UpstreamServersStatsSummary(endpointStats.Count, summary);
                         }
                         else
@@ -168,11 +199,12 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
 
     /// <summary>Logs activation of the periodic telemetry background service.</summary>
     /// <param name="intervalSeconds">Configured telemetry cadence in seconds.</param>
+    /// <param name="upstreamStatsIntervalSeconds">Configured upstream stats cadence in seconds.</param>
     /// <param name="verbose">Whether verbose debug output is enabled.</param>
     [LoggerMessage(
         Level = LogLevel.Debug,
-        Message = "Telemetry service active (IntervalSeconds={IntervalSeconds}, Verbose={Verbose}).")]
-    private partial void Log_TelemetryServiceActive(int intervalSeconds, bool verbose);
+        Message = "Telemetry service active (IntervalSeconds={IntervalSeconds}, UpstreamStatsIntervalSeconds={UpstreamStatsIntervalSeconds}, Verbose={Verbose}).")]
+    private partial void Log_TelemetryServiceActive(int intervalSeconds, int upstreamStatsIntervalSeconds, bool verbose);
 
     /// <summary>Logs combined per-upstream-server request health metrics in one single line every minute.</summary>
     /// <param name="serverCount">Number of upstream endpoints reported.</param>

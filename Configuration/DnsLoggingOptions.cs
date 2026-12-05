@@ -25,6 +25,9 @@ internal sealed class DnsLoggingOptions
     /// <summary>Interval in seconds for periodic telemetry logging (<c>0</c> disables periodic telemetry ticks).</summary>
     public int TelemetryIntervalSeconds { get; set; } = 30;
 
+    /// <summary>Interval in seconds for periodic upstream server request health statistics logging (<c>0</c> disables periodic upstream stats logs).</summary>
+    public int UpstreamStatsIntervalSeconds { get; set; } = 60;
+
     /// <summary>Enables <c>Debug</c>-level logging and periodic telemetry output in Release builds.</summary>
     public bool Verbose { get; set; } = false;
 }
