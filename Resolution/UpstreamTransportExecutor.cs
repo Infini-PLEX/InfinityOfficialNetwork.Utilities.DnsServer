@@ -338,6 +338,7 @@ internal sealed partial class UpstreamTransportExecutor
             dnssecOk,
             checkingDisabled,
             perExchangeTimeout,
+            isScrapeRequest,
             allowTcpFallbackForRejected,
             cancellationToken);
 
@@ -351,7 +352,7 @@ internal sealed partial class UpstreamTransportExecutor
             }
 
             string failReason = exchange.ErrorMessage ?? exchange.Status.ToString();
-            _healthManager.RecordEndpointFailure(ep, failReason);
+            _healthManager.RecordEndpointFailure(ep, failReason, isScrapeRequest);
             return EndpointAttemptOutcome.Failed(ep, rttMs, failReason);
         }
 
@@ -369,7 +370,7 @@ internal sealed partial class UpstreamTransportExecutor
         }
 
         string rejectReason = validationErr ?? "Rejected invalid upstream DNS response";
-        _healthManager.RecordEndpointFailure(ep, rejectReason);
+        _healthManager.RecordEndpointFailure(ep, rejectReason, isScrapeRequest);
         Log_UpstreamResponseRejected(ep, zoneCutLabel, wireSpec.DomainName, rejectReason);
         return EndpointAttemptOutcome.Failed(ep, rttMs, rejectReason);
     }
@@ -382,6 +383,7 @@ internal sealed partial class UpstreamTransportExecutor
         bool dnssecOk,
         bool checkingDisabled,
         TimeSpan perExchangeTimeout,
+        bool isScrapeRequest,
         bool allowTcpFallbackForRejected,
         CancellationToken cancellationToken)
     {
@@ -502,7 +504,8 @@ internal sealed partial class UpstreamTransportExecutor
         int fallbackMs = (int)Math.Round(_options.Upstream.UdpFallbackDelay.TotalMilliseconds);
         Log_UpstreamUdpFallbackTcp(ep, wireSpec.DomainName, $"{fallbackMs}ms timeout elapsed; opening TCP in parallel");
 
-        // Launch pooled TCP with CancellationToken.None so TCP finishes opening in the pool even if UDP wins first.
+        // Launch pooled TCP with CancellationToken.None for live queries so TCP finishes opening in the pool
+        // even if UDP wins first; pass cancellationToken for scrapes so aborted scrapes drop cleanly.
         Task<UpstreamExchangeResult> tcpTask = _pool.QueryEndPointAsync(
             ep,
             wireSpec,
@@ -510,7 +513,7 @@ internal sealed partial class UpstreamTransportExecutor
             useEdns,
             dnssecOk,
             perExchangeTimeout,
-            CancellationToken.None,
+            isScrapeRequest ? cancellationToken : CancellationToken.None,
             checkingDisabled);
 
         using var cancelSignal = new CancellationSignal(cancellationToken);

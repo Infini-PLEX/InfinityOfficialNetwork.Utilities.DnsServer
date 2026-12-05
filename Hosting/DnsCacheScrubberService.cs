@@ -39,14 +39,15 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Hosting;
 /// </remarks>
 internal sealed partial class DnsCacheScrubberService : BackgroundService
 {
-    private const int MaxConcurrentPriorityRefreshes = 4;
-    private const int MaxConcurrentDomainScrapes = 4;
+    private const int MaxConcurrentPriorityRefreshes = 8;
+    private const int MaxConcurrentDomainScrapes = 2;
     private const long PriorityDomainsPersistIntervalMs = 60_000L;
     private const string PriorityDomainsFileName = "PRIORITY_DOMAINS.txt";
 
     private readonly IDnsRecordCache _cache;
     private readonly IDnssecValidator _dnssecValidator;
     private readonly IDnsRecursiveResolver _resolver;
+    private readonly UpstreamServerHealthManager _healthManager;
     private readonly DnsServerOptions _options;
     private readonly ILogger<DnsCacheScrubberService> _logger;
     private readonly ConcurrentDictionary<Task, byte> _activeScrapeTasks = new();
@@ -54,23 +55,26 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
     private readonly ConcurrentDictionary<(string Domain, ushort QClass, bool DnssecOk), (long ReleaseAtTicks, DomainScrapeTarget Target)> _deferredScrapes = new();
 
     /// <summary>
-    /// Initializes a new <see cref="DnsCacheScrubberService"/> bound to cache, validator, resolver, options, and logger services.
+    /// Initializes a new <see cref="DnsCacheScrubberService"/> bound to cache, validator, resolver, upstream health manager, options, and logger services.
     /// </summary>
     /// <param name="cache">Thread-safe record cache supplying scrub, scrape channel, priority target, and statistics APIs.</param>
     /// <param name="dnssecValidator">DNSSEC validator whose expired zone trust states are swept alongside the record cache.</param>
-    /// <param name="resolver">Resolver executing non-ticker background priority refreshes and domain scrapes over TCP-only upstream transport.</param>
+    /// <param name="resolver">Resolver executing non-ticker background priority refreshes and domain scrapes over upstream transport.</param>
+    /// <param name="healthManager">Shared upstream server health manager signaling active live client query traffic for background scrape pacing.</param>
     /// <param name="options">Configured server options governing scrubber cadence, lead time, and stats interval.</param>
     /// <param name="logger">Structured logger for emitting scrubber, scrape, and 1-minute cache statistics logs.</param>
     public DnsCacheScrubberService(
         IDnsRecordCache cache,
         IDnssecValidator dnssecValidator,
         IDnsRecursiveResolver resolver,
+        UpstreamServerHealthManager healthManager,
         IOptions<DnsServerOptions> options,
         ILogger<DnsCacheScrubberService> logger)
     {
         _cache = cache ?? throw new ArgumentNullException(nameof(cache));
         _dnssecValidator = dnssecValidator ?? throw new ArgumentNullException(nameof(dnssecValidator));
         _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
+        _healthManager = healthManager ?? throw new ArgumentNullException(nameof(healthManager));
         _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
@@ -124,11 +128,13 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
             {
                 try
                 {
-                    // Phase 1 & 2: Run periodic cache/DNSSEC expiration sweeps and priority pre-expiry refreshes on schedule.
+                    // Phase 1 & 2: Refresh expiring priority records BEFORE sweeping expired entries so observed records stay warm.
                     long nowTicks = Environment.TickCount64;
                     if (nowTicks - lastScrubTicks >= scrubIntervalMs)
                     {
                         lastScrubTicks = nowTicks;
+
+                        await RefreshExpiringPriorityDomainsAsync(workerCts.Token);
 
                         int evictedCacheEntries = _cache.ScrubExpiredEntries();
                         int evictedZoneStates = _dnssecValidator.ScrubExpiredZoneTrustStates();
@@ -137,8 +143,6 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                         {
                             Log_ScrubberSweptExpired(evictedCacheEntries, evictedZoneStates);
                         }
-
-                        await RefreshExpiringPriorityDomainsAsync(workerCts.Token);
                     }
 
                     // Phase 3: Emit unconditional cache summary statistics every Cache.StatsIntervalSeconds (default 60s).
@@ -245,6 +249,15 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         {
             await foreach (DomainScrapeTarget target in _cache.ReadAllScrapeTargetsAsync(stoppingToken))
             {
+                // Yield briefly while live client traffic is active so startup/backlog scrapes never contend with client queries.
+                for (int yieldStep = 0; yieldStep < 30 && (_healthManager.HasActiveClientTraffic || _healthManager.IsClientQueryingDomain(target.Domain)); yieldStep++)
+                {
+                    if (!await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(100), stoppingToken))
+                    {
+                        return;
+                    }
+                }
+
                 await scrapeGate.WaitAsync(stoppingToken);
 
                 // Suppress ExecutionContext flow so background scrape tasks never inherit channel worker scopes.
@@ -268,8 +281,8 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                     _activeScrapeTasks.TryRemove(scrapeTask, out _);
                 }
 
-                // Slight inter-domain pacing delay to smooth socket allocation bursts upon loading hundreds of startup domains.
-                await Task.Delay(25, stoppingToken);
+                // Inter-domain pacing delay to smooth upstream bursts when loading hundreds of startup domains.
+                await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(50), stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -342,6 +355,18 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         if (outcome is DnsScrapeOutcome.Success or DnsScrapeOutcome.NxDomain)
         {
             _consecutiveScrapeFailures.TryRemove(key, out _);
+            return;
+        }
+
+        if (outcome == DnsScrapeOutcome.Skipped && _healthManager.HasActiveClientTraffic)
+        {
+            // Requeue at the tail without advancing the failure streak when yielded to a live client lookup.
+            _ = _cache.EnqueueDomainScrape(
+                target.Domain,
+                target.QClass,
+                target.DnssecOk,
+                bypassMaximizeCheck: true,
+                forceRequeue: true);
             return;
         }
 

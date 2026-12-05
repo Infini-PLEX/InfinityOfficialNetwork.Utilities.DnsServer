@@ -35,6 +35,7 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Caching;
 internal sealed partial class DnsRecordCache : IDnsRecordCache
 {
     private const int MaxObservedQueryTypesPerDomain = 24;
+    private const int MaxObservedQueryTypesForPriorityDomain = 64;
     private const int LruEvictionBatchSize = 1000;
     private const int DomainTrackerPruneBatchSize = 2000;
     private const int ScrapeQueueCapacity = 4096;
@@ -135,6 +136,11 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                 return true;
             }
 
+            if (entry.Credibility == CredibilityRank.Authoritative && _priorityDomains.ContainsKey(norm))
+            {
+                RegisterObservedQueryForDomain(norm, qtype, qclass, dnssecOk, now, isPriority: true);
+            }
+
             if (_records.TryRemove(new KeyValuePair<CacheKey, CachedRecordEntry>(key, entry)))
             {
                 Log_RemovedExpiredRecordOnRead(entry.Kind, norm, DnsTypes.FormatRecordType(qtype), dnssecOk);
@@ -170,9 +176,17 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                         return true;
                     }
                 }
-                else if (_records.TryRemove(new KeyValuePair<CacheKey, CachedRecordEntry>(cnameKey, cnameEntry)))
+                else
                 {
-                    Log_RemovedExpiredCnameOnRead(norm, dnssecOk);
+                    if (cnameEntry.Credibility == CredibilityRank.Authoritative && _priorityDomains.ContainsKey(norm))
+                    {
+                        RegisterObservedQueryForDomain(norm, 5, qclass, dnssecOk, now, isPriority: true);
+                    }
+
+                    if (_records.TryRemove(new KeyValuePair<CacheKey, CachedRecordEntry>(cnameKey, cnameEntry)))
+                    {
+                        Log_RemovedExpiredCnameOnRead(norm, dnssecOk);
+                    }
                 }
             }
         }
@@ -266,14 +280,17 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             return;
         }
 
-        // Compute uniform RRSet TTL clamped by RFC 2181 §8 MSB rule and configured ceiling.
-        uint minTtl = records.Min(r => (r.Ttl & 0x80000000u) != 0 ? 0u : r.Ttl);
-        minTtl = Math.Min(minTtl, _options.Cache.MaxPositiveTtlSeconds);
-        if (minTtl == 0)
+        // Compute uniform RRSet TTL clamped by RFC 2181 §8 MSB rule, MinRecordTtlSeconds floor, and MaxPositiveTtlSeconds ceiling.
+        uint maxTtl = _options.Cache.MaxPositiveTtlSeconds;
+        if (maxTtl == 0)
         {
             Log_SkippedZeroTtlPositive(qname, DnsTypes.FormatRecordType(qtype));
             return;
         }
+
+        uint rawMinTtl = records.Min(r => (r.Ttl & 0x80000000u) != 0 ? 0u : r.Ttl);
+        uint floorTtl = Math.Min(_options.Cache.MinRecordTtlSeconds, maxTtl);
+        uint minTtl = Math.Clamp(rawMinTtl, floorTtl, maxTtl);
 
         string norm = DnsNameUtil.NormalizeFqdn(qname);
         long now = Environment.TickCount64;
@@ -316,9 +333,14 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             ttlMs,
             now);
 
-        // Clear only older/equal NXDOMAIN proofs for this domain partition when authoritative positive records are stored.
+        // Clear older/equal NXDOMAIN proofs and preserve authoritative priority query signatures indefinitely.
         if (credibility == CredibilityRank.Authoritative)
         {
+            if (_priorityDomains.ContainsKey(norm))
+            {
+                RegisterObservedQueryForDomain(norm, qtype, qclass, dnssecOk, now, isPriority: true);
+            }
+
             var nxKey = new DomainKey(norm, qclass, dnssecOk);
             if (_nxDomains.TryGetValue(nxKey, out CachedRecordEntry? staleNx) && staleNx.CreatedAtTicks <= now)
             {
@@ -369,24 +391,32 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             return;
         }
 
+        uint maxNegTtl = _options.Cache.MaxNegativeTtlSeconds;
+        if (maxNegTtl == 0)
+        {
+            Log_SkippedNegativeZeroTtl(qname);
+            return;
+        }
+
+        uint negFloorTtl = Math.Min(_options.Cache.MinRecordTtlSeconds, maxNegTtl);
         uint ttl;
         string soaOwner;
         List<DnsResourceRecord> normalizedAuth;
 
-        // Prefer RFC 2308 §5 min(SOA.TTL, SOA.Minimum) when a valid SOA is present in Authority.
+        // Prefer RFC 2308 §5 min(SOA.TTL, SOA.Minimum) clamped between MinRecordTtlSeconds and MaxNegativeTtlSeconds.
         DnsResourceRecord? soa = authorities.FirstOrDefault(a => a.Type == 6 && a.ParsedData is SoaRecordData);
         if (soa?.ParsedData is SoaRecordData soaData)
         {
             uint soaTtl = (soa.Ttl & 0x80000000u) != 0 ? 0u : soa.Ttl;
             uint soaMin = (soaData.Minimum & 0x80000000u) != 0 ? 0u : soaData.Minimum;
-            ttl = Math.Min(Math.Min(soaTtl, soaMin), _options.Cache.MaxNegativeTtlSeconds);
+            ttl = Math.Clamp(Math.Min(soaTtl, soaMin), negFloorTtl, maxNegTtl);
             soaOwner = soa.Name;
             normalizedAuth = authorities.Select(a => a with { Ttl = ttl }).ToList();
         }
-        else if (allowFallbackWithoutSoa && _options.Cache.FallbackNegativeTtlSeconds > 0)
+        else if (allowFallbackWithoutSoa && (_options.Cache.FallbackNegativeTtlSeconds > 0 || negFloorTtl > 0))
         {
-            // Non-referral SOA-less authoritative/forwarder negative reply: cache briefly up to FallbackNegativeTtlSeconds.
-            ttl = Math.Min(_options.Cache.FallbackNegativeTtlSeconds, _options.Cache.MaxNegativeTtlSeconds);
+            // Non-referral SOA-less authoritative/forwarder negative reply: clamp between MinRecordTtlSeconds and MaxNegativeTtlSeconds.
+            ttl = Math.Clamp(_options.Cache.FallbackNegativeTtlSeconds, negFloorTtl, maxNegTtl);
             soaOwner = "<fallback-no-soa>";
             normalizedAuth = new List<DnsResourceRecord>();
         }
@@ -460,6 +490,11 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                 ttlMs,
                 now);
 
+            if (_priorityDomains.ContainsKey(norm))
+            {
+                RegisterObservedQueryForDomain(norm, qtype, qclass, dnssecOk, now, isPriority: true);
+            }
+
             Log_CachedNoData(norm, DnsTypes.FormatRecordType(qtype), dnssecOk, dnssecStatus, ttl, soaOwner);
         }
     }
@@ -506,10 +541,13 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
 
         if (servers.Count == 0) return;
 
-        // Clamp TTL against RFC 2181 MSB rule and Cache.MaxPositiveTtlSeconds.
-        uint minTtl = servers.Min(s => (s.Ttl & 0x80000000u) != 0 ? 0u : s.Ttl);
-        minTtl = Math.Min(minTtl, _options.Cache.MaxPositiveTtlSeconds);
-        if (minTtl == 0) return;
+        // Clamp TTL against RFC 2181 MSB rule, MinRecordTtlSeconds floor, and Cache.MaxPositiveTtlSeconds.
+        uint maxDelTtl = _options.Cache.MaxPositiveTtlSeconds;
+        if (maxDelTtl == 0) return;
+
+        uint rawMinTtl = servers.Min(s => (s.Ttl & 0x80000000u) != 0 ? 0u : s.Ttl);
+        uint floorDelTtl = Math.Min(_options.Cache.MinRecordTtlSeconds, maxDelTtl);
+        uint minTtl = Math.Clamp(rawMinTtl, floorDelTtl, maxDelTtl);
 
         string norm = DnsNameUtil.NormalizeFqdn(zoneCut);
         long now = Environment.TickCount64;
@@ -518,15 +556,16 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             EvictExpiredOrLruDelegations(now);
         }
 
-        _delegations[norm] = new CachedDelegationEntry(servers.ToList(), now + (minTtl * 1000L), now);
-        Log_CachedDelegation(norm, servers.Count, minTtl);
+        List<NsTarget> normalizedServers = servers.Select(s => s with { Ttl = minTtl }).ToList();
+        _delegations[norm] = new CachedDelegationEntry(normalizedServers, now + (minTtl * 1000L), now);
+        Log_CachedDelegation(norm, normalizedServers.Count, minTtl);
     }
 
     /// <summary>
     /// Increments the lifetime ticker for <paramref name="domainName"/>, records the observed query signature,
-    /// promotes the domain to the Priority Domain List once the lifetime count strictly exceeds
-    /// <see cref="DnsCacheOptions.PriorityDomainRequestThreshold"/>, and only upon promotion enqueues a
-    /// background zone scrape in the scrubber channel worker.
+    /// promotes the domain to the Priority Domain List once the lifetime count meets or exceeds
+    /// <see cref="DnsCacheOptions.PriorityDomainRequestThreshold"/>, seeds existing cached signatures, and enqueues
+    /// a background zone scrape in the scrubber channel worker.
     /// </summary>
     /// <param name="domainName">Requested domain name.</param>
     /// <param name="qtype">Requested RR type code.</param>
@@ -545,28 +584,20 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         }
 
         long newCount = _domainRequestTickers.AddOrUpdate(norm, 1L, static (_, current) => current + 1L);
+        bool isPriority = _priorityDomains.ContainsKey(norm);
 
-        // Track concrete query signatures (skip ANY=255) so pre-expiry refresh knows which types to refresh.
-        if (qtype is not (0 or 41 or 255))
-        {
-            ConcurrentDictionary<ObservedQueryKey, long> observed = _domainObservedQueries.GetOrAdd(
-                norm,
-                static _ => new ConcurrentDictionary<ObservedQueryKey, long>());
-
-            var obsKey = new ObservedQueryKey(qtype, qclass, dnssecOk);
-            if (observed.ContainsKey(obsKey) || observed.Count < MaxObservedQueryTypesPerDomain)
-            {
-                observed[obsKey] = now;
-            }
-        }
+        // Track concrete query signatures (skip pseudo/RRSIG types) so pre-expiry refresh keeps all types active.
+        RegisterObservedQueryForDomain(norm, qtype, qclass, dnssecOk, now, isPriority);
 
         Log_DomainRequestIncremented(norm, newCount);
 
-        // Promote once when ticker strictly exceeds configured threshold (default > 10 => on 11th request)
+        // Promote once ticker reaches or exceeds configured threshold (default 10; 0 or 1 promotes on 1st query)
         // and immediately trigger zone scraping exclusively for newly promoted priority domains.
-        if (newCount > _options.Cache.PriorityDomainRequestThreshold &&
+        int promotionThreshold = Math.Max(1, _options.Cache.PriorityDomainRequestThreshold);
+        if (newCount >= promotionThreshold &&
             _priorityDomains.TryAdd(norm, now))
         {
+            SeedObservedQueriesFromCache(norm, now);
             Log_PromotedPriorityDomain(norm, newCount, _options.Cache.PriorityDomainRequestThreshold);
 
             if (_options.Cache.MaximizeNamespaceResponses && norm != ".")
@@ -850,22 +881,28 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         {
             var keysToCheck = new HashSet<ObservedQueryKey>();
 
-            // Include every client-observed query tuple for this priority domain.
+            // Include every observed query tuple for this priority domain (normalized to active DNSSEC/IPv6 flags).
             if (_domainObservedQueries.TryGetValue(priorityDomain, out ConcurrentDictionary<ObservedQueryKey, long>? observed))
             {
                 foreach (ObservedQueryKey obs in observed.Keys)
                 {
-                    keysToCheck.Add(obs);
+                    if (obs.QType is 0 or 41 or 46 or 255) continue;
+                    if (!_options.EnableIPv6 && obs.QType == 28) continue;
+                    keysToCheck.Add(new ObservedQueryKey(obs.QType, obs.QClass, defaultDnssecOk));
                 }
             }
 
-            // Include any live or expiring positive cached RRSet types currently held for this exact priority domain.
+            // Include any authoritative positive or NODATA cached RRSet types currently held for this exact priority domain.
             foreach (KeyValuePair<CacheKey, CachedRecordEntry> kvp in _records)
             {
-                if (string.Equals(kvp.Key.QName, priorityDomain, StringComparison.Ordinal) &&
-                    kvp.Value.Kind == CachedResultKind.Positive)
+                if (kvp.Key.DnssecOk == defaultDnssecOk &&
+                    kvp.Key.QType is not (0 or 41 or 46 or 255) &&
+                    (_options.EnableIPv6 || kvp.Key.QType != 28) &&
+                    kvp.Value.Credibility == CredibilityRank.Authoritative &&
+                    kvp.Value.Kind is CachedResultKind.Positive or CachedResultKind.NoData &&
+                    string.Equals(kvp.Key.QName, priorityDomain, StringComparison.Ordinal))
                 {
-                    keysToCheck.Add(new ObservedQueryKey(kvp.Key.QType, kvp.Key.QClass, kvp.Key.DnssecOk));
+                    keysToCheck.Add(new ObservedQueryKey(kvp.Key.QType, kvp.Key.QClass, defaultDnssecOk));
                 }
             }
 
@@ -874,7 +911,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                 keysToCheck.Add(new ObservedQueryKey(1, 1, defaultDnssecOk));
             }
 
-            // Evaluate 75% / 10-minute expiration window and short-TTL cooldown per candidate tuple.
+            // Evaluate 75% / 10-minute expiration window and pre-expiry retry cooldown per candidate tuple.
             foreach (ObservedQueryKey queryKey in keysToCheck)
             {
                 var cacheKey = new CacheKey(priorityDomain, queryKey.QType, queryKey.QClass, queryKey.DnssecOk);
@@ -895,8 +932,10 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                     if (_priorityRefreshHistory.TryGetValue(cacheKey, out RefreshCooldownState? hist))
                     {
                         long baseCooldownMs = ComputeCooldownMs(existing.EffectiveTtlMs);
-                        long effectiveCooldownMs = hist.RefreshedForExpiresAtTicks == existing.ExpiresAtTicks && remainingMs > 0
-                            ? Math.Max(baseCooldownMs, 15_000L)
+                        long effectiveCooldownMs = hist.RefreshedForExpiresAtTicks == existing.ExpiresAtTicks
+                            ? (remainingMs > 0
+                                ? Math.Clamp(remainingMs / 3L, 1_500L, Math.Min(baseCooldownMs, 15_000L))
+                                : Math.Min(baseCooldownMs, 10_000L))
                             : baseCooldownMs;
 
                         if (now - hist.LastAttemptTicks < effectiveCooldownMs)
@@ -916,6 +955,25 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                 }
                 else
                 {
+                    // Skip missing non-CNAME types when a fresh live CNAME entry covers the owner.
+                    if (queryKey.QType is not (5 or 43 or 46 or 47 or 48 or 50 or 255) &&
+                        _records.TryGetValue(new CacheKey(priorityDomain, 5, queryKey.QClass, queryKey.DnssecOk), out CachedRecordEntry? cnameCover) &&
+                        cnameCover.Kind == CachedResultKind.Positive &&
+                        cnameCover.IsCnameAlias &&
+                        cnameCover.Records.Count > 0)
+                    {
+                        long cnameRemainingMs = cnameCover.ExpiresAtTicks - now;
+                        long cnameThresholdMs = ComputePriorityRefreshRemainingThresholdMs(
+                            cnameCover.EffectiveTtlMs,
+                            percentElapsed,
+                            maxLeadMs);
+
+                        if (cnameRemainingMs > cnameThresholdMs)
+                        {
+                            continue;
+                        }
+                    }
+
                     // Skip missing record refresh when an active NXDOMAIN proof has not yet reached its refresh window.
                     var nxKey = new DomainKey(priorityDomain, queryKey.QClass, queryKey.DnssecOk);
                     if (_nxDomains.TryGetValue(nxKey, out CachedRecordEntry? nxEntry))
@@ -933,7 +991,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                     }
 
                     if (_priorityRefreshHistory.TryGetValue(cacheKey, out RefreshCooldownState? hist) &&
-                        now - hist.LastAttemptTicks < 15_000)
+                        now - hist.LastAttemptTicks < 10_000)
                     {
                         continue;
                     }
@@ -986,7 +1044,8 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
 
     /// <summary>
     /// Explicitly registers <paramref name="domainName"/> on the Priority Domain List (e.g., when loaded from
-    /// <c>PRIORITY_DOMAINS.txt</c> at startup) without requiring prior lifetime request count accumulation.
+    /// <c>PRIORITY_DOMAINS.txt</c> at startup), seeding any cached authoritative query signatures without requiring
+    /// prior lifetime request count accumulation.
     /// </summary>
     /// <param name="domainName">Target domain name to promote.</param>
     /// <returns><see langword="true"/> if newly registered; <see langword="false"/> if invalid, root, or already listed.</returns>
@@ -1006,11 +1065,50 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         long now = Environment.TickCount64;
         if (_priorityDomains.TryAdd(norm, now))
         {
+            SeedObservedQueriesFromCache(norm, now);
             Log_PromotedPriorityDomainFromFile(norm);
             return true;
         }
 
         return false;
+    }
+
+    private void RegisterObservedQueryForDomain(
+        string norm,
+        ushort qtype,
+        ushort qclass,
+        bool dnssecOk,
+        long now,
+        bool isPriority)
+    {
+        if (qtype is 0 or 41 or 46 or 255)
+        {
+            return;
+        }
+
+        ConcurrentDictionary<ObservedQueryKey, long> observed = _domainObservedQueries.GetOrAdd(
+            norm,
+            static _ => new ConcurrentDictionary<ObservedQueryKey, long>());
+
+        var obsKey = new ObservedQueryKey(qtype, qclass, dnssecOk);
+        int limit = isPriority ? MaxObservedQueryTypesForPriorityDomain : MaxObservedQueryTypesPerDomain;
+        if (observed.ContainsKey(obsKey) || observed.Count < limit)
+        {
+            observed[obsKey] = now;
+        }
+    }
+
+    private void SeedObservedQueriesFromCache(string norm, long now)
+    {
+        foreach (KeyValuePair<CacheKey, CachedRecordEntry> kvp in _records)
+        {
+            if (kvp.Value.Credibility == CredibilityRank.Authoritative &&
+                kvp.Value.Kind is CachedResultKind.Positive or CachedResultKind.NoData &&
+                string.Equals(kvp.Key.QName, norm, StringComparison.Ordinal))
+            {
+                RegisterObservedQueryForDomain(norm, kvp.Key.QType, kvp.Key.QClass, kvp.Key.DnssecOk, now, isPriority: true);
+            }
+        }
     }
 
     /// <summary>
@@ -1142,14 +1240,32 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                     }
                 }
 
-                foreach (KeyValuePair<CacheKey, CachedRecordEntry> kvp in _records)
+                void CollectOldestCandidates(bool includePriority)
                 {
-                    ConsiderCandidate(false, kvp.Key, kvp.Value);
+                    foreach (KeyValuePair<CacheKey, CachedRecordEntry> kvp in _records)
+                    {
+                        if (!includePriority && _priorityDomains.ContainsKey(kvp.Key.QName))
+                        {
+                            continue;
+                        }
+                        ConsiderCandidate(false, kvp.Key, kvp.Value);
+                    }
+
+                    foreach (KeyValuePair<DomainKey, CachedRecordEntry> kvp in _nxDomains)
+                    {
+                        if (!includePriority && _priorityDomains.ContainsKey(kvp.Key.QName))
+                        {
+                            continue;
+                        }
+                        ConsiderCandidate(true, kvp.Key, kvp.Value);
+                    }
                 }
 
-                foreach (KeyValuePair<DomainKey, CachedRecordEntry> kvp in _nxDomains)
+                // Prefer evicting non-priority entries before touching priority-listed domain records.
+                CollectOldestCandidates(includePriority: false);
+                if (oldestHeap.Count == 0)
                 {
-                    ConsiderCandidate(true, kvp.Key, kvp.Value);
+                    CollectOldestCandidates(includePriority: true);
                 }
 
                 if (oldestHeap.Count == 0)

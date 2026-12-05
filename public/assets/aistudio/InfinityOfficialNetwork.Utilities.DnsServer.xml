@@ -173,9 +173,9 @@
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.RecordDomainRequest(System.String,System.UInt16,System.UInt16,System.Boolean)">
             <summary>
             Increments the lifetime ticker for <paramref name="domainName"/>, records the observed query signature,
-            promotes the domain to the Priority Domain List once the lifetime count strictly exceeds
-            <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsCacheOptions.PriorityDomainRequestThreshold"/>, and only upon promotion enqueues a
-            background zone scrape in the scrubber channel worker.
+            promotes the domain to the Priority Domain List once the lifetime count meets or exceeds
+            <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsCacheOptions.PriorityDomainRequestThreshold"/>, seeds existing cached signatures, and enqueues
+            a background zone scrape in the scrubber channel worker.
             </summary>
             <param name="domainName">Requested domain name.</param>
             <param name="qtype">Requested RR type code.</param>
@@ -248,7 +248,8 @@
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.PromoteToPriorityDomainList(System.String)">
             <summary>
             Explicitly registers <paramref name="domainName"/> on the Priority Domain List (e.g., when loaded from
-            <c>PRIORITY_DOMAINS.txt</c> at startup) without requiring prior lifetime request count accumulation.
+            <c>PRIORITY_DOMAINS.txt</c> at startup), seeding any cached authoritative query signatures without requiring
+            prior lifetime request count accumulation.
             </summary>
             <param name="domainName">Target domain name to promote.</param>
             <returns><see langword="true"/> if newly registered; <see langword="false"/> if invalid, root, or already listed.</returns>
@@ -747,8 +748,9 @@
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.IDnsRecordCache.StorePositive(System.String,System.UInt16,System.UInt16,System.Boolean,System.Boolean,System.Collections.Generic.IReadOnlyList{InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsResourceRecord},System.Collections.Generic.IReadOnlyList{InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsResourceRecord},InfinityOfficialNetwork.Utilities.DnsServer.Caching.CredibilityRank,InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecStatus)">
             <summary>
-            Stores a positive RRSet in the cache using the minimum RR TTL capped by configured <c>Cache.MaxPositiveTtlSeconds</c>,
-            refusing overwrites when a live higher-credibility entry already exists or when <paramref name="dnssecStatus"/> is <see cref="F:InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecStatus.Bogus"/>.
+            Stores a positive RRSet in the cache using the minimum RR TTL clamped by <c>Cache.MinRecordTtlSeconds</c>
+            and <c>Cache.MaxPositiveTtlSeconds</c>, refusing overwrites when a live higher-credibility entry already exists
+            or when <paramref name="dnssecStatus"/> is <see cref="F:InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecStatus.Bogus"/>.
             </summary>
             <param name="qname">Owner domain name of the stored RRSet.</param>
             <param name="qtype">16-bit RR type of the cached set.</param>
@@ -762,8 +764,9 @@
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.IDnsRecordCache.StoreNegative(System.String,System.UInt16,System.UInt16,System.Boolean,System.Boolean,System.Collections.Generic.IReadOnlyList{InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsResourceRecord},InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecStatus,System.Boolean)">
             <summary>
-            Stores an RFC 2308 negative response (NXDOMAIN or NODATA) bounded by <c>min(SOA.TTL, SOA.Minimum, Cache.MaxNegativeTtlSeconds)</c>,
-            optionally falling back to <c>Cache.FallbackNegativeTtlSeconds</c> for SOA-less non-referral authoritative/forwarder negative replies,
+            Stores an RFC 2308 negative response (NXDOMAIN or NODATA) bounded by <c>Cache.MinRecordTtlSeconds</c> and
+            <c>Cache.MaxNegativeTtlSeconds</c> around <c>min(SOA.TTL, SOA.Minimum)</c>, optionally using
+            <c>Cache.FallbackNegativeTtlSeconds</c> for SOA-less non-referral authoritative/forwarder negative replies,
             refusing storage when <paramref name="dnssecStatus"/> is <see cref="F:InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecStatus.Bogus"/>.
             </summary>
             <param name="qname">Queried domain name.</param>
@@ -785,7 +788,8 @@
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.IDnsRecordCache.StoreDelegation(System.String,System.Collections.Generic.IReadOnlyList{InfinityOfficialNetwork.Utilities.DnsServer.Caching.NsTarget})">
             <summary>
-            Caches delegated nameservers for <paramref name="zoneCut"/> using the minimum NS TTL capped by configuration.
+            Caches delegated nameservers for <paramref name="zoneCut"/> using the minimum NS TTL clamped between
+            <c>Cache.MinRecordTtlSeconds</c> and <c>Cache.MaxPositiveTtlSeconds</c>.
             </summary>
             <param name="zoneCut">Delegated zone cut name.</param>
             <param name="servers">Non-empty list of <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Caching.NsTarget"/> entries.</param>
@@ -794,7 +798,7 @@
             <summary>
             Increments the lifetime request ticker for <paramref name="domainName"/> on an incoming client request,
             records the observed query signature, and promotes the domain onto the Priority Domain List once the lifetime
-            count strictly exceeds <c>Cache.PriorityDomainRequestThreshold</c>.
+            count meets or exceeds <c>Cache.PriorityDomainRequestThreshold</c>.
             </summary>
             <param name="domainName">Requested domain name.</param>
             <param name="qtype">16-bit RR type requested by the client.</param>
@@ -986,7 +990,7 @@
             <summary>Delay applied before re-queuing a priority domain after <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsCacheOptions.MaxConsecutiveScrapeFailures"/> consecutive scrape failures (default 10 minutes).</summary>
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsCacheOptions.PriorityDomainRequestThreshold">
-            <summary>Lifetime request count threshold above which a requested domain enters the Priority Domain List and triggers background scraping.</summary>
+            <summary>Lifetime request count threshold at or above which a requested domain enters the Priority Domain List (<c>1</c> promotes on first request) and triggers background scraping.</summary>
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsCacheOptions.PriorityRefetchTtlPercentElapsed">
             <summary>Percentage of a priority record's TTL that must elapse before proactive background refresh triggers (<c>1..99</c>, default <c>75</c>).</summary>
@@ -999,6 +1003,9 @@
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsCacheOptions.StatsIntervalSeconds">
             <summary>Cadence in seconds at which unconditional cache summary stats are logged (default <c>60</c>s = 1 minute).</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsCacheOptions.MinRecordTtlSeconds">
+            <summary>Minimum TTL floor in seconds assumed for all cached and returned records, bounded by applicable max TTL ceilings (default <c>300</c>s = 5 minutes).</summary>
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsCacheOptions.MaxPositiveTtlSeconds">
             <summary>Maximum positive RR TTL accepted into the cache (seconds).</summary>
@@ -2296,13 +2303,14 @@
             </para>
             </remarks>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsCacheScrubberService.#ctor(InfinityOfficialNetwork.Utilities.DnsServer.Caching.IDnsRecordCache,InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.IDnssecValidator,InfinityOfficialNetwork.Utilities.DnsServer.Resolution.IDnsRecursiveResolver,Microsoft.Extensions.Options.IOptions{InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsServerOptions},Microsoft.Extensions.Logging.ILogger{InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsCacheScrubberService})">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsCacheScrubberService.#ctor(InfinityOfficialNetwork.Utilities.DnsServer.Caching.IDnsRecordCache,InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.IDnssecValidator,InfinityOfficialNetwork.Utilities.DnsServer.Resolution.IDnsRecursiveResolver,InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager,Microsoft.Extensions.Options.IOptions{InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsServerOptions},Microsoft.Extensions.Logging.ILogger{InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsCacheScrubberService})">
             <summary>
-            Initializes a new <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsCacheScrubberService"/> bound to cache, validator, resolver, options, and logger services.
+            Initializes a new <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsCacheScrubberService"/> bound to cache, validator, resolver, upstream health manager, options, and logger services.
             </summary>
             <param name="cache">Thread-safe record cache supplying scrub, scrape channel, priority target, and statistics APIs.</param>
             <param name="dnssecValidator">DNSSEC validator whose expired zone trust states are swept alongside the record cache.</param>
-            <param name="resolver">Resolver executing non-ticker background priority refreshes and domain scrapes over TCP-only upstream transport.</param>
+            <param name="resolver">Resolver executing non-ticker background priority refreshes and domain scrapes over upstream transport.</param>
+            <param name="healthManager">Shared upstream server health manager signaling active live client query traffic for background scrape pacing.</param>
             <param name="options">Configured server options governing scrubber cadence, lead time, and stats interval.</param>
             <param name="logger">Structured logger for emitting scrubber, scrape, and 1-minute cache statistics logs.</param>
         </member>
@@ -4613,9 +4621,9 @@
             <param name="args">Command-line arguments passed to the executable.</param>
             <returns>Process exit code (<c>0</c> for normal shutdown, <c>1</c> on configuration or fatal startup error).</returns>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Program.Log_ServerStarting(Microsoft.Extensions.Logging.ILogger,System.String,System.Int32,System.String,System.Int32,InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsResolutionMode,System.String,System.Int32,System.Boolean,System.String,System.Int32,System.Boolean,System.Boolean,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.UInt32,System.Boolean,System.Boolean,System.Int32,System.String,System.String,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.String,System.String,System.String)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Program.Log_ServerStarting(Microsoft.Extensions.Logging.ILogger,System.String,System.Int32,System.String,System.Int32,InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsResolutionMode,System.String,System.Int32,System.Boolean,System.String,System.Int32,System.Boolean,System.Boolean,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.UInt32,System.Int32,System.UInt32,System.Boolean,System.Boolean,System.Int32,System.String,System.String,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.String,System.String,System.String)">
             <summary>
-            <para><b>Message:</b> Starting DnsServer on UDP {UdpBindHost}:{UdpPort} and TCP {TcpBindHost}:{TcpPort} (ResolutionMode={ResolutionMode}, Upstream={Upstream}, RoutingRules={RoutingRules}, EnableIPv6={EnableIPv6}, UpstreamTransport={UpstreamTransport}, MaxRetries={MaxRetries}, Dnssec={DnssecValidation}, MaximizeNamespace={MaximizeNamespace}, PriorityThreshold={PriorityThreshold}, PriorityRefetch={PriorityRefetchPct}%/{PriorityRefetchLead}s, ScrapeRpmPerUpstream={ScrapeRpm}, ScrubberInterval={ScrubberInterval}s, CacheStatsInterval={CacheStatsInterval}s, MaxCacheEntries={MaxCacheEntries}, FallbackNegTtl={FallbackNegTtl}s, KeepAliveDso={DsoKeepAlive}, DummyKeepAlive={DummyKeepAlive}/{DummyIntervalMs}ms [{DummyQName} {DummyQType}], Verbose={Verbose}, RequestLogging={RequestLogging}, MinimalResponses={MinimalResponses}, SpecialUseLocalDomains={SpecialUse}, AllowPrivateNs={AllowPrivate}, AllowLoopbackNs={AllowLoopback}, TestMode={TestMode}, TestTimeout={TestTimeout}, LogFile={LogFile}, BuildMode={BuildMode})</para>
+            <para><b>Message:</b> Starting DnsServer on UDP {UdpBindHost}:{UdpPort} and TCP {TcpBindHost}:{TcpPort} (ResolutionMode={ResolutionMode}, Upstream={Upstream}, RoutingRules={RoutingRules}, EnableIPv6={EnableIPv6}, UpstreamTransport={UpstreamTransport}, MaxRetries={MaxRetries}, Dnssec={DnssecValidation}, MaximizeNamespace={MaximizeNamespace}, PriorityThreshold={PriorityThreshold}, PriorityRefetch={PriorityRefetchPct}%/{PriorityRefetchLead}s, ScrapeRpmPerUpstream={ScrapeRpm}, ScrubberInterval={ScrubberInterval}s, CacheStatsInterval={CacheStatsInterval}s, MinTtl={MinTtl}s, MaxCacheEntries={MaxCacheEntries}, FallbackNegTtl={FallbackNegTtl}s, KeepAliveDso={DsoKeepAlive}, DummyKeepAlive={DummyKeepAlive}/{DummyIntervalMs}ms [{DummyQName} {DummyQType}], Verbose={Verbose}, RequestLogging={RequestLogging}, MinimalResponses={MinimalResponses}, SpecialUseLocalDomains={SpecialUse}, AllowPrivateNs={AllowPrivate}, AllowLoopbackNs={AllowLoopback}, TestMode={TestMode}, TestTimeout={TestTimeout}, LogFile={LogFile}, BuildMode={BuildMode})</para>
             <para><b>Level:</b> Information</para>
             </summary>
         </member>
@@ -5306,8 +5314,9 @@
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.ScrapeDomainAllTypesAsync(System.String,System.UInt16,System.Boolean,System.Threading.CancellationToken)">
             <summary>
             Enumerates zone RR types for a priority domain (via configured seed list plus NSEC type-bitmap discovery),
-            queries each uncached RR type individually subject to per-upstream scrape RPM throttling without recursing to
-            subdomains or chasing aliases, and returns an explicit <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsScrapeOutcome"/> for retry/deferral tracking.
+            queries core delegation-warming types sequentially before querying secondary uncached RR types with bounded concurrency,
+            yields/preempts cleanly when live client traffic arrives for the domain, and returns an explicit
+            <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsScrapeOutcome"/> for retry/deferral tracking.
             </summary>
             <param name="domainName">Target priority domain name to enumerate and scrape.</param>
             <param name="qclass">16-bit DNS class code.</param>
@@ -6029,6 +6038,28 @@
             </summary>
             <returns>Immutable snapshot ordered by total request count descending, then endpoint string.</returns>
         </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.HasActiveClientTraffic">
+            <summary>
+            Gets whether one or more live client recursive/forwarding queries are currently executing,
+            allowing background domain scraping to yield priority immediately.
+            </summary>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.IsClientQueryingDomain(System.String)">
+            <summary>
+            Determines whether a live client query is actively resolving <paramref name="normalizedDomain"/>,
+            allowing background scraping for that domain to step aside cleanly.
+            </summary>
+            <param name="normalizedDomain">Normalized FQDN to check.</param>
+            <returns><see langword="true"/> if at least one live client query is resolving <paramref name="normalizedDomain"/>.</returns>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.EnterClientActivityScope(System.String)">
+            <summary>
+            Registers an active live-client resolution scope for <paramref name="normalizedDomain"/> so background
+            scrapes can prioritize and avoid contending with incoming client queries.
+            </summary>
+            <param name="normalizedDomain">Normalized client query domain name.</param>
+            <returns>Single-shot <see cref="T:System.IDisposable"/> scope releasing client demand registration on exit.</returns>
+        </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.GetActiveBackoffCount">
             <summary>
             Returns the number of tracked upstream endpoints currently inside an active exponential backoff window.
@@ -6111,13 +6142,15 @@
             <param name="endPoint">Responding upstream endpoint.</param>
             <param name="rttMs">Observed round-trip latency in milliseconds.</param>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.RecordEndpointFailure(System.Net.IPEndPoint,System.String)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.RecordEndpointFailure(System.Net.IPEndPoint,System.String,System.Boolean)">
             <summary>
             Records an upstream query or response-validation failure (<c>SERVFAIL</c>, <c>REFUSED</c>, timeout, drop, etc.),
-            advancing exponential health backoff with jitter and penalizing RTT ranking.
+            advancing exponential health backoff with jitter and penalizing RTT ranking for live queries while isolating
+            background scrapes from poisoning client endpoint selection.
             </summary>
             <param name="endPoint">Failing upstream endpoint.</param>
             <param name="reason">Concise failure summary.</param>
+            <param name="isScrapeRequest">When <see langword="true"/>, increments failure stats without imposing client backoff or RTT penalties.</param>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.RankCandidates(System.Collections.Generic.IReadOnlyList{System.Net.IPEndPoint},System.Boolean)">
             <summary>
@@ -6164,6 +6197,12 @@
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.Log_EndpointBackedOff(System.Net.IPEndPoint,System.Int32,System.Int64,System.String)">
             <summary>
             <para><b>Message:</b> Upstream {EndPoint} backed off after {Failures} consecutive failures (BackoffMs={BackoffMs}ms): {Reason}</para>
+            <para><b>Level:</b> Debug</para>
+            </summary>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.Log_EndpointScrapeFailureIsolated(System.Net.IPEndPoint,System.String)">
+            <summary>
+            <para><b>Message:</b> Background scrape query to {EndPoint} failed (client health backoff isolated): {Reason}</para>
             <para><b>Level:</b> Debug</para>
             </summary>
         </member>

@@ -267,6 +267,9 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         if (cache.StatsIntervalSeconds is < 1 or > 2_592_000)
             failures.Add("Cache.StatsIntervalSeconds must be between 1 and 2592000 (30 days).");
 
+        if (cache.MinRecordTtlSeconds > 2_592_000)
+            failures.Add("Cache.MinRecordTtlSeconds must be <= 2592000 (30 days).");
+
         // Validate conditional forward domain and reverse CIDR/ARPA routing rules.
         if (routing.Rules is not null)
         {

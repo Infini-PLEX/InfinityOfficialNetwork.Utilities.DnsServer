@@ -32,6 +32,9 @@ internal sealed partial class UpstreamServerHealthManager
     private readonly DnsServerOptions _options;
     private readonly ILogger<UpstreamServerHealthManager> _logger;
     private readonly ConcurrentDictionary<IPEndPoint, EndpointHealthEntry> _endpoints = new();
+    private readonly object _clientActivityLock = new();
+    private readonly Dictionary<string, int> _activeClientDomains = new(StringComparer.Ordinal);
+    private int _activeClientQueries;
 
     /// <summary>
     /// Initializes a new <see cref="UpstreamServerHealthManager"/> instance.
@@ -56,6 +59,72 @@ internal sealed partial class UpstreamServerHealthManager
             .OrderByDescending(s => s.TotalRequests)
             .ThenBy(s => s.EndPoint.ToString(), StringComparer.Ordinal)
             .ToList();
+
+    /// <summary>
+    /// Gets whether one or more live client recursive/forwarding queries are currently executing,
+    /// allowing background domain scraping to yield priority immediately.
+    /// </summary>
+    public bool HasActiveClientTraffic => Volatile.Read(ref _activeClientQueries) > 0;
+
+    /// <summary>
+    /// Determines whether a live client query is actively resolving <paramref name="normalizedDomain"/>,
+    /// allowing background scraping for that domain to step aside cleanly.
+    /// </summary>
+    /// <param name="normalizedDomain">Normalized FQDN to check.</param>
+    /// <returns><see langword="true"/> if at least one live client query is resolving <paramref name="normalizedDomain"/>.</returns>
+    public bool IsClientQueryingDomain(string normalizedDomain)
+    {
+        if (string.IsNullOrEmpty(normalizedDomain) || Volatile.Read(ref _activeClientQueries) == 0)
+        {
+            return false;
+        }
+
+        lock (_clientActivityLock)
+        {
+            return _activeClientDomains.TryGetValue(normalizedDomain, out int count) && count > 0;
+        }
+    }
+
+    /// <summary>
+    /// Registers an active live-client resolution scope for <paramref name="normalizedDomain"/> so background
+    /// scrapes can prioritize and avoid contending with incoming client queries.
+    /// </summary>
+    /// <param name="normalizedDomain">Normalized client query domain name.</param>
+    /// <returns>Single-shot <see cref="IDisposable"/> scope releasing client demand registration on exit.</returns>
+    public IDisposable EnterClientActivityScope(string normalizedDomain)
+    {
+        string key = string.IsNullOrEmpty(normalizedDomain) ? "." : normalizedDomain;
+        lock (_clientActivityLock)
+        {
+            _activeClientQueries++;
+            _activeClientDomains[key] = _activeClientDomains.TryGetValue(key, out int existing) ? existing + 1 : 1;
+        }
+
+        return new ClientActivityScope(this, key);
+    }
+
+    private void ExitClientActivityScope(string normalizedDomain)
+    {
+        lock (_clientActivityLock)
+        {
+            if (_activeClientQueries > 0)
+            {
+                _activeClientQueries--;
+            }
+
+            if (_activeClientDomains.TryGetValue(normalizedDomain, out int existing))
+            {
+                if (existing <= 1)
+                {
+                    _activeClientDomains.Remove(normalizedDomain);
+                }
+                else
+                {
+                    _activeClientDomains[normalizedDomain] = existing - 1;
+                }
+            }
+        }
+    }
 
     /// <summary>
     /// Returns the number of tracked upstream endpoints currently inside an active exponential backoff window.
@@ -412,14 +481,22 @@ internal sealed partial class UpstreamServerHealthManager
 
     /// <summary>
     /// Records an upstream query or response-validation failure (<c>SERVFAIL</c>, <c>REFUSED</c>, timeout, drop, etc.),
-    /// advancing exponential health backoff with jitter and penalizing RTT ranking.
+    /// advancing exponential health backoff with jitter and penalizing RTT ranking for live queries while isolating
+    /// background scrapes from poisoning client endpoint selection.
     /// </summary>
     /// <param name="endPoint">Failing upstream endpoint.</param>
     /// <param name="reason">Concise failure summary.</param>
-    public void RecordEndpointFailure(IPEndPoint endPoint, string reason)
+    /// <param name="isScrapeRequest">When <see langword="true"/>, increments failure stats without imposing client backoff or RTT penalties.</param>
+    public void RecordEndpointFailure(IPEndPoint endPoint, string reason, bool isScrapeRequest = false)
     {
         EndpointHealthEntry entry = GetOrCreateEntry(endPoint);
         entry.Stats.IncrementFailure();
+
+        if (isScrapeRequest)
+        {
+            Log_EndpointScrapeFailureIsolated(endPoint, reason);
+            return;
+        }
 
         long now = Environment.TickCount64;
         long baseMs = Math.Max(100L, ToClampedMilliseconds(_options.Upstream.Retry.BaseBackoffDuration));
@@ -633,11 +710,38 @@ internal sealed partial class UpstreamServerHealthManager
         }
     }
 
+    private sealed class ClientActivityScope : IDisposable
+    {
+        private readonly UpstreamServerHealthManager _owner;
+        private readonly string _domain;
+        private int _disposed;
+
+        public ClientActivityScope(UpstreamServerHealthManager owner, string domain)
+        {
+            _owner = owner;
+            _domain = domain;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _owner.ExitClientActivityScope(_domain);
+            }
+        }
+    }
+
     /// <summary>Logs exponential backoff activation for a failing upstream endpoint.</summary>
     [LoggerMessage(
         Level = LogLevel.Debug,
         Message = "Upstream {EndPoint} backed off after {Failures} consecutive failures (BackoffMs={BackoffMs}ms): {Reason}")]
     private partial void Log_EndpointBackedOff(IPEndPoint endPoint, int failures, long backoffMs, string reason);
+
+    /// <summary>Logs isolated background scrape failure without penalizing client server backoff.</summary>
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Background scrape query to {EndPoint} failed (client health backoff isolated): {Reason}")]
+    private partial void Log_EndpointScrapeFailureIsolated(IPEndPoint endPoint, string reason);
 
     /// <summary>Logs temporary TCP ban activation after consecutive short-lived TCP establishment failures.</summary>
     [LoggerMessage(

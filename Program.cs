@@ -195,6 +195,7 @@ internal static partial class Program
                 opts.Cache.MaxScrapeRequestsPerUpstreamPerMinute,
                 opts.Cache.ScrubberIntervalSeconds,
                 opts.Cache.StatsIntervalSeconds,
+                opts.Cache.MinRecordTtlSeconds,
                 opts.Cache.MaxRecordCacheEntries,
                 opts.Cache.FallbackNegativeTtlSeconds,
                 opts.Upstream.KeepAlive.EnableDsoProbe,
@@ -252,7 +253,7 @@ internal static partial class Program
                   "(ResolutionMode={ResolutionMode}, Upstream={Upstream}, RoutingRules={RoutingRules}, EnableIPv6={EnableIPv6}, UpstreamTransport={UpstreamTransport}, " +
                   "MaxRetries={MaxRetries}, Dnssec={DnssecValidation}, MaximizeNamespace={MaximizeNamespace}, " +
                   "PriorityThreshold={PriorityThreshold}, PriorityRefetch={PriorityRefetchPct}%/{PriorityRefetchLead}s, ScrapeRpmPerUpstream={ScrapeRpm}, ScrubberInterval={ScrubberInterval}s, CacheStatsInterval={CacheStatsInterval}s, " +
-                  "MaxCacheEntries={MaxCacheEntries}, FallbackNegTtl={FallbackNegTtl}s, KeepAliveDso={DsoKeepAlive}, " +
+                  "MinTtl={MinTtl}s, MaxCacheEntries={MaxCacheEntries}, FallbackNegTtl={FallbackNegTtl}s, KeepAliveDso={DsoKeepAlive}, " +
                   "DummyKeepAlive={DummyKeepAlive}/{DummyIntervalMs}ms [{DummyQName} {DummyQType}], " +
                   "Verbose={Verbose}, RequestLogging={RequestLogging}, MinimalResponses={MinimalResponses}, " +
                   "SpecialUseLocalDomains={SpecialUse}, AllowPrivateNs={AllowPrivate}, AllowLoopbackNs={AllowLoopback}, " +
@@ -277,6 +278,7 @@ internal static partial class Program
         int scrapeRpm,
         int scrubberInterval,
         int cacheStatsInterval,
+        uint minTtl,
         int maxCacheEntries,
         uint fallbackNegTtl,
         bool dsoKeepAlive,

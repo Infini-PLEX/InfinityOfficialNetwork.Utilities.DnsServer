@@ -42,8 +42,9 @@ internal interface IDnsRecordCache
     bool TryGetNxDomain(string qname, ushort qclass, bool dnssecOk, out CachedRecordResult? result);
 
     /// <summary>
-    /// Stores a positive RRSet in the cache using the minimum RR TTL capped by configured <c>Cache.MaxPositiveTtlSeconds</c>,
-    /// refusing overwrites when a live higher-credibility entry already exists or when <paramref name="dnssecStatus"/> is <see cref="DnssecStatus.Bogus"/>.
+    /// Stores a positive RRSet in the cache using the minimum RR TTL clamped by <c>Cache.MinRecordTtlSeconds</c>
+    /// and <c>Cache.MaxPositiveTtlSeconds</c>, refusing overwrites when a live higher-credibility entry already exists
+    /// or when <paramref name="dnssecStatus"/> is <see cref="DnssecStatus.Bogus"/>.
     /// </summary>
     /// <param name="qname">Owner domain name of the stored RRSet.</param>
     /// <param name="qtype">16-bit RR type of the cached set.</param>
@@ -66,8 +67,9 @@ internal interface IDnsRecordCache
         DnssecStatus dnssecStatus = DnssecStatus.Indeterminate);
 
     /// <summary>
-    /// Stores an RFC 2308 negative response (NXDOMAIN or NODATA) bounded by <c>min(SOA.TTL, SOA.Minimum, Cache.MaxNegativeTtlSeconds)</c>,
-    /// optionally falling back to <c>Cache.FallbackNegativeTtlSeconds</c> for SOA-less non-referral authoritative/forwarder negative replies,
+    /// Stores an RFC 2308 negative response (NXDOMAIN or NODATA) bounded by <c>Cache.MinRecordTtlSeconds</c> and
+    /// <c>Cache.MaxNegativeTtlSeconds</c> around <c>min(SOA.TTL, SOA.Minimum)</c>, optionally using
+    /// <c>Cache.FallbackNegativeTtlSeconds</c> for SOA-less non-referral authoritative/forwarder negative replies,
     /// refusing storage when <paramref name="dnssecStatus"/> is <see cref="DnssecStatus.Bogus"/>.
     /// </summary>
     /// <param name="qname">Queried domain name.</param>
@@ -97,7 +99,8 @@ internal interface IDnsRecordCache
     bool TryGetDelegation(string zoneCut, out List<NsTarget>? servers);
 
     /// <summary>
-    /// Caches delegated nameservers for <paramref name="zoneCut"/> using the minimum NS TTL capped by configuration.
+    /// Caches delegated nameservers for <paramref name="zoneCut"/> using the minimum NS TTL clamped between
+    /// <c>Cache.MinRecordTtlSeconds</c> and <c>Cache.MaxPositiveTtlSeconds</c>.
     /// </summary>
     /// <param name="zoneCut">Delegated zone cut name.</param>
     /// <param name="servers">Non-empty list of <see cref="NsTarget"/> entries.</param>
@@ -106,7 +109,7 @@ internal interface IDnsRecordCache
     /// <summary>
     /// Increments the lifetime request ticker for <paramref name="domainName"/> on an incoming client request,
     /// records the observed query signature, and promotes the domain onto the Priority Domain List once the lifetime
-    /// count strictly exceeds <c>Cache.PriorityDomainRequestThreshold</c>.
+    /// count meets or exceeds <c>Cache.PriorityDomainRequestThreshold</c>.
     /// </summary>
     /// <param name="domainName">Requested domain name.</param>
     /// <param name="qtype">16-bit RR type requested by the client.</param>

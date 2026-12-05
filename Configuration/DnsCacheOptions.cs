@@ -48,7 +48,7 @@ internal sealed class DnsCacheOptions
     /// <summary>Delay applied before re-queuing a priority domain after <see cref="MaxConsecutiveScrapeFailures"/> consecutive scrape failures (default 10 minutes).</summary>
     public TimeSpan ScrapeFailureDeferralDuration { get; set; } = TimeSpan.FromMinutes(10);
 
-    /// <summary>Lifetime request count threshold above which a requested domain enters the Priority Domain List and triggers background scraping.</summary>
+    /// <summary>Lifetime request count threshold at or above which a requested domain enters the Priority Domain List (<c>1</c> promotes on first request) and triggers background scraping.</summary>
     public int PriorityDomainRequestThreshold { get; set; } = 10;
 
     /// <summary>Percentage of a priority record's TTL that must elapse before proactive background refresh triggers (<c>1..99</c>, default <c>75</c>).</summary>
@@ -62,6 +62,9 @@ internal sealed class DnsCacheOptions
 
     /// <summary>Cadence in seconds at which unconditional cache summary stats are logged (default <c>60</c>s = 1 minute).</summary>
     public int StatsIntervalSeconds { get; set; } = 60;
+
+    /// <summary>Minimum TTL floor in seconds assumed for all cached and returned records, bounded by applicable max TTL ceilings (default <c>300</c>s = 5 minutes).</summary>
+    public uint MinRecordTtlSeconds { get; set; } = 300;
 
     /// <summary>Maximum positive RR TTL accepted into the cache (seconds).</summary>
     public uint MaxPositiveTtlSeconds { get; set; } = 86400;

@@ -339,6 +339,9 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         bool effectiveDnssecOk = _options.Dnssec.Enabled;
         bool effectiveClientDnssecOk = _options.Dnssec.Enabled && dnssecOk;
 
+        // Register active client demand so background scrapes immediately bypass/preempt for this request.
+        using IDisposable clientActivityScope = _healthManager.EnterClientActivityScope(normalized);
+
         // Track every client-requested domain; priority threshold promotion automatically triggers background channel scraping.
         _cache.RecordDomainRequest(normalized, spec.QType, spec.QClass, effectiveDnssecOk);
 
@@ -437,9 +440,17 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 message = EnrichMessageWithNamespaceRecords(normalized, spec, message, clientDnssecOk: effectiveClientDnssecOk);
             }
 
+            bool fromCache = metrics.NetworkQueries == 0 && metrics.CacheHits > 0 && !metrics.AnyCoalesced;
+            if (!fromCache &&
+                message.DnssecStatus != DnssecStatus.Bogus &&
+                message.EffectiveResponseCode is 0 or 3)
+            {
+                message = ApplyMinimumRecordTtl(message);
+            }
+
             return new RecursiveResolutionResult(
                 message,
-                FromCache: metrics.NetworkQueries == 0 && metrics.CacheHits > 0 && !metrics.AnyCoalesced,
+                FromCache: fromCache,
                 Coalesced: metrics.AnyCoalesced && metrics.NetworkQueries == 0,
                 metrics.LastResponder,
                 metrics.NetworkQueries,
@@ -500,7 +511,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budgetCts.CancelAfter(_options.Resolution.PerClientQueryBudget);
 
-        bool effectiveDnssecOk = _options.Dnssec.Enabled;
+        bool effectiveDnssecOk = _options.Dnssec.Enabled && dnssecOk;
         var activeNs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         try
@@ -518,8 +529,34 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 checkingDisabled: false,
                 skipDnssecValidation: false,
                 skipCacheStore: false,
-                harvestSupplementary: false,
+                harvestSupplementary: true,
                 isScrapeRequest: false);
+
+            // Chase returned CNAME/DNAME aliases cleanly if the terminal requested RRSet was not included inline.
+            if (!refreshed.IsFailure &&
+                refreshed.Message.EffectiveResponseCode == 0 &&
+                refreshed.Message.DnssecStatus != DnssecStatus.Bogus &&
+                qtype is not (5 or 43 or 46 or 47 or 48 or 50 or 255) &&
+                !refreshed.Message.Answers.Any(r =>
+                    DnsNameUtil.NormalizeFqdn(r.Name) == normalized &&
+                    r.Type == qtype))
+            {
+                string terminalAlias = ResolveTerminalAliasTarget(normalized, refreshed.Message.Answers);
+                if (!string.Equals(terminalAlias, normalized, StringComparison.Ordinal))
+                {
+                    await ResolveWithChasingAsync(
+                        new DnsQuerySpec(terminalAlias, qtype, qclass),
+                        nsDepth: 0,
+                        useEdns: true,
+                        effectiveDnssecOk: effectiveDnssecOk,
+                        clientDnssecOk: effectiveDnssecOk,
+                        checkingDisabled: false,
+                        _options.Upstream.QueryTimeout,
+                        activeNs,
+                        new ResolutionMetrics(),
+                        budgetCts.Token);
+                }
+            }
 
             Log_PriorityRefreshCompleted(
                 normalized,
@@ -538,8 +575,9 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
     /// <summary>
     /// Enumerates zone RR types for a priority domain (via configured seed list plus NSEC type-bitmap discovery),
-    /// queries each uncached RR type individually subject to per-upstream scrape RPM throttling without recursing to
-    /// subdomains or chasing aliases, and returns an explicit <see cref="DnsScrapeOutcome"/> for retry/deferral tracking.
+    /// queries core delegation-warming types sequentially before querying secondary uncached RR types with bounded concurrency,
+    /// yields/preempts cleanly when live client traffic arrives for the domain, and returns an explicit
+    /// <see cref="DnsScrapeOutcome"/> for retry/deferral tracking.
     /// </summary>
     /// <param name="domainName">Target priority domain name to enumerate and scrape.</param>
     /// <param name="qclass">16-bit DNS class code.</param>
@@ -564,7 +602,12 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             return DnsScrapeOutcome.Skipped;
         }
 
-        bool effectiveDnssecOk = _options.Dnssec.Enabled;
+        if (_healthManager.IsClientQueryingDomain(normalized))
+        {
+            return DnsScrapeOutcome.Skipped;
+        }
+
+        bool effectiveDnssecOk = _options.Dnssec.Enabled && dnssecOk;
 
         if (_cache.TryGetNxDomain(normalized, qclass, effectiveDnssecOk, out _))
         {
@@ -642,8 +685,104 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         int observedNxDomain = 0;
         int consecutiveUpstreamFailures = 0;
 
+        // Warm core primary RR types sequentially first (A, optional AAAA, NS) so zone delegations & DNSSEC keys cache cleanly
+        // before any NSEC probe or secondary RR fan-out runs.
+        var primaryCandidates = new List<ushort>(3);
+        if (scheduledTypes.Contains(1)) primaryCandidates.Add(1);
+        if (_options.EnableIPv6 && scheduledTypes.Contains(28)) primaryCandidates.Add(28);
+        if (scheduledTypes.Contains(2)) primaryCandidates.Add(2);
+
+        foreach (ushort primaryType in primaryCandidates)
+        {
+            if (_healthManager.IsClientQueryingDomain(normalized) || scrapeCts.IsCancellationRequested)
+            {
+                return Volatile.Read(ref succeededTypes) > 0 ? DnsScrapeOutcome.Success : DnsScrapeOutcome.Skipped;
+            }
+
+            if (_cache.TryGetEntry(normalized, primaryType, qclass, effectiveDnssecOk, out CachedRecordResult? cachedPrimary))
+            {
+                if (cachedPrimary!.Kind == CachedResultKind.NxDomain)
+                {
+                    Log_DomainScrapeNxDomainStop(normalized);
+                    return DnsScrapeOutcome.NxDomain;
+                }
+                continue;
+            }
+
+            if (_healthManager.HasActiveClientTraffic)
+            {
+                _ = await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(50), scrapeCts.Token);
+                if (_healthManager.IsClientQueryingDomain(normalized) || scrapeCts.IsCancellationRequested)
+                {
+                    return Volatile.Read(ref succeededTypes) > 0 ? DnsScrapeOutcome.Success : DnsScrapeOutcome.Skipped;
+                }
+            }
+
+            Interlocked.Increment(ref attemptedTypes);
+            SingleFlightResult primaryStep = await ExecuteModeLookupAsync(
+                normalized,
+                primaryType,
+                qclass,
+                nsDepth: 0,
+                useEdns: true,
+                dnssecOk: effectiveDnssecOk,
+                _options.Upstream.QueryTimeout,
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                scrapeCts.Token,
+                checkingDisabled: false,
+                skipDnssecValidation: false,
+                skipCacheStore: false,
+                harvestSupplementary: false,
+                isScrapeRequest: true);
+
+            Interlocked.Add(ref totalQueries, primaryStep.NetworkQueries);
+
+            if (cancellationToken.IsCancellationRequested || _healthManager.IsClientQueryingDomain(normalized))
+            {
+                return Volatile.Read(ref succeededTypes) > 0 ? DnsScrapeOutcome.Success : DnsScrapeOutcome.Skipped;
+            }
+
+            if (scrapeCts.IsCancellationRequested)
+            {
+                long abortMs = Math.Max(0L, Environment.TickCount64 - startTicks);
+                Log_DomainScrapeCompleted(normalized, Volatile.Read(ref succeededTypes), totalQueries, abortMs);
+                return Volatile.Read(ref succeededTypes) > 0 ? DnsScrapeOutcome.Success : DnsScrapeOutcome.Failed;
+            }
+
+            if (primaryStep.IsFailure)
+            {
+                Log_DomainScrapeTypeFailed(normalized, DnsTypes.FormatRecordType(primaryType), "UpstreamFailure", primaryStep.ErrorReason ?? "failed");
+                int fails = Interlocked.Increment(ref consecutiveUpstreamFailures);
+                if (fails >= 3 && Volatile.Read(ref succeededTypes) == 0)
+                {
+                    Log_DomainScrapeAbortedDueToUnreachableServers(normalized, fails);
+                    long abortMs = Math.Max(0L, Environment.TickCount64 - startTicks);
+                    Log_DomainScrapeCompleted(normalized, 0, totalQueries, abortMs);
+                    return DnsScrapeOutcome.Failed;
+                }
+                continue;
+            }
+
+            Interlocked.Increment(ref succeededTypes);
+            Interlocked.Exchange(ref consecutiveUpstreamFailures, 0);
+
+            if (primaryStep.Message.EffectiveResponseCode == 3 &&
+                primaryStep.Message.Answers.Count == 0 &&
+                primaryStep.Message.DnssecStatus != DnssecStatus.Bogus)
+            {
+                Log_DomainScrapeNxDomainStop(normalized);
+                long nxElapsed = Math.Max(0L, Environment.TickCount64 - startTicks);
+                Log_DomainScrapeCompleted(normalized, Volatile.Read(ref succeededTypes), totalQueries, nxElapsed);
+                return DnsScrapeOutcome.NxDomain;
+            }
+        }
+
         // Phase 1: Probe NSEC (47) when DNSSEC-OK is active and uncached to enumerate the domain's authoritative RRset bitmap.
-        if (effectiveDnssecOk && !_cache.TryGetEntry(normalized, 47, qclass, dnssecOk: true, out _))
+        // Do not advance consecutiveUpstreamFailures if NSEC is rejected (e.g., NSEC3/unsigned authoritative zones).
+        if (effectiveDnssecOk &&
+            !_cache.TryGetEntry(normalized, 47, qclass, dnssecOk: true, out _) &&
+            !scrapeCts.IsCancellationRequested &&
+            !_healthManager.IsClientQueryingDomain(normalized))
         {
             Interlocked.Increment(ref attemptedTypes);
 
@@ -665,7 +804,12 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
             Interlocked.Add(ref totalQueries, nsecProbe.NetworkQueries);
 
-            if (cancellationToken.IsCancellationRequested || scrapeCts.IsCancellationRequested)
+            if (cancellationToken.IsCancellationRequested || _healthManager.IsClientQueryingDomain(normalized))
+            {
+                return Volatile.Read(ref succeededTypes) > 0 ? DnsScrapeOutcome.Success : DnsScrapeOutcome.Skipped;
+            }
+
+            if (scrapeCts.IsCancellationRequested)
             {
                 long abortMs = Math.Max(0L, Environment.TickCount64 - startTicks);
                 Log_DomainScrapeCompleted(normalized, Volatile.Read(ref succeededTypes), totalQueries, abortMs);
@@ -674,12 +818,12 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
             if (nsecProbe.IsFailure)
             {
-                Interlocked.Increment(ref consecutiveUpstreamFailures);
                 Log_DomainScrapeTypeFailed(normalized, "NSEC", "UpstreamFailure", nsecProbe.ErrorReason ?? "failed");
             }
             else
             {
                 Interlocked.Increment(ref succeededTypes);
+                Interlocked.Exchange(ref consecutiveUpstreamFailures, 0);
 
                 if (nsecProbe.Message.EffectiveResponseCode == 3 &&
                     nsecProbe.Message.Answers.Count == 0 &&
@@ -687,7 +831,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 {
                     Log_DomainScrapeNxDomainStop(normalized);
                     long nxElapsed = Math.Max(0L, Environment.TickCount64 - startTicks);
-                    Log_DomainScrapeCompleted(normalized, 1, totalQueries, nxElapsed);
+                    Log_DomainScrapeCompleted(normalized, Volatile.Read(ref succeededTypes), totalQueries, nxElapsed);
                     return DnsScrapeOutcome.NxDomain;
                 }
 
@@ -717,7 +861,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             }
         }
 
-        // Filter out RR types already present in cache or short-circuit if NXDOMAIN was cached during NSEC probe.
+        // Filter out RR types already present in cache or short-circuit if NXDOMAIN was cached.
         var typesToScrape = new List<ushort>(scheduledTypes.Count);
         foreach (ushort rrType in scheduledTypes)
         {
@@ -741,8 +885,8 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
         Log_DomainScrapeStarting(typesToScrape.Count, normalized, timeoutMs);
 
-        // Phase 2: Query every uncached RR type individually via 4 bounded workers without throwing cancellation exceptions.
-        int workerCount = Math.Min(4, typesToScrape.Count);
+        // Phase 2: Query remaining uncached RR types via 2 bounded workers while yielding to active client traffic.
+        int workerCount = Math.Min(2, typesToScrape.Count);
         int nextIndex = -1;
         var workerTasks = new Task[workerCount];
 
@@ -750,7 +894,9 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         {
             workerTasks[w] = Task.Run(async () =>
             {
-                while (!scrapeCts.IsCancellationRequested && Volatile.Read(ref observedNxDomain) == 0)
+                while (!scrapeCts.IsCancellationRequested &&
+                       Volatile.Read(ref observedNxDomain) == 0 &&
+                       !_healthManager.IsClientQueryingDomain(normalized))
                 {
                     int index = Interlocked.Increment(ref nextIndex);
                     if (index >= typesToScrape.Count)
@@ -762,6 +908,15 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                     if (_cache.TryGetEntry(normalized, hType, qclass, effectiveDnssecOk, out _))
                     {
                         continue;
+                    }
+
+                    if (_healthManager.HasActiveClientTraffic)
+                    {
+                        _ = await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(50), scrapeCts.Token);
+                        if (scrapeCts.IsCancellationRequested || _healthManager.IsClientQueryingDomain(normalized))
+                        {
+                            break;
+                        }
                     }
 
                     Interlocked.Increment(ref attemptedTypes);
@@ -784,7 +939,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
                     Interlocked.Add(ref totalQueries, step.NetworkQueries);
 
-                    if (scrapeCts.IsCancellationRequested)
+                    if (scrapeCts.IsCancellationRequested || _healthManager.IsClientQueryingDomain(normalized))
                     {
                         break;
                     }
@@ -793,7 +948,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                     {
                         Log_DomainScrapeTypeFailed(normalized, DnsTypes.FormatRecordType(hType), "UpstreamFailure", step.ErrorReason ?? "failed");
                         int fails = Interlocked.Increment(ref consecutiveUpstreamFailures);
-                        if (fails >= 2 && Volatile.Read(ref succeededTypes) == 0)
+                        if (fails >= 4 && Volatile.Read(ref succeededTypes) == 0)
                         {
                             Log_DomainScrapeAbortedDueToUnreachableServers(normalized, fails);
                             try { scrapeCts.Cancel(); } catch (ObjectDisposedException) { }
@@ -802,6 +957,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                     }
 
                     Interlocked.Increment(ref succeededTypes);
+                    Interlocked.Exchange(ref consecutiveUpstreamFailures, 0);
 
                     // Short-circuit remaining RR types if domain-wide NXDOMAIN is observed without CNAME/DNAME answers.
                     if (step.Message.EffectiveResponseCode == 3 &&
@@ -836,7 +992,73 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             return DnsScrapeOutcome.Success;
         }
 
+        if (_healthManager.IsClientQueryingDomain(normalized))
+        {
+            return DnsScrapeOutcome.Skipped;
+        }
+
         return finalAttempted > 0 ? DnsScrapeOutcome.Failed : DnsScrapeOutcome.Skipped;
+    }
+
+    private DnsMessage ApplyMinimumRecordTtl(DnsMessage message)
+    {
+        uint maxPos = _options.Cache.MaxPositiveTtlSeconds;
+        uint maxNeg = _options.Cache.MaxNegativeTtlSeconds;
+        uint posFloor = maxPos == 0 ? 0u : Math.Min(_options.Cache.MinRecordTtlSeconds, maxPos);
+        uint negFloor = maxNeg == 0 ? 0u : Math.Min(_options.Cache.MinRecordTtlSeconds, maxNeg);
+        bool isNegativeReply = message.EffectiveResponseCode == 3 || message.Answers.Count == 0;
+        uint authFloor = isNegativeReply ? negFloor : posFloor;
+
+        if (posFloor == 0 && authFloor == 0)
+        {
+            return message;
+        }
+
+        static List<DnsResourceRecord> ClampList(IReadOnlyList<DnsResourceRecord> source, uint floor, out bool modified)
+        {
+            modified = false;
+            if (floor == 0 || source.Count == 0)
+            {
+                return source is List<DnsResourceRecord> list ? list : source.ToList();
+            }
+
+            foreach (DnsResourceRecord rr in source)
+            {
+                if (rr.Type != 41 && rr.Ttl < floor)
+                {
+                    modified = true;
+                    break;
+                }
+            }
+
+            if (!modified)
+            {
+                return source is List<DnsResourceRecord> list ? list : source.ToList();
+            }
+
+            var updated = new List<DnsResourceRecord>(source.Count);
+            foreach (DnsResourceRecord rr in source)
+            {
+                updated.Add(rr.Type != 41 && rr.Ttl < floor ? rr with { Ttl = floor } : rr);
+            }
+            return updated;
+        }
+
+        List<DnsResourceRecord> answers = ClampList(message.Answers, posFloor, out bool modAn);
+        List<DnsResourceRecord> authorities = ClampList(message.Authorities, authFloor, out bool modNs);
+        List<DnsResourceRecord> additionals = ClampList(message.Additionals, posFloor, out bool modAr);
+
+        if (!modAn && !modNs && !modAr)
+        {
+            return message;
+        }
+
+        return message with
+        {
+            Answers = answers,
+            Authorities = authorities,
+            Additionals = additionals
+        };
     }
 
     private async Task<DnsMessage> ResolveWithChasingAsync(
@@ -1829,9 +2051,11 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 return BuildFailureStepResult(wireSpec, totalNetworkQueries, null, "Iterative lookup canceled.");
             }
 
-            if (_unreachableZoneCache.TryGetValue(zoneCut, out long unreachableUntil) && Environment.TickCount64 < unreachableUntil)
+            if (isScrapeRequest &&
+                _unreachableZoneCache.TryGetValue(zoneCut, out long unreachableUntil) &&
+                Environment.TickCount64 < unreachableUntil)
             {
-                return BuildFailureStepResult(wireSpec, totalNetworkQueries, null, $"All nameservers for zone '{zoneCut}' recently failed (cached unreachable).");
+                return BuildFailureStepResult(wireSpec, totalNetworkQueries, null, $"All nameservers for zone '{zoneCut}' recently failed (cached unreachable for scrapes).");
             }
 
             (List<IPEndPoint> candidateEndPoints, bool hasUncachedNsNames) = await ResolveZoneEndPointsAsync(
@@ -1903,7 +2127,9 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             {
                 string reason = lastErr ?? "no valid response";
                 Log_AllZoneServersFailed(zoneCut, qname, reason);
-                if (!string.Equals(zoneCut, ".", StringComparison.Ordinal))
+                if (isScrapeRequest &&
+                    !cancellationToken.IsCancellationRequested &&
+                    !string.Equals(zoneCut, ".", StringComparison.Ordinal))
                 {
                     if (_unreachableZoneCache.Count >= 10_000)
                     {

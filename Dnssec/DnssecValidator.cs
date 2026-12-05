@@ -1944,14 +1944,14 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         return false;
     }
 
-    private static uint ClampTrustTtlSeconds(uint ttl, uint maxSeconds)
+    private uint ClampTrustTtlSeconds(uint ttl, uint maxSeconds)
     {
         if (maxSeconds == 0)
         {
             return 0;
         }
 
-        uint floor = Math.Min(60u, maxSeconds);
+        uint floor = Math.Min(_options.Cache.MinRecordTtlSeconds, maxSeconds);
         return Math.Clamp(ttl, floor, maxSeconds);
     }
 
