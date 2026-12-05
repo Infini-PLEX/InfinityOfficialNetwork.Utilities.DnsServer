@@ -138,8 +138,9 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
                         {
                             string summary = string.Join(
                                 "; ",
-                                endpointStats.Select(ep =>
-                                    $"{ep.EndPoint}={ep.SuccessfulRequests}/{ep.TotalRequests} ({ep.SuccessRate:0.#}%) [fail={ep.FailedRequests}]"));
+                                endpointStats.OrderBy(ep => ep.TotalRequests)
+                                             .Take(50)
+                                             .Select(ep => $"{ep.EndPoint}={ep.SuccessfulRequests}/{ep.TotalRequests} ({ep.SuccessRate:0.#}%) [fail={ep.FailedRequests}]"));
                             Log_UpstreamServersStatsSummary(endpointStats.Count, summary);
                         }
                         else

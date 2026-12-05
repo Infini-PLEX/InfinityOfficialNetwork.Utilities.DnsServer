@@ -7109,5 +7109,17 @@
             <param name="cancellationToken">Cancellation token aborting blocked payload reads.</param>
             <returns><see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpFrameReadResult"/> describing completion or exact read failure mode.</returns>
         </member>
+        <member name="M:Microsoft.Extensions.Configuration.Binder.SourceGeneration.BindingExtensions.GetValue``1(Microsoft.Extensions.Configuration.IConfiguration,System.String)">
+            <summary>Extracts the value with the specified key and converts it to the specified type.</summary>
+        </member>
+        <member name="M:Microsoft.Extensions.Configuration.Binder.SourceGeneration.BindingExtensions.BindConfiguration``1(Microsoft.Extensions.Options.OptionsBuilder{``0},System.String,System.Action{Microsoft.Extensions.Configuration.BinderOptions})">
+            <summary>Registers the dependency injection container to bind <typeparamref name="TOptions"/> against the <see cref="T:Microsoft.Extensions.Configuration.IConfiguration"/> obtained from the DI service provider.</summary>
+        </member>
+        <member name="M:Microsoft.Extensions.Configuration.Binder.SourceGeneration.BindingExtensions.TryGetConfigurationValue(Microsoft.Extensions.Configuration.IConfiguration,System.String,System.String@)">
+            <summary>Tries to get the configuration value for the specified key.</summary>
+        </member>
+        <member name="M:Microsoft.Extensions.Configuration.Binder.SourceGeneration.BindingExtensions.ValidateConfigurationKeys(System.Type,System.Lazy{System.Collections.Generic.HashSet{System.String}},Microsoft.Extensions.Configuration.IConfiguration,Microsoft.Extensions.Configuration.BinderOptions)">
+            <summary>If required by the binder options, validates that there are no unknown keys in the input configuration object.</summary>
+        </member>
     </members>
 </doc>
