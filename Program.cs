@@ -91,6 +91,7 @@ internal static partial class Program
         IConfigurationSection loggingSection = builder.Configuration.GetSection("DnsServer:Logging");
         bool configEnableReqLog = loggingSection.GetValue<bool?>("EnableRequestLogging") ?? true;
         bool configVerbose = loggingSection.GetValue<bool?>("Verbose") ?? false;
+        int configLogChannelCapacity = loggingSection.GetValue<int?>("LogChannelCapacity") ?? 10_000;
 
         bool effectiveEnableRequestLogging = cli.EnableRequestLogging ?? configEnableReqLog;
         bool effectiveVerbose = cli.Verbose || configVerbose;
@@ -114,7 +115,7 @@ internal static partial class Program
 
         // Configure custom scoped console + optional file logger honoring EnableRequestLogging.
         builder.Logging.ClearProviders();
-        using var loggerProvider = new DnsServerLoggerProvider(runtimeControl);
+        using var loggerProvider = new DnsServerLoggerProvider(runtimeControl, configLogChannelCapacity);
         builder.Logging.AddProvider(loggerProvider);
 
 #if DEBUG

@@ -31,6 +31,7 @@ internal interface IDnsTcpConnectionPool : IAsyncDisposable
     /// <param name="queryTimeout">Total budget across retry attempts for this query exchange.</param>
     /// <param name="cancellationToken">Caller cancellation token (e.g., per-client budget, race cancellation, or shutdown).</param>
     /// <param name="checkingDisabled">Whether to set the DNS header Checking Disabled (<c>CD=1</c>) bit upstream.</param>
+    /// <param name="priority">Execution priority tier driving request-level throttling and live worker queue preemption.</param>
     /// <returns>Structured <see cref="UpstreamExchangeResult"/> containing either <see cref="DnsQueryResult"/> or fault details.</returns>
     Task<UpstreamExchangeResult> QueryEndPointAsync(
         IPEndPoint endPoint,
@@ -40,7 +41,8 @@ internal interface IDnsTcpConnectionPool : IAsyncDisposable
         bool dnssecOk,
         TimeSpan queryTimeout,
         CancellationToken cancellationToken,
-        bool checkingDisabled = false);
+        bool checkingDisabled = false,
+        UpstreamRequestPriority priority = UpstreamRequestPriority.LiveClient);
 
     /// <summary>
     /// Collects point-in-time diagnostic snapshots for all currently active cached upstream TCP workers.

@@ -31,8 +31,6 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Transport;
 /// </remarks>
 internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
 {
-    private const long DsoUnsupportedCacheTtlMs = 30 * 60_000L;
-
     private readonly DnsServerOptions _options;
     private readonly UpstreamServerHealthManager _healthManager;
     private readonly ILogger<DnsTcpConnectionPool> _logger;
@@ -76,7 +74,8 @@ internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
         bool dnssecOk,
         TimeSpan queryTimeout,
         CancellationToken cancellationToken,
-        bool checkingDisabled = false)
+        bool checkingDisabled = false,
+        UpstreamRequestPriority priority = UpstreamRequestPriority.LiveClient)
     {
         if (Volatile.Read(ref _disposeState) != 0)
         {
@@ -97,6 +96,7 @@ internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
                 dnssecOk,
                 checkingDisabled,
                 queryTimeout,
+                priority,
                 cancellationToken);
 
             if (!exchange.IsSuccess || exchange.Result is not { } result)
@@ -133,6 +133,7 @@ internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
         bool dnssecOk,
         bool checkingDisabled,
         TimeSpan queryTimeout,
+        UpstreamRequestPriority priority,
         CancellationToken cancellationToken)
     {
         DnsLogScope? capturedScope = DnsRequestContextAccessor.CurrentScopeObject;
@@ -145,8 +146,9 @@ internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
                 $"TCP transport is disabled for {endPoint} due to persistent connection establishment failures.");
         }
 
-        long exchangeDeadlineTicks = now + Math.Max(1L, (long)queryTimeout.TotalMilliseconds);
+        long exchangeDeadlineTicks = 0;
         UpstreamExchangeResult? lastFailure = null;
+        bool isLivePriority = priority == UpstreamRequestPriority.LiveClient;
 
         // Execute up to 2 attempts under a single shared exchange deadline so reconnect retries cannot double timeouts.
         for (int attempt = 0; attempt < 2; attempt++)
@@ -158,7 +160,27 @@ internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
                     $"TCP exchange with {endPoint} canceled by caller.");
             }
 
-            long remainingMs = exchangeDeadlineTicks - Environment.TickCount64;
+            // Enforce request-level concurrency, RPM, adaptive backoff, and quiet-window throttling per TCP send attempt.
+            using UpstreamServerHealthManager.UpstreamRequestPermit? permit = await _healthManager.AcquireUpstreamRequestPermitAsync(
+                endPoint,
+                priority,
+                cancellationToken);
+            if (permit is null || cancellationToken.IsCancellationRequested)
+            {
+                return UpstreamExchangeResult.Failed(
+                    TcpWorkerExchangeStatus.Canceled,
+                    $"TCP exchange with {endPoint} canceled while waiting for upstream request permit.");
+            }
+
+            long attemptStartTicks = Environment.TickCount64;
+            if (exchangeDeadlineTicks == 0)
+            {
+                exchangeDeadlineTicks = UpstreamServerHealthManager.AddTickDurationClamped(
+                    attemptStartTicks,
+                    Math.Max(1L, UpstreamServerHealthManager.ToClampedMilliseconds(queryTimeout)));
+            }
+
+            long remainingMs = exchangeDeadlineTicks - attemptStartTicks;
             if (remainingMs <= 0)
             {
                 string exhaustedMsg = $"Timed out after {queryTimeout.TotalSeconds:0.#}s waiting for TCP exchange with {endPoint}.";
@@ -177,7 +199,10 @@ internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
                 remainingTimeout,
                 exchangeDeadlineTicks,
                 capturedScope,
-                tcs);
+                tcs)
+            {
+                IsLivePriority = isLivePriority
+            };
 
             if (!TryEnqueueToActiveOrReplacementWorker(endPoint, workItem, out TcpServerWorker? worker, out TcpWorkerExchangeStatus enqueueStatus, out string? enqueueErr))
             {
@@ -408,7 +433,8 @@ internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
 
     private void MarkDsoUnsupported(IPEndPoint endPoint)
     {
-        _dsoUnsupportedUntil[endPoint] = Environment.TickCount64 + DsoUnsupportedCacheTtlMs;
+        long ttlMs = Math.Max(1_000L, UpstreamServerHealthManager.ToClampedMilliseconds(_options.Upstream.KeepAlive.DsoUnsupportedCacheTtl));
+        _dsoUnsupportedUntil[endPoint] = UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, ttlMs);
     }
 
     /// <summary>

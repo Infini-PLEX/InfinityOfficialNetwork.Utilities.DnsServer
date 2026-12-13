@@ -17,8 +17,8 @@ using Microsoft.Extensions.Logging;
 namespace InfinityOfficialNetwork.Utilities.DnsServer.Transport;
 
 /// <summary>
-/// Dedicated background worker and unbounded <see cref="Channel{T}"/> owning strictly one cached TCP socket
-/// to a single upstream <see cref="IPEndPoint"/>.
+/// Dedicated background worker and priority-preempting dual queue (<c>_liveQueue</c> / <c>_bgQueue</c>)
+/// owning strictly one cached TCP socket to a single upstream <see cref="IPEndPoint"/>.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -46,8 +46,15 @@ internal sealed partial class TcpServerWorker
     private readonly ILogger<TcpServerWorker> _logger;
     private readonly CancellationToken _poolShutdownToken;
 
-    private readonly Channel<TcpQueryWorkItem> _channel = Channel.CreateUnbounded<TcpQueryWorkItem>(
-        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+    private readonly ConcurrentQueue<TcpQueryWorkItem> _liveQueue = new();
+    private readonly ConcurrentQueue<TcpQueryWorkItem> _bgQueue = new();
+    private readonly Channel<byte> _wakeupChannel = Channel.CreateBounded<byte>(
+        new BoundedChannelOptions(1)
+        {
+            FullMode = BoundedChannelFullMode.DropWrite,
+            SingleReader = true,
+            SingleWriter = false
+        });
 
     private readonly TaskCompletionSource _exitTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _lifecycleLock = new();
@@ -138,8 +145,8 @@ internal sealed partial class TcpServerWorker
                 if (!_started)
                 {
                     _accepting = false;
-                    _channel.Writer.TryComplete();
-                    while (_channel.Reader.TryRead(out TcpQueryWorkItem? aborted))
+                    _wakeupChannel.Writer.TryComplete();
+                    while (TryDequeueNext(out TcpQueryWorkItem? aborted))
                     {
                         abortedItems ??= new List<TcpQueryWorkItem>();
                         abortedItems.Add(aborted);
@@ -188,15 +195,33 @@ internal sealed partial class TcpServerWorker
                 return false;
             }
 
-            if (!_channel.Writer.TryWrite(item))
+            bool prioritizeLive = item.IsLivePriority && _options.Upstream.Throttle.PrioritizeLiveRequestsInTcpPool;
+            if (prioritizeLive)
             {
-                return false;
+                _liveQueue.Enqueue(item);
+            }
+            else
+            {
+                _bgQueue.Enqueue(item);
             }
 
+            _wakeupChannel.Writer.TryWrite(1);
             Interlocked.Exchange(ref _lastRealRequestTicks, Environment.TickCount64);
             return true;
         }
     }
+
+    private bool TryDequeueNext([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out TcpQueryWorkItem? item)
+    {
+        if (_liveQueue.TryDequeue(out item))
+        {
+            return true;
+        }
+
+        return _bgQueue.TryDequeue(out item);
+    }
+
+    private bool HasPendingWork() => !_liveQueue.IsEmpty || !_bgQueue.IsEmpty;
 
     /// <summary>
     /// Records an upstream-advertised RFC 7828 or RFC 8490 idle timeout without prematurely breaking local keep-alive
@@ -231,7 +256,7 @@ internal sealed partial class TcpServerWorker
             if (_accepting)
             {
                 _accepting = false;
-                _channel.Writer.TryComplete();
+                _wakeupChannel.Writer.TryComplete();
                 _registry.TryRemove(new KeyValuePair<IPEndPoint, TcpServerWorker>(_endPoint, this));
             }
         }
@@ -303,9 +328,9 @@ internal sealed partial class TcpServerWorker
 
             while (!_poolShutdownToken.IsCancellationRequested)
             {
-                // Drain all currently queued work items onto the cached TCP stream.
+                // Drain all currently queued work items onto the cached TCP stream (live items preempting background items).
                 TcpWorkerExchangeResult? batchConnectFailure = null;
-                while (_channel.Reader.TryRead(out TcpQueryWorkItem? item))
+                while (TryDequeueNext(out TcpQueryWorkItem? item))
                 {
                     using IDisposable? itemScope = item.RequestScope is not null
                         ? _logger.BeginScope(item.RequestScope)
@@ -425,16 +450,24 @@ internal sealed partial class TcpServerWorker
                 // Exit immediately if no live socket remains and no work is queued or in flight after having attempted connect.
                 if (socket is null && _inFlight.IsEmpty && (connectionUsedYet || attemptedConnect))
                 {
+                    bool restartLoop = false;
                     lock (_lifecycleLock)
                     {
-                        if (_channel.Reader.TryPeek(out _))
+                        if (HasPendingWork())
                         {
-                            continue;
+                            restartLoop = true;
                         }
+                        else
+                        {
+                            _accepting = false;
+                            _wakeupChannel.Writer.TryComplete();
+                            _registry.TryRemove(new KeyValuePair<IPEndPoint, TcpServerWorker>(_endPoint, this));
+                        }
+                    }
 
-                        _accepting = false;
-                        _channel.Writer.TryComplete();
-                        _registry.TryRemove(new KeyValuePair<IPEndPoint, TcpServerWorker>(_endPoint, this));
+                    if (restartLoop)
+                    {
+                        continue;
                     }
 
                     Log_ExitingNoSocket(_endPoint);
@@ -449,17 +482,25 @@ internal sealed partial class TcpServerWorker
 
                 if (remainingIdleMs == 0 && _inFlight.IsEmpty)
                 {
+                    bool restartLoop = false;
                     lock (_lifecycleLock)
                     {
-                        if (_channel.Reader.TryPeek(out _))
+                        if (HasPendingWork())
                         {
                             Interlocked.Exchange(ref _lastRealRequestTicks, Environment.TickCount64);
-                            continue;
+                            restartLoop = true;
                         }
+                        else
+                        {
+                            _accepting = false;
+                            _wakeupChannel.Writer.TryComplete();
+                            _registry.TryRemove(new KeyValuePair<IPEndPoint, TcpServerWorker>(_endPoint, this));
+                        }
+                    }
 
-                        _accepting = false;
-                        _channel.Writer.TryComplete();
-                        _registry.TryRemove(new KeyValuePair<IPEndPoint, TcpServerWorker>(_endPoint, this));
+                    if (restartLoop)
+                    {
+                        continue;
                     }
 
                     Log_ExitingIdle(_endPoint, effectiveIdleTimeoutMs);
@@ -481,7 +522,49 @@ internal sealed partial class TcpServerWorker
 
                 long waitMs = Math.Min(Math.Min(Math.Max(50, remainingIdleMs), Math.Max(50, keepAliveWaitMs)), nextExpiryMs);
 
-                pendingReadTask ??= _channel.Reader.WaitToReadAsync(CancellationToken.None).AsTask();
+                if (pendingReadTask is { IsCompleted: true })
+                {
+                    _ = await pendingReadTask;
+                    pendingReadTask = null;
+                }
+
+                bool hasWorkNow = false;
+                bool shouldExitDrained = false;
+                bool waitOnlyDelay = false;
+                lock (_lifecycleLock)
+                {
+                    if (HasPendingWork())
+                    {
+                        hasWorkNow = true;
+                    }
+                    else if (!_accepting)
+                    {
+                        if (_inFlight.IsEmpty)
+                        {
+                            shouldExitDrained = true;
+                        }
+                        else
+                        {
+                            waitOnlyDelay = true;
+                        }
+                    }
+                    else if (pendingReadTask is null)
+                    {
+                        while (_wakeupChannel.Reader.TryRead(out _)) { }
+                        pendingReadTask = _wakeupChannel.Reader.WaitToReadAsync(CancellationToken.None).AsTask();
+                    }
+                }
+
+                if (hasWorkNow)
+                {
+                    continue;
+                }
+
+                if (shouldExitDrained)
+                {
+                    break;
+                }
+
                 using var wakeCts = readerDeadCts is not null
                     ? CancellationTokenSource.CreateLinkedTokenSource(_poolShutdownToken, readerDeadCts.Token)
                     : CancellationTokenSource.CreateLinkedTokenSource(_poolShutdownToken);
@@ -490,26 +573,33 @@ internal sealed partial class TcpServerWorker
                     TimeSpan.FromMilliseconds(Math.Min(waitMs, int.MaxValue)),
                     wakeCts.Token);
 
-                Task completed = await Task.WhenAny(pendingReadTask, delayTask);
-                if (completed == pendingReadTask)
+                if (waitOnlyDelay || pendingReadTask is null)
                 {
-                    wakeCts.Cancel();
-                    bool hasMore = await pendingReadTask;
-                    pendingReadTask = null;
-                    if (!hasMore && _inFlight.IsEmpty)
-                    {
-                        break;
-                    }
-                    continue;
+                    await delayTask;
                 }
-
-                if (pendingReadTask.IsCompleted)
+                else
                 {
-                    bool hasMore = await pendingReadTask;
-                    pendingReadTask = null;
-                    if (!hasMore && _inFlight.IsEmpty)
+                    Task completed = await Task.WhenAny(pendingReadTask, delayTask);
+                    if (completed == pendingReadTask)
                     {
-                        break;
+                        wakeCts.Cancel();
+                        bool hasMore = await pendingReadTask;
+                        pendingReadTask = null;
+                        if (!hasMore && !HasPendingWork() && _inFlight.IsEmpty)
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if (pendingReadTask.IsCompleted)
+                    {
+                        bool hasMore = await pendingReadTask;
+                        pendingReadTask = null;
+                        if (!hasMore && !HasPendingWork() && _inFlight.IsEmpty)
+                        {
+                            break;
+                        }
                     }
                 }
 
@@ -562,7 +652,7 @@ internal sealed partial class TcpServerWorker
                 }
             }
 
-            while (_channel.Reader.TryRead(out TcpQueryWorkItem? leftover))
+            while (TryDequeueNext(out TcpQueryWorkItem? leftover))
             {
                 using IDisposable? leftoverScope = leftover.RequestScope is not null
                     ? _logger.BeginScope(leftover.RequestScope)

@@ -30,9 +30,6 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Dnssec;
 /// </remarks>
 internal sealed partial class DnssecValidator : IDnssecValidator
 {
-    private const ushort MaxNsec3Iterations = 150; // RFC 9276 / operational CPU-DoS ceiling
-    private const int MaxZoneTrustCacheEntries = 20_000;
-
     private readonly DnsServerOptions _options;
     private readonly ILogger<DnssecValidator> _logger;
 
@@ -949,7 +946,10 @@ internal sealed partial class DnssecValidator : IDnssecValidator
     private async Task<ZoneTrustEntry> ComputeAndCacheRootTrustAsync(
         DnssecRecordFetchAsync fetchRecordAsync)
     {
-        using var internalCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        TimeSpan chainTimeout = _options.Dnssec.ChainFetchTimeout > TimeSpan.Zero
+            ? _options.Dnssec.ChainFetchTimeout
+            : TimeSpan.FromSeconds(15);
+        using var internalCts = new CancellationTokenSource(chainTimeout);
         CancellationToken ct = internalCts.Token;
         try
         {
@@ -1129,7 +1129,10 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         ZoneTrustEntry parentTrust,
         DnssecRecordFetchAsync fetchRecordAsync)
     {
-        using var internalCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        TimeSpan chainTimeout = _options.Dnssec.ChainFetchTimeout > TimeSpan.Zero
+            ? _options.Dnssec.ChainFetchTimeout
+            : TimeSpan.FromSeconds(15);
+        using var internalCts = new CancellationTokenSource(chainTimeout);
         CancellationToken ct = internalCts.Token;
         try
         {
@@ -1594,7 +1597,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
     /// <param name="nsec3Records">Verified NSEC3 records from Authority section.</param>
     /// <param name="isOptOutInsecure">Receives <see langword="true"/> when Opt-Out covers an unsigned delegation (RFC 5155 §9.2).</param>
     /// <returns><see langword="true"/> when at least one parameter-consistent NSEC3 chain proves the negative outcome.</returns>
-    private static bool TryVerifyNsec3DenialProof(
+    private bool TryVerifyNsec3DenialProof(
         string qname,
         ushort qtype,
         bool isNxDomain,
@@ -1742,16 +1745,17 @@ internal sealed partial class DnssecValidator : IDnssecValidator
     /// <param name="zoneApex">Expected NSEC3 signer zone apex.</param>
     /// <param name="nsec3Records">Candidate verified NSEC3 records.</param>
     /// <returns>Parameter-consistent groups of decoded owner-hash + NSEC3 RDATA pairs.</returns>
-    private static List<List<(byte[] OwnerHash, Nsec3RecordData Data)>> ParseConsistentNsec3Groups(
+    private List<List<(byte[] OwnerHash, Nsec3RecordData Data)>> ParseConsistentNsec3Groups(
         string zoneApex,
         IReadOnlyList<DnsResourceRecord> nsec3Records)
     {
         var groups = new Dictionary<(byte Alg, ushort Iterations, string SaltHex), List<(byte[] OwnerHash, Nsec3RecordData Data)>>();
+        int maxNsec3Iterations = Math.Max(0, _options.Dnssec.MaxNsec3Iterations);
 
         foreach (DnsResourceRecord rr in nsec3Records)
         {
             var data = (Nsec3RecordData)rr.ParsedData!;
-            if (data.HashAlgorithm != 1 || data.Iterations > MaxNsec3Iterations)
+            if (data.HashAlgorithm != 1 || data.Iterations > maxNsec3Iterations)
             {
                 continue;
             }
@@ -1793,13 +1797,14 @@ internal sealed partial class DnssecValidator : IDnssecValidator
     /// <param name="isNxDomain"><see langword="true"/> if the <c>DS</c> query returned <c>NXDOMAIN</c> (which proves an intra-zone non-existent node, never a delegation).</param>
     /// <param name="authorities">Authority section records returned in the <c>DS</c> negative response.</param>
     /// <returns><see langword="true"/> if proven an unsigned delegated cut (transition to <see cref="DnssecStatus.Insecure"/>).</returns>
-    private static bool IsUnsignedDelegationProof(string childName, string parentZoneApex, bool isNxDomain, IReadOnlyList<DnsResourceRecord> authorities)
+    private bool IsUnsignedDelegationProof(string childName, string parentZoneApex, bool isNxDomain, IReadOnlyList<DnsResourceRecord> authorities)
     {
         if (isNxDomain)
         {
             return false;
         }
 
+        int maxNsec3Iterations = Math.Max(0, _options.Dnssec.MaxNsec3Iterations);
         foreach (DnsResourceRecord rr in authorities)
         {
             if (rr.Type == 47 && rr.ParsedData is NsecRecordData nsec &&
@@ -1811,7 +1816,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             }
 
             if (rr.Type == 50 && rr.ParsedData is Nsec3RecordData nsec3 &&
-                nsec3.HashAlgorithm == 1 && nsec3.Iterations <= MaxNsec3Iterations)
+                nsec3.HashAlgorithm == 1 && nsec3.Iterations <= maxNsec3Iterations)
             {
                 string ownerNorm = DnsNameUtil.NormalizeFqdn(rr.Name);
                 if (!string.Equals(DnsNameUtil.GetParentDomain(ownerNorm), parentZoneApex, StringComparison.Ordinal))
@@ -1957,7 +1962,8 @@ internal sealed partial class DnssecValidator : IDnssecValidator
 
     private void StoreZoneTrustEntry(string zoneName, ZoneTrustEntry entry)
     {
-        if (_zoneTrustCache.Count >= MaxZoneTrustCacheEntries && !_zoneTrustCache.ContainsKey(zoneName))
+        int maxZoneTrustEntries = Math.Max(100, _options.Dnssec.MaxZoneTrustCacheEntries);
+        if (_zoneTrustCache.Count >= maxZoneTrustEntries && !_zoneTrustCache.ContainsKey(zoneName))
         {
             long now = Environment.TickCount64;
             foreach (KeyValuePair<string, ZoneTrustEntry> kvp in _zoneTrustCache)
@@ -1968,7 +1974,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                 }
             }
 
-            if (_zoneTrustCache.Count >= MaxZoneTrustCacheEntries)
+            if (_zoneTrustCache.Count >= maxZoneTrustEntries)
             {
                 int targetRemove = Math.Min(2000, _zoneTrustCache.Count / 10);
                 int removed = 0;

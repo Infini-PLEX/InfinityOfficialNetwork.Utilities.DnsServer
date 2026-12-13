@@ -35,6 +35,7 @@ internal sealed partial class UpstreamServerHealthManager
     private readonly object _clientActivityLock = new();
     private readonly Dictionary<string, int> _activeClientDomains = new(StringComparer.Ordinal);
     private int _activeClientQueries;
+    private long _lastClientActivityTicks;
 
     /// <summary>
     /// Initializes a new <see cref="UpstreamServerHealthManager"/> instance.
@@ -69,6 +70,27 @@ internal sealed partial class UpstreamServerHealthManager
     public bool HasActiveClientTraffic => Volatile.Read(ref _activeClientQueries) > 0;
 
     /// <summary>
+    /// Gets whether live client queries are currently active or ran within the configured
+    /// <see cref="DnsUpstreamThrottleOptions.ClientTrafficQuietWindow"/> quiet window.
+    /// </summary>
+    public bool IsClientTrafficRecentlyActive()
+    {
+        if (Volatile.Read(ref _activeClientQueries) > 0)
+        {
+            return true;
+        }
+
+        long lastTicks = Volatile.Read(ref _lastClientActivityTicks);
+        if (lastTicks == 0)
+        {
+            return false;
+        }
+
+        long quietWindowMs = ToClampedMilliseconds(_options.Upstream.Throttle.ClientTrafficQuietWindow);
+        return quietWindowMs > 0 && (Environment.TickCount64 - lastTicks) < quietWindowMs;
+    }
+
+    /// <summary>
     /// Determines whether a live client query is actively resolving <paramref name="normalizedDomain"/>,
     /// allowing background scraping for that domain to step aside cleanly.
     /// </summary>
@@ -96,6 +118,7 @@ internal sealed partial class UpstreamServerHealthManager
     public IDisposable EnterClientActivityScope(string normalizedDomain)
     {
         string key = string.IsNullOrEmpty(normalizedDomain) ? "." : normalizedDomain;
+        Volatile.Write(ref _lastClientActivityTicks, Environment.TickCount64);
         lock (_clientActivityLock)
         {
             _activeClientQueries++;
@@ -107,6 +130,7 @@ internal sealed partial class UpstreamServerHealthManager
 
     private void ExitClientActivityScope(string normalizedDomain)
     {
+        Volatile.Write(ref _lastClientActivityTicks, Environment.TickCount64);
         lock (_clientActivityLock)
         {
             if (_activeClientQueries > 0)
@@ -440,6 +464,14 @@ internal sealed partial class UpstreamServerHealthManager
                     }
                 }
             }
+
+            if (_options.Upstream.Throttle.AdaptiveThrottleEnabled &&
+                status is TcpWorkerExchangeStatus.TimedOut or TcpWorkerExchangeStatus.ConnectTimedOut or TcpWorkerExchangeStatus.ConnectionBroken or TcpWorkerExchangeStatus.ConnectRefused)
+            {
+                double minMult = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleMinMultiplier, 0.05, 1.0);
+                double decay = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleDecayFactor, 0.1, 0.99);
+                entry.BackgroundThrottleMultiplier = Math.Max(minMult, entry.BackgroundThrottleMultiplier * decay);
+            }
         }
 
         if (logTcpPermDisabled)
@@ -464,39 +496,75 @@ internal sealed partial class UpstreamServerHealthManager
 
     /// <summary>
     /// Records a valid upstream query completion, updating cumulative success stats, EWMA latency,
-    /// and resetting exponential failure backoff state.
+    /// resetting exponential failure backoff for live client traffic, and adjusting the adaptive
+    /// background throttle multiplier based on observed latency vs
+    /// <see cref="DnsUpstreamThrottleOptions.AdaptiveHighLatencyThresholdMs"/>.
     /// </summary>
     /// <param name="endPoint">Responding upstream endpoint.</param>
     /// <param name="rttMs">Observed round-trip latency in milliseconds.</param>
-    public void RecordEndpointSuccess(IPEndPoint endPoint, double rttMs)
+    /// <param name="priority">Execution priority tier of the completed request.</param>
+    public void RecordEndpointSuccess(
+        IPEndPoint endPoint,
+        double rttMs,
+        UpstreamRequestPriority priority = UpstreamRequestPriority.LiveClient)
     {
         EndpointHealthEntry entry = GetOrCreateEntry(endPoint);
         entry.Stats.IncrementSuccess();
 
         lock (entry.StateLock)
         {
-            entry.EwmaRttMs = (entry.EwmaRttMs * 0.7) + (Math.Clamp(rttMs, 1.0, 5000.0) * 0.3);
-            entry.ConsecutiveFailures = 0;
-            entry.BackoffUntilTicks = 0;
+            if (priority == UpstreamRequestPriority.LiveClient)
+            {
+                entry.EwmaRttMs = (entry.EwmaRttMs * 0.7) + (Math.Clamp(rttMs, 1.0, 5000.0) * 0.3);
+                entry.ConsecutiveFailures = 0;
+                entry.BackoffUntilTicks = 0;
+            }
+
+            if (_options.Upstream.Throttle.AdaptiveThrottleEnabled)
+            {
+                double minMult = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleMinMultiplier, 0.05, 1.0);
+                double decay = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleDecayFactor, 0.1, 0.99);
+                double recover = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleRecoveryStep, 0.01, 0.5);
+                int highLatMs = _options.Upstream.Throttle.AdaptiveHighLatencyThresholdMs;
+
+                if (highLatMs > 0 && rttMs > highLatMs)
+                {
+                    entry.BackgroundThrottleMultiplier = Math.Max(minMult, entry.BackgroundThrottleMultiplier * decay);
+                }
+                else
+                {
+                    entry.BackgroundThrottleMultiplier = Math.Min(1.0, entry.BackgroundThrottleMultiplier + recover);
+                }
+            }
         }
     }
 
     /// <summary>
     /// Records an upstream query or response-validation failure (<c>SERVFAIL</c>, <c>REFUSED</c>, timeout, drop, etc.),
-    /// advancing exponential health backoff with jitter and penalizing RTT ranking for live queries while isolating
-    /// background scrapes from poisoning client endpoint selection.
+    /// decaying adaptive background rates and advancing exponential health backoff for live queries while isolating
+    /// background refresh/scrape traffic from poisoning live client endpoint selection.
     /// </summary>
     /// <param name="endPoint">Failing upstream endpoint.</param>
     /// <param name="reason">Concise failure summary.</param>
-    /// <param name="isScrapeRequest">When <see langword="true"/>, increments failure stats without imposing client backoff or RTT penalties.</param>
-    public void RecordEndpointFailure(IPEndPoint endPoint, string reason, bool isScrapeRequest = false)
+    /// <param name="priority">Execution priority tier of the failed request.</param>
+    public void RecordEndpointFailure(IPEndPoint endPoint, string reason, UpstreamRequestPriority priority)
     {
         EndpointHealthEntry entry = GetOrCreateEntry(endPoint);
         entry.Stats.IncrementFailure();
 
-        if (isScrapeRequest)
+        if (_options.Upstream.Throttle.AdaptiveThrottleEnabled)
         {
-            Log_EndpointScrapeFailureIsolated(endPoint, reason);
+            double minMult = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleMinMultiplier, 0.05, 1.0);
+            double decay = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleDecayFactor, 0.1, 0.99);
+            lock (entry.StateLock)
+            {
+                entry.BackgroundThrottleMultiplier = Math.Max(minMult, entry.BackgroundThrottleMultiplier * decay);
+            }
+        }
+
+        if (priority != UpstreamRequestPriority.LiveClient)
+        {
+            Log_EndpointBackgroundFailureIsolated(endPoint, priority.ToString(), reason);
             return;
         }
 
@@ -526,6 +594,18 @@ internal sealed partial class UpstreamServerHealthManager
     }
 
     /// <summary>
+    /// Convenience overload forwarding to <see cref="RecordEndpointFailure(IPEndPoint, string, UpstreamRequestPriority)"/>.
+    /// </summary>
+    /// <param name="endPoint">Failing upstream endpoint.</param>
+    /// <param name="reason">Concise failure summary.</param>
+    /// <param name="isScrapeRequest">Whether the failure occurred during background scraping.</param>
+    public void RecordEndpointFailure(IPEndPoint endPoint, string reason, bool isScrapeRequest = false) =>
+        RecordEndpointFailure(
+            endPoint,
+            reason,
+            isScrapeRequest ? UpstreamRequestPriority.BackgroundScrape : UpstreamRequestPriority.LiveClient);
+
+    /// <summary>
     /// Ranks candidate upstream endpoints for the next dispatch round by prioritizing healthy (non-backed-off)
     /// and non-TCP-rejected servers ordered by EWMA RTT plus tie-breaker jitter, leaving backed-off/rejected servers last.
     /// </summary>
@@ -544,6 +624,171 @@ internal sealed partial class UpstreamServerHealthManager
     }
 
     /// <summary>
+    /// Acquires a request-level send permit for a single outgoing upstream UDP packet or TCP exchange attempt
+    /// against <paramref name="endPoint"/>, enforcing per-endpoint concurrency limits (with reserved live-client slots),
+    /// global/background/scrape sliding-window RPM ceilings, even 60-second leaky-bucket spreading, adaptive overload
+    /// attenuation, and short-lived client quiet-window yielding without blocking live traffic.
+    /// </summary>
+    /// <param name="endPoint">Target upstream server endpoint.</param>
+    /// <param name="priority">Execution priority tier of the request.</param>
+    /// <param name="cancellationToken">Cancellation token aborting wait cleanly without exceptions.</param>
+    /// <returns>A disposable <see cref="UpstreamRequestPermit"/> releasing the in-flight slot on completion, or <see langword="null"/> if canceled.</returns>
+    public async ValueTask<UpstreamRequestPermit?> AcquireUpstreamRequestPermitAsync(
+        IPEndPoint endPoint,
+        UpstreamRequestPriority priority,
+        CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+
+        DnsUpstreamThrottleOptions throttle = _options.Upstream.Throttle;
+
+        // Yield briefly to live client bursts before acquiring a background send permit (bounded so continuous traffic never starves TTL refreshes).
+        if (priority != UpstreamRequestPriority.LiveClient && IsClientTrafficRecentlyActive())
+        {
+            long quietMs = ToClampedMilliseconds(throttle.ClientTrafficQuietWindow);
+            long maxYieldMs = priority == UpstreamRequestPriority.BackgroundScrape
+                ? Math.Clamp(Math.Max(500L, quietMs * 4L), 500L, 2_000L)
+                : Math.Clamp(quietMs, 100L, 500L);
+            long yieldDeadline = AddTickDurationClamped(Environment.TickCount64, maxYieldMs);
+
+            while (!cancellationToken.IsCancellationRequested &&
+                   IsClientTrafficRecentlyActive() &&
+                   Environment.TickCount64 < yieldDeadline)
+            {
+                if (!await TryDelayAsync(TimeSpan.FromMilliseconds(50), cancellationToken))
+                {
+                    return null;
+                }
+            }
+        }
+
+        EndpointHealthEntry entry = GetOrCreateEntry(endPoint);
+        int maxConc = throttle.MaxConcurrentRequestsPerUpstream;
+        int globalRpm = throttle.MaxRequestsPerUpstreamPerMinute;
+        int baseBgRpm = throttle.MaxBackgroundRequestsPerUpstreamPerMinute;
+        int baseScrapeRpm = _options.Cache.MaxScrapeRequestsPerUpstreamPerMinute;
+        bool spreadBg = throttle.SpreadBackgroundRequestsOverMinute;
+        bool adaptiveEnabled = throttle.AdaptiveThrottleEnabled;
+        int reservedSlots = maxConc > 0
+            ? Math.Min(maxConc - 1, Math.Max(0, throttle.LiveClientReservedConcurrency))
+            : 0;
+        int allowedConc = maxConc > 0
+            ? (priority == UpstreamRequestPriority.LiveClient ? maxConc : Math.Max(1, maxConc - reservedSlots))
+            : int.MaxValue;
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            long now = Environment.TickCount64;
+            long waitMs = 0L;
+
+            lock (entry.StateLock)
+            {
+                while (entry.AllTimestampsMs.Count > 0 && now - entry.AllTimestampsMs.Peek() >= 60_000L)
+                {
+                    entry.AllTimestampsMs.Dequeue();
+                }
+                while (entry.BackgroundTimestampsMs.Count > 0 && now - entry.BackgroundTimestampsMs.Peek() >= 60_000L)
+                {
+                    entry.BackgroundTimestampsMs.Dequeue();
+                }
+                while (entry.ScrapeTimestampsMs.Count > 0 && now - entry.ScrapeTimestampsMs.Peek() >= 60_000L)
+                {
+                    entry.ScrapeTimestampsMs.Dequeue();
+                }
+
+                if (maxConc > 0 && entry.InFlightTotal >= allowedConc)
+                {
+                    waitMs = Math.Max(waitMs, 20L);
+                }
+
+                if (globalRpm > 0 && entry.AllTimestampsMs.Count >= globalRpm)
+                {
+                    waitMs = Math.Max(waitMs, (entry.AllTimestampsMs.Peek() + 60_000L) - now + 10L);
+                }
+
+                double mult = adaptiveEnabled ? entry.BackgroundThrottleMultiplier : 1.0;
+                int effBgRpm = 0;
+                int effScrapeRpm = 0;
+
+                if (priority != UpstreamRequestPriority.LiveClient)
+                {
+                    if (baseBgRpm > 0)
+                    {
+                        effBgRpm = Math.Max(1, (int)Math.Floor(baseBgRpm * mult));
+                        if (entry.BackgroundTimestampsMs.Count >= effBgRpm)
+                        {
+                            waitMs = Math.Max(waitMs, (entry.BackgroundTimestampsMs.Peek() + 60_000L) - now + 10L);
+                        }
+
+                        if (spreadBg && now < entry.NextBackgroundAllowedTicks)
+                        {
+                            waitMs = Math.Max(waitMs, entry.NextBackgroundAllowedTicks - now);
+                        }
+                    }
+
+                    if (priority == UpstreamRequestPriority.BackgroundScrape && baseScrapeRpm > 0)
+                    {
+                        effScrapeRpm = Math.Max(1, (int)Math.Floor(baseScrapeRpm * mult));
+                        if (entry.ScrapeTimestampsMs.Count >= effScrapeRpm)
+                        {
+                            waitMs = Math.Max(waitMs, (entry.ScrapeTimestampsMs.Peek() + 60_000L) - now + 10L);
+                        }
+
+                        if (spreadBg && now < entry.NextScrapeAllowedTicks)
+                        {
+                            waitMs = Math.Max(waitMs, entry.NextScrapeAllowedTicks - now);
+                        }
+                    }
+                }
+
+                // Atomically reserve concurrency + all active sliding-window slots only when every check passes.
+                if (waitMs <= 0L)
+                {
+                    if (globalRpm > 0)
+                    {
+                        entry.AllTimestampsMs.Enqueue(now);
+                    }
+
+                    if (priority != UpstreamRequestPriority.LiveClient)
+                    {
+                        if (effBgRpm > 0)
+                        {
+                            entry.BackgroundTimestampsMs.Enqueue(now);
+                            if (spreadBg)
+                            {
+                                entry.NextBackgroundAllowedTicks = now + (long)Math.Ceiling(60_000.0 / effBgRpm);
+                            }
+                        }
+
+                        if (priority == UpstreamRequestPriority.BackgroundScrape && effScrapeRpm > 0)
+                        {
+                            entry.ScrapeTimestampsMs.Enqueue(now);
+                            if (spreadBg)
+                            {
+                                entry.NextScrapeAllowedTicks = now + (long)Math.Ceiling(60_000.0 / effScrapeRpm);
+                            }
+                        }
+                    }
+
+                    entry.InFlightTotal++;
+                    return new UpstreamRequestPermit(entry);
+                }
+            }
+
+            long clampedDelayMs = Math.Clamp(waitMs, 15L, 60_000L);
+            if (!await TryDelayAsync(TimeSpan.FromMilliseconds(clampedDelayMs), cancellationToken))
+            {
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// Enforces <c>DnsServer:Cache:MaxScrapeRequestsPerUpstreamPerMinute</c> strictly on background domain scraping requests
     /// using a sliding 60-second window per upstream <see cref="IPEndPoint"/> without throwing on cancellation.
     /// </summary>
@@ -552,41 +797,11 @@ internal sealed partial class UpstreamServerHealthManager
     /// <returns><see langword="true"/> if a scrape request permit was granted; <see langword="false"/> if canceled.</returns>
     public async Task<bool> WaitForScrapePermitAsync(IPEndPoint endPoint, CancellationToken cancellationToken)
     {
-        int rpm = _options.Cache.MaxScrapeRequestsPerUpstreamPerMinute;
-        if (rpm <= 0)
-        {
-            return !cancellationToken.IsCancellationRequested;
-        }
-
-        EndpointHealthEntry entry = GetOrCreateEntry(endPoint);
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            long now = Environment.TickCount64;
-            long delayMs;
-            lock (entry.StateLock)
-            {
-                while (entry.ScrapeTimestampsMs.Count > 0 && now - entry.ScrapeTimestampsMs.Peek() >= 60_000L)
-                {
-                    entry.ScrapeTimestampsMs.Dequeue();
-                }
-
-                if (entry.ScrapeTimestampsMs.Count < rpm)
-                {
-                    entry.ScrapeTimestampsMs.Enqueue(now);
-                    return true;
-                }
-
-                long oldest = entry.ScrapeTimestampsMs.Peek();
-                delayMs = Math.Clamp((oldest + 60_000L) - now + 15L, 25L, 60_000L);
-            }
-
-            if (!await TryDelayAsync(TimeSpan.FromMilliseconds(delayMs), cancellationToken))
-            {
-                return false;
-            }
-        }
-
-        return false;
+        using UpstreamRequestPermit? permit = await AcquireUpstreamRequestPermitAsync(
+            endPoint,
+            UpstreamRequestPriority.BackgroundScrape,
+            cancellationToken);
+        return permit is not null;
     }
 
     /// <summary>
@@ -680,11 +895,17 @@ internal sealed partial class UpstreamServerHealthManager
             Math.Max(1000L, (long)_options.Upstream.KeepAlive.Interval.TotalMilliseconds),
             Math.Max(1000L, (long)_options.Upstream.KeepAlive.DummyQueryInterval.TotalMilliseconds)));
 
-    private sealed class EndpointHealthEntry
+    internal sealed class EndpointHealthEntry
     {
         public UpstreamEndpointStats Stats { get; }
         public object StateLock { get; } = new();
+        public Queue<long> AllTimestampsMs { get; } = new();
+        public Queue<long> BackgroundTimestampsMs { get; } = new();
         public Queue<long> ScrapeTimestampsMs { get; } = new();
+        public long NextBackgroundAllowedTicks { get; set; }
+        public long NextScrapeAllowedTicks { get; set; }
+        public int InFlightTotal;
+        public double BackgroundThrottleMultiplier { get; set; } = 1.0;
 
         public double EwmaRttMs { get; set; } = 50.0;
         public int ConsecutiveFailures { get; set; }
@@ -709,6 +930,35 @@ internal sealed partial class UpstreamServerHealthManager
             AdaptiveIdleTimeoutMs = baseIdleMs;
             AdaptiveKeepAliveIntervalMs = baseKaMs;
             AdaptiveDummyIntervalMs = baseDummyMs;
+        }
+    }
+
+    /// <summary>
+    /// Single-release RAII permit decrementing per-endpoint in-flight upstream concurrency on disposal.
+    /// </summary>
+    internal sealed class UpstreamRequestPermit : IDisposable
+    {
+        private readonly EndpointHealthEntry _entry;
+        private int _disposed;
+
+        internal UpstreamRequestPermit(EndpointHealthEntry entry)
+        {
+            _entry = entry;
+        }
+
+        /// <summary>Releases the reserved per-endpoint concurrency slot exactly once.</summary>
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                lock (_entry.StateLock)
+                {
+                    if (_entry.InFlightTotal > 0)
+                    {
+                        _entry.InFlightTotal--;
+                    }
+                }
+            }
         }
     }
 
@@ -739,11 +989,11 @@ internal sealed partial class UpstreamServerHealthManager
         Message = "Upstream {EndPoint} backed off after {Failures} consecutive failures (BackoffMs={BackoffMs}ms): {Reason}")]
     private partial void Log_EndpointBackedOff(IPEndPoint endPoint, int failures, long backoffMs, string reason);
 
-    /// <summary>Logs isolated background scrape failure without penalizing client server backoff.</summary>
+    /// <summary>Logs isolated background refresh/scrape failure without penalizing client server backoff.</summary>
     [LoggerMessage(
         Level = LogLevel.Debug,
-        Message = "Background scrape query to {EndPoint} failed (client health backoff isolated): {Reason}")]
-    private partial void Log_EndpointScrapeFailureIsolated(IPEndPoint endPoint, string reason);
+        Message = "{Priority} query to {EndPoint} failed (client health backoff isolated): {Reason}")]
+    private partial void Log_EndpointBackgroundFailureIsolated(IPEndPoint endPoint, string priority, string reason);
 
     /// <summary>Logs temporary TCP ban activation after consecutive short-lived TCP establishment failures.</summary>
     [LoggerMessage(

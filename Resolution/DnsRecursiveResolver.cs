@@ -41,10 +41,6 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
 /// </remarks>
 internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 {
-    private const int MaxCnameDepth = 16;
-    private const int MaxDelegationHops = 24;
-    private const int MaxNsResolutionDepth = 6;
-
     private readonly UpstreamTransportExecutor _transportExecutor;
     private readonly UpstreamServerHealthManager _healthManager;
     private readonly IDnsRecordCache _cache;
@@ -339,7 +335,8 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         bool effectiveDnssecOk = _options.Dnssec.Enabled;
         bool effectiveClientDnssecOk = _options.Dnssec.Enabled && dnssecOk;
 
-        // Register active client demand so background scrapes immediately bypass/preempt for this request.
+        // Register active client demand and LiveClient priority so background scrapes/refreshes yield and defer cleanly.
+        using IDisposable priorityScope = UpstreamRequestContext.BeginScope(UpstreamRequestPriority.LiveClient);
         using IDisposable clientActivityScope = _healthManager.EnterClientActivityScope(normalized);
 
         // Track every client-requested domain; priority threshold promotion automatically triggers background channel scraping.
@@ -508,6 +505,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             ("ResolveTarget", normalized),
             ("ResolveType", DnsTypes.FormatRecordType(qtype)));
 
+        using IDisposable priorityScope = UpstreamRequestContext.BeginScope(UpstreamRequestPriority.BackgroundRefresh);
         using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budgetCts.CancelAfter(_options.Resolution.PerClientQueryBudget);
 
@@ -666,6 +664,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             }
         }
 
+        using IDisposable priorityScope = UpstreamRequestContext.BeginScope(UpstreamRequestPriority.BackgroundScrape);
         long resId = Interlocked.Increment(ref _nextResolutionSeq);
         using IDisposable scope = DnsRequestContextAccessor.Push(
             _logger,
@@ -709,9 +708,9 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 continue;
             }
 
-            if (_healthManager.HasActiveClientTraffic)
+            if (_healthManager.IsClientTrafficRecentlyActive())
             {
-                _ = await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(50), scrapeCts.Token);
+                _ = await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(75), scrapeCts.Token);
                 if (_healthManager.IsClientQueryingDomain(normalized) || scrapeCts.IsCancellationRequested)
                 {
                     return Volatile.Read(ref succeededTypes) > 0 ? DnsScrapeOutcome.Success : DnsScrapeOutcome.Skipped;
@@ -753,7 +752,8 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             {
                 Log_DomainScrapeTypeFailed(normalized, DnsTypes.FormatRecordType(primaryType), "UpstreamFailure", primaryStep.ErrorReason ?? "failed");
                 int fails = Interlocked.Increment(ref consecutiveUpstreamFailures);
-                if (fails >= 3 && Volatile.Read(ref succeededTypes) == 0)
+                int maxPrimaryFails = Math.Max(1, _options.Cache.MaxPrimaryScrapeTypeFailures);
+                if (fails >= maxPrimaryFails && Volatile.Read(ref succeededTypes) == 0)
                 {
                     Log_DomainScrapeAbortedDueToUnreachableServers(normalized, fails);
                     long abortMs = Math.Max(0L, Environment.TickCount64 - startTicks);
@@ -784,7 +784,14 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             !scrapeCts.IsCancellationRequested &&
             !_healthManager.IsClientQueryingDomain(normalized))
         {
-            Interlocked.Increment(ref attemptedTypes);
+            if (_healthManager.IsClientTrafficRecentlyActive())
+            {
+                _ = await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(75), scrapeCts.Token);
+            }
+
+            if (!scrapeCts.IsCancellationRequested && !_healthManager.IsClientQueryingDomain(normalized))
+            {
+                Interlocked.Increment(ref attemptedTypes);
 
             SingleFlightResult nsecProbe = await ExecuteModeLookupAsync(
                 normalized,
@@ -859,6 +866,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                     Log_DomainScrapeDecodedNsecTypes(normalized, addedFromNsec, scheduledTypes.Count);
                 }
             }
+            }
         }
 
         // Filter out RR types already present in cache or short-circuit if NXDOMAIN was cached.
@@ -885,8 +893,9 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
         Log_DomainScrapeStarting(typesToScrape.Count, normalized, timeoutMs);
 
-        // Phase 2: Query remaining uncached RR types via 2 bounded workers while yielding to active client traffic.
-        int workerCount = Math.Min(2, typesToScrape.Count);
+        // Phase 2: Query remaining uncached RR types via bounded workers while yielding to active client traffic.
+        int workerCount = Math.Min(Math.Max(1, _options.Cache.MaxScrapeTypeWorkersPerDomain), typesToScrape.Count);
+        int maxSecondaryFails = Math.Max(1, _options.Cache.MaxSecondaryScrapeTypeFailures);
         int nextIndex = -1;
         var workerTasks = new Task[workerCount];
 
@@ -910,9 +919,9 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                         continue;
                     }
 
-                    if (_healthManager.HasActiveClientTraffic)
+                    if (_healthManager.IsClientTrafficRecentlyActive())
                     {
-                        _ = await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(50), scrapeCts.Token);
+                        _ = await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(75), scrapeCts.Token);
                         if (scrapeCts.IsCancellationRequested || _healthManager.IsClientQueryingDomain(normalized))
                         {
                             break;
@@ -948,7 +957,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                     {
                         Log_DomainScrapeTypeFailed(normalized, DnsTypes.FormatRecordType(hType), "UpstreamFailure", step.ErrorReason ?? "failed");
                         int fails = Interlocked.Increment(ref consecutiveUpstreamFailures);
-                        if (fails >= 4 && Volatile.Read(ref succeededTypes) == 0)
+                        if (fails >= maxSecondaryFails && Volatile.Read(ref succeededTypes) == 0)
                         {
                             Log_DomainScrapeAbortedDueToUnreachableServers(normalized, fails);
                             try { scrapeCts.Cancel(); } catch (ObjectDisposedException) { }
@@ -1081,7 +1090,8 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         var visitedTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         DnssecStatus aggregateDnssecStatus = _options.Dnssec.Enabled ? DnssecStatus.Secure : DnssecStatus.Indeterminate;
 
-        for (int cnameHop = 0; cnameHop <= MaxCnameDepth; cnameHop++)
+        int maxCnameDepth = Math.Max(1, _options.Resolution.MaxCnameDepth);
+        for (int cnameHop = 0; cnameHop <= maxCnameDepth; cnameHop++)
         {
             if (!visitedTargets.Add(currentQName))
             {
@@ -1330,7 +1340,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 clientDnssecOk);
         }
 
-        Log_ExceededCnameDepth(MaxCnameDepth, initialSpec.DomainName);
+        Log_ExceededCnameDepth(maxCnameDepth, initialSpec.DomainName);
         return BuildServfailMessage(initialSpec);
     }
 
@@ -1515,14 +1525,16 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
             SingleFlightResult directResult = await ExecuteModeLookupAsync(
                 qname, qtype, qclass, nsDepth, useEdns, dnssecOk, perExchangeTimeout, activeNsResolutions, callerToken,
-                checkingDisabled: checkingDisabled, skipDnssecValidation: nsDepth > 0, skipCacheStore: false, harvestSupplementary: true, isScrapeRequest: false);
+                checkingDisabled: checkingDisabled, skipDnssecValidation: nsDepth > 0, skipCacheStore: false, harvestSupplementary: true,
+                isScrapeRequest: UpstreamRequestContext.Current == UpstreamRequestPriority.BackgroundScrape);
 
             metrics.NetworkQueries += directResult.NetworkQueries;
             if (directResult.LastResponder is not null) metrics.LastResponder = directResult.LastResponder;
             return directResult;
         }
 
-        var sfKey = new SingleFlightKey(qname, qtype, qclass, dnssecOk, checkingDisabled);
+        UpstreamRequestPriority currentPriority = UpstreamRequestContext.Current;
+        var sfKey = new SingleFlightKey(qname, qtype, qclass, dnssecOk, checkingDisabled, currentPriority);
         object? currentReqId = DnsRequestContextAccessor.GetValue("RequestId");
         bool createdNew = false;
 
@@ -1635,6 +1647,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 return cachedStep!;
             }
 
+            using IDisposable priorityScope = UpstreamRequestContext.BeginScope(sfKey.Priority);
             using var sharedBudgetCts = new CancellationTokenSource(_options.Resolution.PerClientQueryBudget);
             var isolatedActiveNs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -1652,7 +1665,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 skipDnssecValidation: false,
                 skipCacheStore: false,
                 harvestSupplementary: true,
-                isScrapeRequest: false);
+                isScrapeRequest: sfKey.Priority == UpstreamRequestPriority.BackgroundScrape);
         }
         catch (OperationCanceledException)
         {
@@ -1698,7 +1711,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             skipDnssecValidation: true,
             skipCacheStore: true,
             harvestSupplementary: false,
-            isScrapeRequest: false);
+            isScrapeRequest: UpstreamRequestContext.Current == UpstreamRequestPriority.BackgroundScrape);
 
         return res.Message;
     }
@@ -2044,7 +2057,12 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         (string zoneCut, List<NsTarget> zoneServers) = FindClosestDelegation(qname, qtype);
         Log_IterativeStarting(qname, DnsTypes.FormatRecordType(qtype), zoneCut, zoneServers.Count, nsDepth);
 
-        for (int hop = 0; hop < MaxDelegationHops; hop++)
+        int maxDelegationHops = Math.Max(1, _options.Resolution.MaxDelegationHops);
+        int maxNsResolutionDepth = Math.Max(0, _options.Resolution.MaxNsResolutionDepth);
+        int maxUnreachableZoneEntries = Math.Max(100, _options.Resolution.MaxUnreachableZoneCacheEntries);
+        long unreachableZoneTtlMs = Math.Max(0L, UpstreamServerHealthManager.ToClampedMilliseconds(_options.Resolution.UnreachableZoneCacheTtl));
+
+        for (int hop = 0; hop < maxDelegationHops; hop++)
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -2052,6 +2070,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             }
 
             if (isScrapeRequest &&
+                unreachableZoneTtlMs > 0 &&
                 _unreachableZoneCache.TryGetValue(zoneCut, out long unreachableUntil) &&
                 Environment.TickCount64 < unreachableUntil)
             {
@@ -2089,7 +2108,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             totalNetworkQueries += hopQueries;
 
             // Fall back to resolving previously skipped glueless NS hostnames if all initial IPs failed.
-            if (acceptedResponse is null && hasUncachedNsNames && nsDepth < MaxNsResolutionDepth && !cancellationToken.IsCancellationRequested)
+            if (acceptedResponse is null && hasUncachedNsNames && nsDepth < maxNsResolutionDepth && !cancellationToken.IsCancellationRequested)
             {
                 Log_FallingBackToGluelessNs(candidateEndPoints.Count, zoneCut);
 
@@ -2128,17 +2147,18 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 string reason = lastErr ?? "no valid response";
                 Log_AllZoneServersFailed(zoneCut, qname, reason);
                 if (isScrapeRequest &&
+                    unreachableZoneTtlMs > 0 &&
                     !cancellationToken.IsCancellationRequested &&
                     !string.Equals(zoneCut, ".", StringComparison.Ordinal))
                 {
-                    if (_unreachableZoneCache.Count >= 10_000)
+                    if (_unreachableZoneCache.Count >= maxUnreachableZoneEntries)
                     {
                         ScrubTransientState();
                     }
 
-                    if (_unreachableZoneCache.Count < 10_000)
+                    if (_unreachableZoneCache.Count < maxUnreachableZoneEntries)
                     {
-                        _unreachableZoneCache[zoneCut] = Environment.TickCount64 + 30_000L;
+                        _unreachableZoneCache[zoneCut] = UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, unreachableZoneTtlMs);
                     }
                 }
                 return BuildFailureStepResult(wireSpec, totalNetworkQueries, null, reason);
@@ -2218,8 +2238,8 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             return new SingleFlightResult(acceptedResponse, totalNetworkQueries, respondingServer, zoneCut);
         }
 
-        Log_ExceededDelegationHops(MaxDelegationHops, qname);
-        return BuildFailureStepResult(wireSpec, totalNetworkQueries, null, $"Exceeded maximum delegation hops ({MaxDelegationHops}) resolving '{qname}'.");
+        Log_ExceededDelegationHops(maxDelegationHops, qname);
+        return BuildFailureStepResult(wireSpec, totalNetworkQueries, null, $"Exceeded maximum delegation hops ({maxDelegationHops}) resolving '{qname}'.");
     }
 
     private Task<(DnsMessage? Accepted, IPEndPoint? Responder, int QueriesSent, string? LastError)> QueryZoneCandidatesAsync(
@@ -2395,12 +2415,13 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         }
     }
 
-    private static string ResolveTerminalAliasTarget(string startQName, IReadOnlyList<DnsResourceRecord> answers)
+    private string ResolveTerminalAliasTarget(string startQName, IReadOnlyList<DnsResourceRecord> answers)
     {
         string cursor = startQName;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int maxCnameDepth = Math.Max(1, _options.Resolution.MaxCnameDepth);
 
-        for (int i = 0; i < MaxCnameDepth && seen.Add(cursor); i++)
+        for (int i = 0; i < maxCnameDepth && seen.Add(cursor); i++)
         {
             DnsResourceRecord? cname = answers.FirstOrDefault(r =>
                 r.Type == 5 &&
@@ -2448,8 +2469,9 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         bool storedAny = false;
         string cursor = startQName;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int maxCnameDepth = Math.Max(1, _options.Resolution.MaxCnameDepth);
 
-        for (int i = 0; i < MaxCnameDepth && seen.Add(cursor); i++)
+        for (int i = 0; i < maxCnameDepth && seen.Add(cursor); i++)
         {
             DnsResourceRecord? cname = msg.Answers.FirstOrDefault(r =>
                 r.Type == 5 &&
@@ -2659,7 +2681,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         rr.ParsedData is RrsigRecordData sig &&
         BinaryPrimitives.ReadUInt16BigEndian(sig.Header18.AsSpan(0, 2)) == coveredType;
 
-    private static bool TryCheckInlineTerminalNxDomain(
+    private bool TryCheckInlineTerminalNxDomain(
         DnsMessage msg,
         string startTarget,
         string answeringCut,
@@ -2671,7 +2693,8 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     {
         loopDetected = false;
         string cursor = startTarget;
-        for (int i = 0; i < MaxCnameDepth; i++)
+        int maxCnameDepth = Math.Max(1, _options.Resolution.MaxCnameDepth);
+        for (int i = 0; i < maxCnameDepth; i++)
         {
             DnsResourceRecord? nextCname = msg.Answers.FirstOrDefault(r =>
                 r.Type == 5 &&
@@ -2708,7 +2731,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         return false;
     }
 
-    private static bool TryResolveChainLocally(
+    private bool TryResolveChainLocally(
         IReadOnlyList<DnsResourceRecord> answers,
         string answeringCut,
         string startTarget,
@@ -2723,7 +2746,8 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     {
         loopDetected = false;
         string cursor = startTarget;
-        for (int i = 0; i < MaxCnameDepth; i++)
+        int maxCnameDepth = Math.Max(1, _options.Resolution.MaxCnameDepth);
+        for (int i = 0; i < maxCnameDepth; i++)
         {
             List<DnsResourceRecord> clientDirect = answers
                 .Where(r => DnsNameUtil.NormalizeFqdn(r.Name) == cursor &&
@@ -2862,7 +2886,8 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                                  allIps.Count == 0 ||
                                  allIps.All(ip => _healthManager.IsBackedOff(new IPEndPoint(ip, 53), now));
 
-        if (needMoreAddresses && uncachedNsNames.Count > 0 && nsDepth < MaxNsResolutionDepth)
+        int maxNsResolutionDepth = Math.Max(0, _options.Resolution.MaxNsResolutionDepth);
+        if (needMoreAddresses && uncachedNsNames.Count > 0 && nsDepth < maxNsResolutionDepth)
         {
             Log_ResolvingGluelessNs(zoneCut, nsDepth, uncachedNsNames.Count, forceResolveUncached);
 
@@ -3253,7 +3278,13 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         public override int GetHashCode() => HashCode.Combine(_owner, _type, _rawClass, _rdataHex);
     }
 
-    private sealed record SingleFlightKey(string QName, ushort QType, ushort QClass, bool DnssecOk, bool CheckingDisabled);
+    private sealed record SingleFlightKey(
+        string QName,
+        ushort QType,
+        ushort QClass,
+        bool DnssecOk,
+        bool CheckingDisabled,
+        UpstreamRequestPriority Priority);
 
     private sealed class SingleFlightEntry
     {

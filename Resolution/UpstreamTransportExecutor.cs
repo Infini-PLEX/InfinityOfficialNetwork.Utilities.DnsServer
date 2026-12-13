@@ -96,6 +96,10 @@ internal sealed partial class UpstreamTransportExecutor
             return (null, null, 0, "Canceled before upstream dispatch.");
         }
 
+        UpstreamRequestPriority effectivePriority = isScrapeRequest
+            ? UpstreamRequestPriority.BackgroundScrape
+            : UpstreamRequestContext.Current;
+
         int maxRetries = Math.Max(0, _options.Upstream.Retry.MaxRetries);
         int totalQueriesSent = 0;
         string? lastErr = null;
@@ -140,7 +144,7 @@ internal sealed partial class UpstreamTransportExecutor
                     dnssecOk,
                     checkingDisabled,
                     perExchangeTimeout,
-                    isScrapeRequest,
+                    effectivePriority,
                     isFinalRound,
                     validateResponse,
                     cancellationToken);
@@ -171,7 +175,7 @@ internal sealed partial class UpstreamTransportExecutor
 
         if (bestSoftFallback is { } chosenFallback)
         {
-            _healthManager.RecordEndpointSuccess(chosenFallback.Responder, chosenFallback.RttMs);
+            _healthManager.RecordEndpointSuccess(chosenFallback.Responder, chosenFallback.RttMs, effectivePriority);
             return (chosenFallback.Message, chosenFallback.Responder, totalQueriesSent, null);
         }
 
@@ -187,7 +191,7 @@ internal sealed partial class UpstreamTransportExecutor
         bool dnssecOk,
         bool checkingDisabled,
         TimeSpan perExchangeTimeout,
-        bool isScrapeRequest,
+        UpstreamRequestPriority priority,
         bool isFinalRound,
         Func<DnsQueryResult, IPEndPoint, bool, (bool Valid, string? Error)> validateResponse,
         CancellationToken cancellationToken)
@@ -213,7 +217,7 @@ internal sealed partial class UpstreamTransportExecutor
                 dnssecOk,
                 checkingDisabled,
                 perExchangeTimeout,
-                isScrapeRequest,
+                priority,
                 allowTcpFallbackForRejected,
                 validateResponse,
                 () => Interlocked.Increment(ref queriesSent),
@@ -248,7 +252,7 @@ internal sealed partial class UpstreamTransportExecutor
 
                 if (outcome.Accepted is not null)
                 {
-                    _healthManager.RecordEndpointSuccess(outcome.Responder, outcome.RttMs);
+                    _healthManager.RecordEndpointSuccess(outcome.Responder, outcome.RttMs, priority);
 
                     foreach ((Task<EndpointAttemptOutcome> otherTask, CancellationTokenSource otherCts) in pending)
                     {
@@ -297,7 +301,7 @@ internal sealed partial class UpstreamTransportExecutor
         bool dnssecOk,
         bool checkingDisabled,
         TimeSpan perExchangeTimeout,
-        bool isScrapeRequest,
+        UpstreamRequestPriority priority,
         bool allowTcpFallbackForRejected,
         Func<DnsQueryResult, IPEndPoint, bool, (bool Valid, string? Error)> validateResponse,
         Action onSent,
@@ -306,15 +310,6 @@ internal sealed partial class UpstreamTransportExecutor
         if (cancellationToken.IsCancellationRequested)
         {
             return EndpointAttemptOutcome.Canceled(ep);
-        }
-
-        if (isScrapeRequest)
-        {
-            bool permitted = await _healthManager.WaitForScrapePermitAsync(ep, cancellationToken);
-            if (!permitted || cancellationToken.IsCancellationRequested)
-            {
-                return EndpointAttemptOutcome.Canceled(ep);
-            }
         }
 
         Log_QueryingEndpoint(
@@ -338,7 +333,7 @@ internal sealed partial class UpstreamTransportExecutor
             dnssecOk,
             checkingDisabled,
             perExchangeTimeout,
-            isScrapeRequest,
+            priority,
             allowTcpFallbackForRejected,
             cancellationToken);
 
@@ -352,7 +347,7 @@ internal sealed partial class UpstreamTransportExecutor
             }
 
             string failReason = exchange.ErrorMessage ?? exchange.Status.ToString();
-            _healthManager.RecordEndpointFailure(ep, failReason, isScrapeRequest);
+            _healthManager.RecordEndpointFailure(ep, failReason, priority);
             return EndpointAttemptOutcome.Failed(ep, rttMs, failReason);
         }
 
@@ -370,7 +365,7 @@ internal sealed partial class UpstreamTransportExecutor
         }
 
         string rejectReason = validationErr ?? "Rejected invalid upstream DNS response";
-        _healthManager.RecordEndpointFailure(ep, rejectReason, isScrapeRequest);
+        _healthManager.RecordEndpointFailure(ep, rejectReason, priority);
         Log_UpstreamResponseRejected(ep, zoneCutLabel, wireSpec.DomainName, rejectReason);
         return EndpointAttemptOutcome.Failed(ep, rttMs, rejectReason);
     }
@@ -383,7 +378,7 @@ internal sealed partial class UpstreamTransportExecutor
         bool dnssecOk,
         bool checkingDisabled,
         TimeSpan perExchangeTimeout,
-        bool isScrapeRequest,
+        UpstreamRequestPriority priority,
         bool allowTcpFallbackForRejected,
         CancellationToken cancellationToken)
     {
@@ -404,7 +399,8 @@ internal sealed partial class UpstreamTransportExecutor
                 dnssecOk,
                 perExchangeTimeout,
                 cancellationToken,
-                checkingDisabled);
+                checkingDisabled,
+                priority);
         }
 
         var udpCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -416,6 +412,7 @@ internal sealed partial class UpstreamTransportExecutor
             dnssecOk,
             checkingDisabled,
             perExchangeTimeout,
+            priority,
             udpCts.Token);
 
         using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -463,7 +460,8 @@ internal sealed partial class UpstreamTransportExecutor
                 dnssecOk,
                 perExchangeTimeout,
                 cancellationToken,
-                checkingDisabled);
+                checkingDisabled,
+                priority);
         }
 
         if (cancellationToken.IsCancellationRequested)
@@ -495,7 +493,8 @@ internal sealed partial class UpstreamTransportExecutor
                     dnssecOk,
                     perExchangeTimeout,
                     cancellationToken,
-                    checkingDisabled);
+                    checkingDisabled,
+                    priority);
             }
 
             return waitedUdp;
@@ -505,7 +504,7 @@ internal sealed partial class UpstreamTransportExecutor
         Log_UpstreamUdpFallbackTcp(ep, wireSpec.DomainName, $"{fallbackMs}ms timeout elapsed; opening TCP in parallel");
 
         // Launch pooled TCP with CancellationToken.None for live queries so TCP finishes opening in the pool
-        // even if UDP wins first; pass cancellationToken for scrapes so aborted scrapes drop cleanly.
+        // even if UDP wins first; pass cancellationToken for background traffic so aborted scrapes/refreshes drop cleanly.
         Task<UpstreamExchangeResult> tcpTask = _pool.QueryEndPointAsync(
             ep,
             wireSpec,
@@ -513,8 +512,9 @@ internal sealed partial class UpstreamTransportExecutor
             useEdns,
             dnssecOk,
             perExchangeTimeout,
-            isScrapeRequest ? cancellationToken : CancellationToken.None,
-            checkingDisabled);
+            priority == UpstreamRequestPriority.LiveClient ? CancellationToken.None : cancellationToken,
+            checkingDisabled,
+            priority);
 
         using var cancelSignal = new CancellationSignal(cancellationToken);
         Task cancelSignalTask = cancelSignal.Task;
@@ -574,7 +574,8 @@ internal sealed partial class UpstreamTransportExecutor
                     dnssecOk,
                     perExchangeTimeout,
                     cancellationToken,
-                    checkingDisabled);
+                    checkingDisabled,
+                    priority);
             }
         }
         else
@@ -593,11 +594,12 @@ internal sealed partial class UpstreamTransportExecutor
         bool dnssecOk,
         bool checkingDisabled,
         TimeSpan perExchangeTimeout,
+        UpstreamRequestPriority priority,
         CancellationToken cancellationToken)
     {
         bool attemptEdns = useEdns;
         long clampedTimeoutMs = Math.Max(1L, UpstreamServerHealthManager.ToClampedMilliseconds(perExchangeTimeout));
-        long deadlineTicks = UpstreamServerHealthManager.AddTickDurationClamped(Environment.TickCount64, clampedTimeoutMs);
+        long deadlineTicks = 0;
         ushort udpPayloadSize = (ushort)Math.Clamp(_options.Listener.MaxResponseUdpSize, 512, 4096);
 
         for (int ednsAttempt = 0; ednsAttempt < 2; ednsAttempt++)
@@ -607,7 +609,25 @@ internal sealed partial class UpstreamTransportExecutor
                 return UpstreamExchangeResult.Failed(TcpWorkerExchangeStatus.Canceled, "UDP query canceled.");
             }
 
-            long remainingMs = deadlineTicks - Environment.TickCount64;
+            // Acquire a fresh request-level upstream permit before each UDP packet transmission (including EDNS fallback).
+            using UpstreamServerHealthManager.UpstreamRequestPermit? permit = await _healthManager.AcquireUpstreamRequestPermitAsync(
+                ep,
+                priority,
+                cancellationToken);
+            if (permit is null || cancellationToken.IsCancellationRequested)
+            {
+                return UpstreamExchangeResult.Failed(
+                    TcpWorkerExchangeStatus.Canceled,
+                    $"UDP query to {ep} canceled while waiting for upstream request permit.");
+            }
+
+            long attemptNowTicks = Environment.TickCount64;
+            if (deadlineTicks == 0)
+            {
+                deadlineTicks = UpstreamServerHealthManager.AddTickDurationClamped(attemptNowTicks, clampedTimeoutMs);
+            }
+
+            long remainingMs = deadlineTicks - attemptNowTicks;
             if (remainingMs <= 0)
             {
                 return UpstreamExchangeResult.Failed(

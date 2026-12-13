@@ -131,6 +131,9 @@ internal sealed class TcpQueryWorkItem
     /// <summary><see langword="true"/> for internal RFC 8490 DSO or dummy DNS keep-alive probes; <see langword="false"/> for client queries.</summary>
     public bool IsInternalProbe { get; set; }
 
+    /// <summary><see langword="true"/> for live client queries prioritized ahead of background refresh/scrape items.</summary>
+    public bool IsLivePriority { get; init; }
+
     /// <summary><see langword="true"/> if aborted explicitly by the caller (e.g., hedging winner canceled runner-up or shutdown).</summary>
     public bool IsCancelled => Volatile.Read(ref _cancelled) != 0;
 

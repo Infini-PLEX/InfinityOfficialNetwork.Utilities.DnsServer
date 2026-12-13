@@ -28,6 +28,12 @@ internal sealed class DnsLoggingOptions
     /// <summary>Interval in seconds for periodic upstream server request health statistics logging (<c>0</c> disables periodic upstream stats logs).</summary>
     public int UpstreamStatsIntervalSeconds { get; set; } = 60;
 
+    /// <summary>Maximum number of upstream endpoints displayed in each periodic upstream health summary (default <c>50</c>).</summary>
+    public int TopUpstreamServersLimit { get; set; } = 50;
+
+    /// <summary>Bounded asynchronous log message queue capacity before drop-write backpressure activates (default <c>10000</c>).</summary>
+    public int LogChannelCapacity { get; set; } = 10_000;
+
     /// <summary>Enables <c>Debug</c>-level logging and periodic telemetry output in Release builds.</summary>
     public bool Verbose { get; set; } = false;
 }

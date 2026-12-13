@@ -23,14 +23,12 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Hosting;
 /// <para>
 /// <b>Contract:</b> Emits periodic aggregate telemetry when <see cref="DnsLoggingOptions.TelemetryIntervalSeconds"/>
 /// is positive and <see cref="DnsLoggingOptions.Verbose"/> (or <see cref="LogLevel.Debug"/>) is active,
-/// and emits top-50 per-upstream-server health tickers (<see cref="Models.UpstreamEndpointStats"/>) every
+/// and emits top-<see cref="DnsLoggingOptions.TopUpstreamServersLimit"/> per-upstream-server health tickers (<see cref="Models.UpstreamEndpointStats"/>) every
 /// <see cref="DnsLoggingOptions.UpstreamStatsIntervalSeconds"/> seconds at <see cref="LogLevel.Information"/>.
 /// </para>
 /// </remarks>
 internal sealed partial class DnsServerTelemetryService : BackgroundService
 {
-    private const int TopUpstreamServersLimit = 50;
-
     private readonly IDnsTcpConnectionPool _pool;
     private readonly IDnsRecordCache _cache;
     private readonly IDnsRecursiveResolver _resolver;
@@ -159,12 +157,13 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
                         lastUpstreamStatsTicks = nowTicks;
 
                         IReadOnlyList<Models.UpstreamEndpointStats> endpointStats = _resolver.GetUpstreamEndpointStatsSnapshot();
+                        int topLimit = Math.Max(1, _options.Logging.TopUpstreamServersLimit);
                         List<Models.UpstreamEndpointStats> topServers = endpointStats
                             .Where(ep => ep.TotalRequests > 0)
                             .OrderByDescending(ep => ep.TotalRequests)
                             .ThenByDescending(ep => ep.SuccessfulRequests)
                             .ThenBy(ep => ep.EndPoint.ToString(), StringComparer.Ordinal)
-                            .Take(TopUpstreamServersLimit)
+                            .Take(topLimit)
                             .ToList();
 
                         if (topServers.Count > 0)

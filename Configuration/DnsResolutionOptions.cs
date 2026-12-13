@@ -38,4 +38,19 @@ internal sealed class DnsResolutionOptions
 
     /// <summary>Optional resolution-section override for server-wide IPv6 support.</summary>
     public bool? EnableIPv6 { get; set; }
+
+    /// <summary>Maximum sequential CNAME/DNAME alias hops followed per lookup (default <c>16</c>).</summary>
+    public int MaxCnameDepth { get; set; } = 16;
+
+    /// <summary>Maximum iterative zone delegation hops followed per lookup (default <c>24</c>).</summary>
+    public int MaxDelegationHops { get; set; } = 24;
+
+    /// <summary>Maximum nested glueless nameserver resolution depth (default <c>6</c>).</summary>
+    public int MaxNsResolutionDepth { get; set; } = 6;
+
+    /// <summary>Duration during which background scrapes skip a zone cut whose nameservers all failed (default <c>30s</c>).</summary>
+    public TimeSpan UnreachableZoneCacheTtl { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>Maximum entries held in the transient scrape unreachable-zone backoff map (default <c>50000</c>).</summary>
+    public int MaxUnreachableZoneCacheEntries { get; set; } = 50_000;
 }

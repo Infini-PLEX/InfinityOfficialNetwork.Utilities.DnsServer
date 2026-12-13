@@ -39,11 +39,6 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Hosting;
 /// </remarks>
 internal sealed partial class DnsCacheScrubberService : BackgroundService
 {
-    private const int MaxConcurrentPriorityRefreshes = 8;
-    private const int MaxConcurrentDomainScrapes = 2;
-    private const long PriorityDomainsPersistIntervalMs = 60_000L;
-    private const string PriorityDomainsFileName = "PRIORITY_DOMAINS.txt";
-
     private readonly IDnsRecordCache _cache;
     private readonly IDnssecValidator _dnssecValidator;
     private readonly IDnsRecursiveResolver _resolver;
@@ -53,6 +48,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
     private readonly ConcurrentDictionary<Task, byte> _activeScrapeTasks = new();
     private readonly ConcurrentDictionary<(string Domain, ushort QClass, bool DnssecOk), int> _consecutiveScrapeFailures = new();
     private readonly ConcurrentDictionary<(string Domain, ushort QClass, bool DnssecOk), (long ReleaseAtTicks, DomainScrapeTarget Target)> _deferredScrapes = new();
+    private long _lastPersistedPriorityVersion = -1;
 
     /// <summary>
     /// Initializes a new <see cref="DnsCacheScrubberService"/> bound to cache, validator, resolver, upstream health manager, options, and logger services.
@@ -80,8 +76,9 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
     }
 
     /// <summary>
-    /// Launches the dedicated priority-domain scrape channel worker alongside the periodic expired-entry scrubbing,
-    /// priority pre-expiry refresh, and unconditional cache statistics reporting loop until host shutdown.
+    /// Launches dedicated independent workers for priority-domain zone scraping, proactive priority pre-expiry refreshes,
+    /// cache statistics emission, non-blocking startup priority domain loading, and fast periodic expired-entry scrubbing
+    /// and dirty-checked disk persistence until host shutdown.
     /// </summary>
     /// <param name="stoppingToken">Cancellation token signaled when the generic host shuts down.</param>
     /// <returns>A task representing the background scrubber service lifetime.</returns>
@@ -102,17 +99,22 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
             _options.Cache.MaxRecordCacheEntries);
 
         long scrubIntervalMs = Math.Max(1, _options.Cache.ScrubberIntervalSeconds) * 1000L;
+        long persistIntervalMs = Math.Max(5_000L, UpstreamServerHealthManager.ToClampedMilliseconds(_options.Cache.PriorityDomainsPersistInterval));
+        int maxConcurrentScrapes = Math.Max(1, _options.Cache.MaxConcurrentDomainScrapes);
         long lastScrubTicks = Environment.TickCount64;
         long lastPriorityPersistTicks = lastScrubTicks;
 
         using var workerCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        using var scrapeGate = new SemaphoreSlim(MaxConcurrentDomainScrapes, MaxConcurrentDomainScrapes);
+        using var scrapeGate = new SemaphoreSlim(maxConcurrentScrapes, maxConcurrentScrapes);
         Task? scrapeConsumerTask = null;
         Task? cacheStatsTask = null;
+        Task? priorityRefreshTask = null;
+        Task? startupLoadTask = null;
 
         try
         {
-            // Spin up dedicated background tasks for domain scrapes and cache stats emission so priority refreshes never stall stats logging.
+            // Run scrape consumption, priority pre-expiry refreshes, cache stats logging, and startup disk loading
+            // on independent tasks so fast scrubbing, persistence, and stats reporting never stall behind network I/O.
             using (ExecutionContext.SuppressFlow())
             {
                 scrapeConsumerTask = Task.Run(
@@ -122,22 +124,24 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                 cacheStatsTask = Task.Run(
                     () => RunCacheStatsLoopAsync(workerCts.Token),
                     CancellationToken.None);
-            }
 
-            // Load persisted priority domains from disk at startup and immediately schedule full individual record scrapes.
-            LoadAndScrapePriorityDomainsOnStartup();
+                priorityRefreshTask = Task.Run(
+                    () => RunPriorityRefreshLoopAsync(workerCts.Token),
+                    CancellationToken.None);
+
+                startupLoadTask = Task.Run(
+                    () => LoadAndScrapePriorityDomainsOnStartupAsync(workerCts.Token),
+                    CancellationToken.None);
+            }
 
             while (!stoppingToken.IsCancellationRequested)
             {
                 try
                 {
-                    // Phase 1 & 2: Refresh expiring priority records BEFORE sweeping expired entries so observed records stay warm.
                     long nowTicks = Environment.TickCount64;
                     if (nowTicks - lastScrubTicks >= scrubIntervalMs)
                     {
                         lastScrubTicks = nowTicks;
-
-                        await RefreshExpiringPriorityDomainsAsync(workerCts.Token);
 
                         int evictedCacheEntries = _cache.ScrubExpiredEntries();
                         int evictedZoneStates = _dnssecValidator.ScrubExpiredZoneTrustStates();
@@ -148,21 +152,21 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                         }
                     }
 
-                    // Phase 3: Persist the Priority Domain List to PRIORITY_DOMAINS.txt every 60 seconds.
+                    // Persist the Priority Domain List to disk when changed on configured interval.
                     nowTicks = Environment.TickCount64;
-                    if (nowTicks - lastPriorityPersistTicks >= PriorityDomainsPersistIntervalMs)
+                    if (nowTicks - lastPriorityPersistTicks >= persistIntervalMs)
                     {
                         lastPriorityPersistTicks = nowTicks;
                         PersistPriorityDomainsToDisk();
                     }
 
-                    // Phase 4: Re-enqueue any priority domains whose 10-minute consecutive-failure deferral timer has elapsed.
+                    // Re-enqueue any priority domains whose 10-minute consecutive-failure deferral timer has elapsed.
                     nowTicks = Environment.TickCount64;
                     long nextDeferredRemainingMs = ReleaseDueDeferredScrapes(nowTicks);
 
                     nowTicks = Environment.TickCount64;
                     long scrubRemainingMs = Math.Max(0L, (lastScrubTicks + scrubIntervalMs) - nowTicks);
-                    long persistRemainingMs = Math.Max(0L, (lastPriorityPersistTicks + PriorityDomainsPersistIntervalMs) - nowTicks);
+                    long persistRemainingMs = Math.Max(0L, (lastPriorityPersistTicks + persistIntervalMs) - nowTicks);
                     long waitMs = Math.Min(scrubRemainingMs, Math.Min(persistRemainingMs, nextDeferredRemainingMs));
 
                     if (waitMs > 0)
@@ -188,6 +192,36 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         finally
         {
             workerCts.Cancel();
+
+            if (startupLoadTask is not null)
+            {
+                try
+                {
+                    await startupLoadTask;
+                }
+                catch (OperationCanceledException) when (workerCts.IsCancellationRequested)
+                {
+                }
+                catch (Exception ex)
+                {
+                    Log_ScrubberShutdownWarning(ex, "startup loader task");
+                }
+            }
+
+            if (priorityRefreshTask is not null)
+            {
+                try
+                {
+                    await priorityRefreshTask;
+                }
+                catch (OperationCanceledException) when (workerCts.IsCancellationRequested)
+                {
+                }
+                catch (Exception ex)
+                {
+                    Log_ScrubberShutdownWarning(ex, "priority refresh task");
+                }
+            }
 
             if (cacheStatsTask is not null)
             {
@@ -243,7 +277,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
 
     /// <summary>
     /// Dedicated background channel consumer reading promoted <see cref="DomainScrapeTarget"/> items from <see cref="_cache"/>
-    /// and launching bounded concurrent zone scrapes without blocking caller threads or timer ticks.
+    /// and launching bounded concurrent zone scrapes evenly spread across each minute without blocking live client traffic.
     /// </summary>
     /// <param name="scrapeGate">Semaphore bounding simultaneous background domain scrape operations.</param>
     /// <param name="stoppingToken">Host shutdown cancellation token.</param>
@@ -257,15 +291,42 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
 
         try
         {
+            long initialDelayMs = UpstreamServerHealthManager.ToClampedMilliseconds(_options.Cache.StartupScrapeInitialDelay);
+            if (initialDelayMs > 0 && !await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(initialDelayMs), stoppingToken))
+            {
+                return;
+            }
+
+            int domainsPerMinute = _options.Cache.MaxScrapeDomainsPerMinute;
+            double domainIntervalMs = domainsPerMinute > 0 ? 60_000.0 / domainsPerMinute : 0.0;
+            double nextSlotTicks = Environment.TickCount64;
+
             await foreach (DomainScrapeTarget target in _cache.ReadAllScrapeTargetsAsync(stoppingToken))
             {
-                // Yield briefly while live client traffic is active so startup/backlog scrapes never contend with client queries.
-                for (int yieldStep = 0; yieldStep < 30 && (_healthManager.HasActiveClientTraffic || _healthManager.IsClientQueryingDomain(target.Domain)); yieldStep++)
+                // Yield while live client traffic is active or within its quiet window so startup/backlog scrapes never contend with client queries.
+                for (int yieldStep = 0; yieldStep < 50 && (_healthManager.IsClientTrafficRecentlyActive() || _healthManager.IsClientQueryingDomain(target.Domain)); yieldStep++)
                 {
                     if (!await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(100), stoppingToken))
                     {
                         return;
                     }
+                }
+
+                // Spread domain scrapes evenly across the 60-second minute instead of bursting the channel at startup.
+                if (domainIntervalMs > 0.0)
+                {
+                    long nowTicks = Environment.TickCount64;
+                    if (nowTicks < (long)nextSlotTicks)
+                    {
+                        long waitMs = (long)Math.Ceiling(nextSlotTicks - nowTicks);
+                        if (waitMs > 0 && !await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(waitMs), stoppingToken))
+                        {
+                            return;
+                        }
+                    }
+
+                    long afterWaitTicks = Environment.TickCount64;
+                    nextSlotTicks = Math.Max(afterWaitTicks, nextSlotTicks) + domainIntervalMs;
                 }
 
                 await scrapeGate.WaitAsync(stoppingToken);
@@ -290,9 +351,6 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                 {
                     _activeScrapeTasks.TryRemove(scrapeTask, out _);
                 }
-
-                // Inter-domain pacing delay to smooth upstream bursts when loading hundreds of startup domains.
-                await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(50), stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -368,7 +426,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
             return;
         }
 
-        if (outcome == DnsScrapeOutcome.Skipped && _healthManager.HasActiveClientTraffic)
+        if (outcome == DnsScrapeOutcome.Skipped && _healthManager.IsClientTrafficRecentlyActive())
         {
             // Requeue at the tail without advancing the failure streak when yielded to a live client lookup.
             _ = _cache.EnqueueDomainScrape(
@@ -469,8 +527,48 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
     }
 
     /// <summary>
-    /// Fetches eligible priority domain refresh targets (using the 75%-elapsed / 10-minute-prior rule)
-    /// and refreshes them with bounded concurrency under isolated internal scopes.
+    /// Independent background timer loop driving proactive pre-expiry refreshes for expiring priority domain records
+    /// on <see cref="DnsCacheOptions.ScrubberIntervalSeconds"/> cadence without stalling cache scrubbing or statistics emission.
+    /// </summary>
+    /// <param name="stoppingToken">Linked shutdown cancellation token.</param>
+    /// <returns>A task completing when host shutdown is signaled.</returns>
+    private async Task RunPriorityRefreshLoopAsync(CancellationToken stoppingToken)
+    {
+        using IDisposable? scope = _logger.BeginScope(new DnsLogScope(
+            ("ScopeType", "Internal"),
+            ("InternalScope", "DnsCacheScrubber.PriorityRefreshLoop"),
+            ("Component", nameof(DnsCacheScrubberService))));
+
+        int intervalSeconds = Math.Max(1, _options.Cache.ScrubberIntervalSeconds);
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(intervalSeconds));
+
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stoppingToken))
+            {
+                try
+                {
+                    await RefreshExpiringPriorityDomainsAsync(stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Log_ScrubberIterationUnexpectedError(ex, ex.Message);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Normal termination when host signals shutdown.
+        }
+    }
+
+    /// <summary>
+    /// Fetches eligible priority domain refresh targets (sorted earliest-expiring first and bounded by config)
+    /// and executes them via a fixed worker pool with smooth 60-second leaky-bucket pacing and live-client yielding.
     /// </summary>
     /// <param name="stoppingToken">Host shutdown cancellation token.</param>
     /// <returns>A task completing when the current batch of priority refreshes settles.</returns>
@@ -485,21 +583,77 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
 
         Log_PriorityTargetsFound(targets.Count);
 
-        using var concurrencyGate = new SemaphoreSlim(MaxConcurrentPriorityRefreshes, MaxConcurrentPriorityRefreshes);
-        var refreshTasks = new List<Task>(targets.Count);
+        int workerCount = Math.Min(Math.Max(1, _options.Cache.MaxConcurrentPriorityRefreshes), targets.Count);
+        int refreshRpm = _options.Cache.MaxPriorityRefreshesPerMinute;
+        double refreshIntervalMs = refreshRpm > 0 ? 60_000.0 / refreshRpm : 0.0;
+        double nextSlotTicks = Environment.TickCount64;
+        int nextTargetIndex = -1;
 
-        // Suppress ExecutionContext flow cleanly before spawning per-target refresh tasks.
-        using (ExecutionContext.SuppressFlow())
+        using var paceGate = new SemaphoreSlim(1, 1);
+
+        async Task RunRefreshWorkerAsync()
         {
-            foreach (PriorityDomainRefreshTarget target in targets)
+            while (!stoppingToken.IsCancellationRequested)
             {
-                refreshTasks.Add(Task.Run(
-                    () => RefreshSingleTargetAsync(target, concurrencyGate, stoppingToken),
-                    CancellationToken.None));
+                int index = Interlocked.Increment(ref nextTargetIndex);
+                if (index >= targets.Count)
+                {
+                    return;
+                }
+
+                PriorityDomainRefreshTarget target = targets[index];
+
+                // Yield briefly during active live client bursts when the record still has comfortable headroom before expiry.
+                if (target.EffectiveTtlMs == 0 || target.RemainingMs > 5_000L)
+                {
+                    for (int yieldStep = 0; yieldStep < 10 && _healthManager.IsClientTrafficRecentlyActive(); yieldStep++)
+                    {
+                        if (!await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(50), stoppingToken))
+                        {
+                            return;
+                        }
+                    }
+                }
+
+                // Smoothly pace priority refreshes across the full 60-second minute without reserving unused future slots.
+                if (refreshIntervalMs > 0.0)
+                {
+                    await paceGate.WaitAsync(stoppingToken);
+                    try
+                    {
+                        long nowTicks = Environment.TickCount64;
+                        if (nowTicks < (long)nextSlotTicks)
+                        {
+                            long waitMs = (long)Math.Ceiling(nextSlotTicks - nowTicks);
+                            if (waitMs > 0 && !await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(waitMs), stoppingToken))
+                            {
+                                return;
+                            }
+                        }
+
+                        long afterWaitTicks = Environment.TickCount64;
+                        nextSlotTicks = Math.Max(afterWaitTicks, nextSlotTicks) + refreshIntervalMs;
+                    }
+                    finally
+                    {
+                        paceGate.Release();
+                    }
+                }
+
+                await RefreshSingleTargetAsync(target, stoppingToken);
             }
         }
 
-        await Task.WhenAll(refreshTasks);
+        var workers = new Task[workerCount];
+        using (ExecutionContext.SuppressFlow())
+        {
+            for (int i = 0; i < workerCount; i++)
+            {
+                workers[i] = Task.Run(RunRefreshWorkerAsync, CancellationToken.None);
+            }
+        }
+
+        await Task.WhenAll(workers);
     }
 
     /// <summary>
@@ -507,12 +661,10 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
     /// and updates refresh cooldown bookkeeping so short-TTL entries do not spin continuously.
     /// </summary>
     /// <param name="target">Priority target descriptor to refresh.</param>
-    /// <param name="gate">Concurrency limiter bounding simultaneous upstream refreshes.</param>
     /// <param name="stoppingToken">Host shutdown cancellation token.</param>
     /// <returns>A task representing completion of this target refresh.</returns>
     private async Task RefreshSingleTargetAsync(
         PriorityDomainRefreshTarget target,
-        SemaphoreSlim gate,
         CancellationToken stoppingToken)
     {
         string qtypeName = DnsTypes.FormatRecordType(target.QType);
@@ -522,12 +674,8 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
             ("PriorityDomain", target.Domain),
             ("PriorityQType", qtypeName)));
 
-        bool acquired = false;
         try
         {
-            await gate.WaitAsync(stoppingToken);
-            acquired = true;
-
             _cache.MarkPriorityRefreshAttempt(target, Environment.TickCount64);
             Log_RefreshingPriorityRecord(target.Domain, qtypeName, target.RemainingMs);
 
@@ -549,13 +697,6 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         catch (Exception ex)
         {
             Log_PriorityRefreshUnexpectedFailure(ex, target.Domain, qtypeName, ex.Message);
-        }
-        finally
-        {
-            if (acquired)
-            {
-                gate.Release();
-            }
         }
     }
 
@@ -623,14 +764,32 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         }
     }
 
-    /// <summary>
-    /// Reads persisted priority domain names from <c>PRIORITY_DOMAINS.txt</c> in the working directory at startup,
-    /// registers each valid domain on the Priority Domain List, and immediately enqueues each domain for full
-    /// individual record-type scraping in the background worker.
-    /// </summary>
-    private void LoadAndScrapePriorityDomainsOnStartup()
+    private string ResolvePriorityDomainsFilePath()
     {
-        string filePath = Path.Combine(Directory.GetCurrentDirectory(), PriorityDomainsFileName);
+        string configured = string.IsNullOrWhiteSpace(_options.Cache.PriorityDomainsFilePath)
+            ? "PRIORITY_DOMAINS.txt"
+            : _options.Cache.PriorityDomainsFilePath.Trim();
+
+        return Path.IsPathRooted(configured)
+            ? configured
+            : Path.Combine(Directory.GetCurrentDirectory(), configured);
+    }
+
+    /// <summary>
+    /// Asynchronously loads persisted priority domain names from <see cref="DnsCacheOptions.PriorityDomainsFilePath"/>
+    /// without blocking service startup or live client queries, registers them on the Priority Domain List, and waits
+    /// for startup settle before enqueueing uncached/all-type background scrapes.
+    /// </summary>
+    /// <param name="stoppingToken">Linked shutdown cancellation token.</param>
+    /// <returns>A task completing when startup priority domain registration and queueing finishes.</returns>
+    private async Task LoadAndScrapePriorityDomainsOnStartupAsync(CancellationToken stoppingToken)
+    {
+        using IDisposable? loadScope = _logger.BeginScope(new DnsLogScope(
+            ("ScopeType", "Internal"),
+            ("InternalScope", "DnsCacheScrubber.StartupLoader"),
+            ("Component", nameof(DnsCacheScrubberService))));
+
+        string filePath = ResolvePriorityDomainsFilePath();
         if (!File.Exists(filePath))
         {
             return;
@@ -638,31 +797,83 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
 
         try
         {
-            string[] lines = File.ReadAllLines(filePath);
+            var domainsToQueue = new List<string>();
             int loadedCount = 0;
-            int queuedCount = 0;
+            int lineIndex = 0;
+            bool hadInvalidLines = false;
             bool dnssecOk = _options.Dnssec.Enabled;
 
-            foreach (string rawLine in lines)
+            using (var reader = new StreamReader(filePath))
             {
-                string trimmed = rawLine.Trim();
-                if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith('#'))
+                string? rawLine;
+                while ((rawLine = await reader.ReadLineAsync(stoppingToken)) is not null)
                 {
-                    continue;
+                    if ((++lineIndex & 511) == 0)
+                    {
+                        await Task.Yield();
+                    }
+
+                    string trimmed = rawLine.Trim();
+                    if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith('#'))
+                    {
+                        continue;
+                    }
+
+                    if (!DnsNameUtil.TryParseWireLabels(trimmed, out _, out string? parseError))
+                    {
+                        hadInvalidLines = true;
+                        Log_PriorityFileInvalidDomain(trimmed, parseError ?? "Invalid domain syntax.");
+                        continue;
+                    }
+
+                    if (_cache.PromoteToPriorityDomainList(trimmed))
+                    {
+                        loadedCount++;
+                    }
+
+                    domainsToQueue.Add(DnsNameUtil.NormalizeFqdn(trimmed));
+                }
+            }
+
+            if (!hadInvalidLines)
+            {
+                Interlocked.CompareExchange(ref _lastPersistedPriorityVersion, _cache.PriorityDomainsVersion, -1);
+            }
+
+            if (domainsToQueue.Count == 0)
+            {
+                return;
+            }
+
+            long initialDelayMs = UpstreamServerHealthManager.ToClampedMilliseconds(_options.Cache.StartupScrapeInitialDelay);
+            if (initialDelayMs > 0 && !await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(initialDelayMs), stoppingToken))
+            {
+                return;
+            }
+
+            // Step aside briefly if live client traffic is active right at startup before flooding the scrape queue.
+            for (int step = 0; step < 30 && _healthManager.IsClientTrafficRecentlyActive(); step++)
+            {
+                if (!await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(100), stoppingToken))
+                {
+                    return;
+                }
+            }
+
+            int queuedCount = 0;
+            for (int i = 0; i < domainsToQueue.Count; i++)
+            {
+                if (stoppingToken.IsCancellationRequested)
+                {
+                    return;
                 }
 
-                if (!DnsNameUtil.TryParseWireLabels(trimmed, out _, out string? parseError))
+                if ((i & 511) == 0 && i > 0)
                 {
-                    Log_PriorityFileInvalidDomain(trimmed, parseError ?? "Invalid domain syntax.");
-                    continue;
+                    await Task.Yield();
                 }
 
-                if (_cache.PromoteToPriorityDomainList(trimmed))
-                {
-                    loadedCount++;
-                }
-
-                if (_cache.EnqueueDomainScrape(trimmed, qclass: 1, dnssecOk, bypassMaximizeCheck: true))
+                if (_cache.EnqueueDomainScrape(domainsToQueue[i], qclass: 1, dnssecOk, bypassMaximizeCheck: true))
                 {
                     queuedCount++;
                 }
@@ -673,6 +884,10 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                 Log_PriorityFileLoaded(filePath, loadedCount, queuedCount);
             }
         }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Normal termination during shutdown.
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Log_PriorityFileReadFailed(ex, filePath, ex.Message);
@@ -680,19 +895,32 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
     }
 
     /// <summary>
-    /// Atomically persists all domains currently promoted to the Priority Domain List to
-    /// <c>PRIORITY_DOMAINS.txt</c> in the current working directory (one domain per line).
+    /// Atomically persists the Priority Domain List to <see cref="DnsCacheOptions.PriorityDomainsFilePath"/>
+    /// only when new domains have been promoted since the last successful disk synchronization.
     /// </summary>
     private void PersistPriorityDomainsToDisk()
     {
-        string targetPath = Path.Combine(Directory.GetCurrentDirectory(), PriorityDomainsFileName);
+        long currentVersion = _cache.PriorityDomainsVersion;
+        if (currentVersion == Volatile.Read(ref _lastPersistedPriorityVersion) || currentVersion == 0)
+        {
+            return;
+        }
+
+        string targetPath = ResolvePriorityDomainsFilePath();
         string tempPath = $"{targetPath}.tmp";
 
         try
         {
+            string? parentDir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
+
             IReadOnlyList<string> domains = _cache.GetPriorityDomainsSnapshot();
             File.WriteAllLines(tempPath, domains);
             File.Move(tempPath, targetPath, overwrite: true);
+            Volatile.Write(ref _lastPersistedPriorityVersion, currentVersion);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

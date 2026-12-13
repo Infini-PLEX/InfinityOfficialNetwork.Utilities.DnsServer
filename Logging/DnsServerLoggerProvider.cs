@@ -35,9 +35,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
     private const uint EnableQuickEditMode = 0x0040;
     private const uint EnableExtendedFlags = 0x0080;
 
-    // Buffer capacity for pending log messages before dropping to protect server throughput.
-    private const int ChannelCapacity = 10_000;
-
     private const string AnsiReset = "\x1b[0m";
     private const string AnsiBold = "\x1b[1m";
     private const string AnsiDim = "\x1b[90m";
@@ -68,9 +65,11 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
     /// configures ANSI terminal modes, and disables Windows QuickEdit pause behavior.
     /// </summary>
     /// <param name="runtimeControl">Runtime control specifying request logging toggles and audit log file path.</param>
-    public DnsServerLoggerProvider(DnsServerRuntimeControl runtimeControl)
+    /// <param name="channelCapacity">Configured bounded log channel capacity (<c>&gt;= 100</c>).</param>
+    public DnsServerLoggerProvider(DnsServerRuntimeControl runtimeControl, int channelCapacity = 10_000)
     {
         _runtimeControl = runtimeControl ?? throw new ArgumentNullException(nameof(runtimeControl));
+        int boundedCapacity = Math.Clamp(channelCapacity, 100, 1_000_000);
 
         // Disable Windows QuickEdit mode to prevent selection freeze on mouse clicks.
         DisableWindowsQuickEditMode();
@@ -95,7 +94,7 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         }
 
         // Bounded channel: If the console stalls, DropWrite ensures caller threads NEVER block.
-        _channel = Channel.CreateBounded<LogMessagePayload>(new BoundedChannelOptions(ChannelCapacity)
+        _channel = Channel.CreateBounded<LogMessagePayload>(new BoundedChannelOptions(boundedCapacity)
         {
             SingleWriter = false,
             SingleReader = true,

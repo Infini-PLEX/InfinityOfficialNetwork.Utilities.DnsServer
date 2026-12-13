@@ -38,8 +38,72 @@ internal sealed class DnsUpstreamOptions
     /// <summary>Aggressive retry, exponential failure backoff, and TCP rejection throttling policies.</summary>
     public DnsUpstreamRetryOptions Retry { get; set; } = new();
 
+    /// <summary>Per-upstream request-level throttling, even minute pacing, concurrency reservations, and live-client preemption policies.</summary>
+    public DnsUpstreamThrottleOptions Throttle { get; set; } = new();
+
     /// <summary>Adaptive TCP idle retention, RFC 8490 DSO probing, and dummy DNS keep-alive query policies.</summary>
     public DnsUpstreamKeepAliveOptions KeepAlive { get; set; } = new();
+}
+
+/// <summary>
+/// Nested request-level upstream throttling, spread-over-minute pacing, adaptive overload attenuation,
+/// and live-client priority preemption policies under <c>DnsServer:Upstream:Throttle</c>.
+/// </summary>
+internal sealed class DnsUpstreamThrottleOptions
+{
+    /// <summary>
+    /// Optional global hard ceiling of total outgoing network requests per upstream endpoint per minute
+    /// across all traffic (<c>0</c> disables global hard ceiling; live client queries retain priority).
+    /// </summary>
+    public int MaxRequestsPerUpstreamPerMinute { get; set; } = 0;
+
+    /// <summary>
+    /// Maximum total individual background network requests (domain scrapes + priority refreshes + sub-queries)
+    /// sent per upstream endpoint per minute (<c>0</c> disables unified background RPM throttling).
+    /// </summary>
+    public int MaxBackgroundRequestsPerUpstreamPerMinute { get; set; } = 360;
+
+    /// <summary>
+    /// Maximum simultaneous in-flight network requests permitted per upstream endpoint across UDP and TCP
+    /// (<c>0</c> disables per-endpoint in-flight cap).
+    /// </summary>
+    public int MaxConcurrentRequestsPerUpstream { get; set; } = 16;
+
+    /// <summary>
+    /// Number of per-upstream in-flight request slots strictly reserved for live client queries so background
+    /// scrapes and refreshes never saturate an endpoint ahead of client traffic.
+    /// </summary>
+    public int LiveClientReservedConcurrency { get; set; } = 4;
+
+    /// <summary>
+    /// Enforces smooth leaky-bucket spacing (<c>60000ms / effectiveRpm</c>) for background requests across the full minute
+    /// rather than allowing full-minute bursts at window boundaries.
+    /// </summary>
+    public bool SpreadBackgroundRequestsOverMinute { get; set; } = true;
+
+    /// <summary>
+    /// Enables automatic adaptive attenuation of background request rates when an upstream endpoint experiences
+    /// timeouts, <c>SERVFAIL</c>/<c>REFUSED</c>, high latency, or TCP connection faults.
+    /// </summary>
+    public bool AdaptiveThrottleEnabled { get; set; } = true;
+
+    /// <summary>Minimum adaptive background rate multiplier (<c>0.05..1.0</c>, default <c>0.25</c>).</summary>
+    public double AdaptiveThrottleMinMultiplier { get; set; } = 0.25;
+
+    /// <summary>Multiplicative decay factor applied to an endpoint's background throttle multiplier on failure (<c>0.2..0.95</c>).</summary>
+    public double AdaptiveThrottleDecayFactor { get; set; } = 0.75;
+
+    /// <summary>Linear step added back toward <c>1.0</c> on each healthy upstream response (<c>0.01..0.5</c>).</summary>
+    public double AdaptiveThrottleRecoveryStep { get; set; } = 0.05;
+
+    /// <summary>RTT threshold in milliseconds above which background rate recovery pauses due to upstream latency degradation.</summary>
+    public int AdaptiveHighLatencyThresholdMs { get; set; } = 1000;
+
+    /// <summary>Quiet grace window after live client query completion during which background work yields cleanly.</summary>
+    public TimeSpan ClientTrafficQuietWindow { get; set; } = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>Enqueues live client TCP requests strictly ahead of queued background scrape/refresh items inside pooled TCP workers.</summary>
+    public bool PrioritizeLiveRequestsInTcpPool { get; set; } = true;
 }
 
 /// <summary>
@@ -100,6 +164,9 @@ internal sealed class DnsUpstreamKeepAliveOptions
 
     /// <summary>Enables RFC 8490 DNS Stateful Operations (DSO) KeepAlive probes on idle upstream TCP connections.</summary>
     public bool EnableDsoProbe { get; set; } = true;
+
+    /// <summary>Duration for which a remote peer known not to support RFC 8490 DSO skips repeat DSO probes (default <c>30m</c>).</summary>
+    public TimeSpan DsoUnsupportedCacheTtl { get; set; } = TimeSpan.FromMinutes(30);
 
     /// <summary>
     /// Enables sending a lightweight standard DNS-over-TCP dummy query (<c>RD=0</c>) on idle cached upstream TCP connections

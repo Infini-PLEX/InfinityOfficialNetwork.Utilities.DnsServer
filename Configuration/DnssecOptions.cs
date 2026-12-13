@@ -21,4 +21,13 @@ internal sealed class DnssecOptions
 
     /// <summary>Clock-skew tolerance in seconds applied when evaluating <c>RRSIG</c> inception and expiration windows (<c>0..86400</c>).</summary>
     public int ClockSkewSeconds { get; set; } = 300;
+
+    /// <summary>Maximum <c>NSEC3</c> SHA-1 hash iterations accepted during verification per RFC 9276 CPU-DoS defense (default <c>150</c>).</summary>
+    public int MaxNsec3Iterations { get; set; } = 150;
+
+    /// <summary>Maximum entries retained in the DNSSEC zone-trust cache before expired/LRU eviction triggers (default <c>50000</c>).</summary>
+    public int MaxZoneTrustCacheEntries { get; set; } = 50_000;
+
+    /// <summary>Timeout budget allocated per DNSSEC <c>DS</c>/<c>DNSKEY</c> chain-of-trust validation step (default <c>15s</c>).</summary>
+    public TimeSpan ChainFetchTimeout { get; set; } = TimeSpan.FromSeconds(15);
 }

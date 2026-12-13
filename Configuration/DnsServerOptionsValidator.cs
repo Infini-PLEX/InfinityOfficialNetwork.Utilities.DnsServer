@@ -135,6 +135,21 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         if (resolution.PerClientQueryBudget <= TimeSpan.Zero || resolution.PerClientQueryBudget > MaxSupportedTimerDuration)
             failures.Add("Resolution.PerClientQueryBudget must be positive and <= 30 days.");
 
+        if (resolution.MaxCnameDepth is < 1 or > 128)
+            failures.Add("Resolution.MaxCnameDepth must be between 1 and 128.");
+
+        if (resolution.MaxDelegationHops is < 1 or > 128)
+            failures.Add("Resolution.MaxDelegationHops must be between 1 and 128.");
+
+        if (resolution.MaxNsResolutionDepth is < 1 or > 32)
+            failures.Add("Resolution.MaxNsResolutionDepth must be between 1 and 32.");
+
+        if (resolution.UnreachableZoneCacheTtl < TimeSpan.Zero || resolution.UnreachableZoneCacheTtl > MaxSupportedTimerDuration)
+            failures.Add("Resolution.UnreachableZoneCacheTtl must be between 0 and 30 days.");
+
+        if (resolution.MaxUnreachableZoneCacheEntries < 100)
+            failures.Add("Resolution.MaxUnreachableZoneCacheEntries must be >= 100.");
+
         // Validate upstream transport, retry/backoff, TCP rejection, and keep-alive settings.
         if (upstream.UdpFallbackDelay < TimeSpan.Zero || upstream.UdpFallbackDelay > MaxSupportedTimerDuration)
             failures.Add("Upstream.UdpFallbackDelay must be between 0 and 30 days.");
@@ -178,6 +193,39 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         if (retry.TcpEstablishmentPermanentDisableCycles < 0)
             failures.Add("Upstream.Retry.TcpEstablishmentPermanentDisableCycles cannot be negative.");
 
+        DnsUpstreamThrottleOptions throttle = upstream.Throttle ?? new DnsUpstreamThrottleOptions();
+        if (upstream.Throttle is null) failures.Add("DnsServer.Upstream.Throttle section cannot be null.");
+
+        if (throttle.MaxRequestsPerUpstreamPerMinute < 0)
+            failures.Add("Upstream.Throttle.MaxRequestsPerUpstreamPerMinute cannot be negative.");
+
+        if (throttle.MaxBackgroundRequestsPerUpstreamPerMinute < 0)
+            failures.Add("Upstream.Throttle.MaxBackgroundRequestsPerUpstreamPerMinute cannot be negative.");
+
+        if (throttle.MaxConcurrentRequestsPerUpstream < 0)
+            failures.Add("Upstream.Throttle.MaxConcurrentRequestsPerUpstream cannot be negative.");
+
+        if (throttle.LiveClientReservedConcurrency < 0)
+            failures.Add("Upstream.Throttle.LiveClientReservedConcurrency cannot be negative.");
+        else if (throttle.MaxConcurrentRequestsPerUpstream > 0 &&
+                 throttle.LiveClientReservedConcurrency >= throttle.MaxConcurrentRequestsPerUpstream)
+            failures.Add("Upstream.Throttle.LiveClientReservedConcurrency must be < MaxConcurrentRequestsPerUpstream when MaxConcurrentRequestsPerUpstream is positive.");
+
+        if (throttle.AdaptiveThrottleMinMultiplier is < 0.05 or > 1.0)
+            failures.Add("Upstream.Throttle.AdaptiveThrottleMinMultiplier must be between 0.05 and 1.0.");
+
+        if (throttle.AdaptiveThrottleDecayFactor is < 0.2 or > 0.95)
+            failures.Add("Upstream.Throttle.AdaptiveThrottleDecayFactor must be between 0.2 and 0.95.");
+
+        if (throttle.AdaptiveThrottleRecoveryStep is < 0.005 or > 0.5)
+            failures.Add("Upstream.Throttle.AdaptiveThrottleRecoveryStep must be between 0.005 and 0.5.");
+
+        if (throttle.AdaptiveHighLatencyThresholdMs < 1)
+            failures.Add("Upstream.Throttle.AdaptiveHighLatencyThresholdMs must be >= 1.");
+
+        if (throttle.ClientTrafficQuietWindow < TimeSpan.Zero || throttle.ClientTrafficQuietWindow > MaxSupportedTimerDuration)
+            failures.Add("Upstream.Throttle.ClientTrafficQuietWindow must be between 0 and 30 days.");
+
         DnsUpstreamKeepAliveOptions keepAlive = upstream.KeepAlive ?? new DnsUpstreamKeepAliveOptions();
         if (upstream.KeepAlive is null) failures.Add("DnsServer.Upstream.KeepAlive section cannot be null.");
 
@@ -195,6 +243,9 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
 
         if (keepAlive.AdaptiveShrinkFactor is < 0.2 or > 0.95)
             failures.Add("Upstream.KeepAlive.AdaptiveShrinkFactor must be between 0.2 and 0.95.");
+
+        if (keepAlive.DsoUnsupportedCacheTtl < TimeSpan.Zero || keepAlive.DsoUnsupportedCacheTtl > MaxSupportedTimerDuration)
+            failures.Add("Upstream.KeepAlive.DsoUnsupportedCacheTtl must be between 0 and 30 days.");
 
         if (keepAlive.DummyQueryInterval <= TimeSpan.Zero || keepAlive.DummyQueryInterval > MaxSupportedTimerDuration)
             failures.Add("Upstream.KeepAlive.DummyQueryInterval must be positive and <= 30 days.");
@@ -220,6 +271,15 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         // Validate DNSSEC parameters.
         if (dnssec.ClockSkewSeconds is < 0 or > 86400)
             failures.Add("Dnssec.ClockSkewSeconds must be between 0 and 86400.");
+
+        if (dnssec.MaxNsec3Iterations is < 0 or > 65535)
+            failures.Add("Dnssec.MaxNsec3Iterations must be between 0 and 65535.");
+
+        if (dnssec.MaxZoneTrustCacheEntries < 100)
+            failures.Add("Dnssec.MaxZoneTrustCacheEntries must be >= 100.");
+
+        if (dnssec.ChainFetchTimeout <= TimeSpan.Zero || dnssec.ChainFetchTimeout > MaxSupportedTimerDuration)
+            failures.Add("Dnssec.ChainFetchTimeout must be positive and <= 30 days.");
 
         // Validate cache sizing, priority thresholds, 75%/10m prefetch rules, scrape rate limits, and scrape type lists.
         if (cache.MaxRecordCacheEntries < 5000)
@@ -269,6 +329,75 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
 
         if (cache.MinRecordTtlSeconds > 2_592_000)
             failures.Add("Cache.MinRecordTtlSeconds must be <= 2592000 (30 days).");
+
+        if (cache.ScrapeQueueCapacity < 0)
+            failures.Add("Cache.ScrapeQueueCapacity cannot be negative.");
+
+        if (cache.StartupScrapeInitialDelay < TimeSpan.Zero || cache.StartupScrapeInitialDelay > MaxSupportedTimerDuration)
+            failures.Add("Cache.StartupScrapeInitialDelay must be between 0 and 30 days.");
+
+        if (cache.MaxScrapeDomainsPerMinute < 0)
+            failures.Add("Cache.MaxScrapeDomainsPerMinute cannot be negative.");
+
+        if (cache.MaxConcurrentDomainScrapes is < 1 or > 256)
+            failures.Add("Cache.MaxConcurrentDomainScrapes must be between 1 and 256.");
+
+        if (cache.MaxScrapeTypeWorkersPerDomain is < 1 or > 64)
+            failures.Add("Cache.MaxScrapeTypeWorkersPerDomain must be between 1 and 64.");
+
+        if (cache.MaxPrimaryScrapeTypeFailures < 1)
+            failures.Add("Cache.MaxPrimaryScrapeTypeFailures must be >= 1.");
+
+        if (cache.MaxSecondaryScrapeTypeFailures < 1)
+            failures.Add("Cache.MaxSecondaryScrapeTypeFailures must be >= 1.");
+
+        if (cache.ScrapeDedupWindow < TimeSpan.Zero || cache.ScrapeDedupWindow > MaxSupportedTimerDuration)
+            failures.Add("Cache.ScrapeDedupWindow must be between 0 and 30 days.");
+
+        if (cache.MaxConcurrentPriorityRefreshes is < 1 or > 256)
+            failures.Add("Cache.MaxConcurrentPriorityRefreshes must be between 1 and 256.");
+
+        if (cache.MaxPriorityRefreshesPerMinute < 0)
+            failures.Add("Cache.MaxPriorityRefreshesPerMinute cannot be negative.");
+
+        if (cache.MaxPriorityRefreshTargetsPerCycle < 0)
+            failures.Add("Cache.MaxPriorityRefreshTargetsPerCycle cannot be negative.");
+
+        if (cache.PriorityRefreshJitterMaxPercent is < 0 or > 25)
+            failures.Add("Cache.PriorityRefreshJitterMaxPercent must be between 0 and 25.");
+
+        if (cache.PriorityRefreshMissingCooldown < TimeSpan.Zero || cache.PriorityRefreshMissingCooldown > MaxSupportedTimerDuration)
+            failures.Add("Cache.PriorityRefreshMissingCooldown must be between 0 and 30 days.");
+
+        if (cache.PriorityRefreshHistoryRetention < TimeSpan.Zero || cache.PriorityRefreshHistoryRetention > MaxSupportedTimerDuration)
+            failures.Add("Cache.PriorityRefreshHistoryRetention must be between 0 and 30 days.");
+
+        if (cache.PriorityDomainsPersistInterval <= TimeSpan.Zero || cache.PriorityDomainsPersistInterval > MaxSupportedTimerDuration)
+            failures.Add("Cache.PriorityDomainsPersistInterval must be positive and <= 30 days.");
+
+        if (string.IsNullOrWhiteSpace(cache.PriorityDomainsFilePath))
+            failures.Add("Cache.PriorityDomainsFilePath cannot be empty.");
+
+        if (cache.MaxObservedQueryTypesPerDomain < 1)
+            failures.Add("Cache.MaxObservedQueryTypesPerDomain must be >= 1.");
+
+        if (cache.MaxObservedQueryTypesForPriorityDomain < cache.MaxObservedQueryTypesPerDomain)
+            failures.Add("Cache.MaxObservedQueryTypesForPriorityDomain must be >= MaxObservedQueryTypesPerDomain.");
+
+        if (cache.LruEvictionBatchSize < 1)
+            failures.Add("Cache.LruEvictionBatchSize must be >= 1.");
+
+        if (cache.DomainTrackerPruneBatchSize < 1)
+            failures.Add("Cache.DomainTrackerPruneBatchSize must be >= 1.");
+
+        if (cache.MinTrackedDomainsCapacity < 1000)
+            failures.Add("Cache.MinTrackedDomainsCapacity must be >= 1000.");
+
+        if (cache.ObservedQueryPruneThreshold < 100)
+            failures.Add("Cache.ObservedQueryPruneThreshold must be >= 100.");
+
+        if (cache.ObservedQueryStaleDuration < TimeSpan.Zero || cache.ObservedQueryStaleDuration > MaxSupportedTimerDuration)
+            failures.Add("Cache.ObservedQueryStaleDuration must be between 0 and 30 days.");
 
         // Validate conditional forward domain and reverse CIDR/ARPA routing rules.
         if (routing.Rules is not null)
@@ -328,6 +457,12 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
 
         if (logging.UpstreamStatsIntervalSeconds is < 0 or > 2_592_000)
             failures.Add("Logging.UpstreamStatsIntervalSeconds must be between 0 and 2592000 (30 days).");
+
+        if (logging.TopUpstreamServersLimit is < 1 or > 1000)
+            failures.Add("Logging.TopUpstreamServersLimit must be between 1 and 1000.");
+
+        if (logging.LogChannelCapacity < 100)
+            failures.Add("Logging.LogChannelCapacity must be >= 100.");
 
         return failures.Count == 0
             ? ValidateOptionsResult.Success

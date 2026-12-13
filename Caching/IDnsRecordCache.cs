@@ -157,6 +157,12 @@ internal interface IDnsRecordCache
     bool PromoteToPriorityDomainList(string domainName);
 
     /// <summary>
+    /// Gets a monotonically increasing version counter incremented whenever a domain is newly promoted
+    /// onto the Priority Domain List, allowing the persistence loop to skip disk writes when unchanged.
+    /// </summary>
+    long PriorityDomainsVersion { get; }
+
+    /// <summary>
     /// Returns an immutable snapshot of all domain names currently promoted to the Priority Domain List.
     /// </summary>
     /// <returns>Sorted list of normalized priority domain names.</returns>
