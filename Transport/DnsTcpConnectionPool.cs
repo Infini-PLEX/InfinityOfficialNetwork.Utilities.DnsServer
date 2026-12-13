@@ -146,171 +146,190 @@ internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
                 $"TCP transport is disabled for {endPoint} due to persistent connection establishment failures.");
         }
 
+        CancellationTokenSource? poolLinkedCts = null;
+        try
+        {
+            poolLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(_poolCts.Token, cancellationToken);
+        }
+        catch (ObjectDisposedException)
+        {
+            return UpstreamExchangeResult.Failed(
+                TcpWorkerExchangeStatus.PoolDisposed,
+                "TCP connection pool is disposed.");
+        }
+
+        CancellationToken effectiveToken = poolLinkedCts.Token;
         long exchangeDeadlineTicks = 0;
         UpstreamExchangeResult? lastFailure = null;
         bool isLivePriority = priority == UpstreamRequestPriority.LiveClient;
 
-        // Execute up to 2 attempts under a single shared exchange deadline so reconnect retries cannot double timeouts.
-        for (int attempt = 0; attempt < 2; attempt++)
+        using (poolLinkedCts)
         {
-            if (cancellationToken.IsCancellationRequested)
+            // Execute up to 2 attempts under a single shared exchange deadline so reconnect retries cannot double timeouts.
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                return UpstreamExchangeResult.Failed(
-                    TcpWorkerExchangeStatus.Canceled,
-                    $"TCP exchange with {endPoint} canceled by caller.");
-            }
-
-            // Enforce request-level concurrency, RPM, adaptive backoff, and quiet-window throttling per TCP send attempt.
-            using UpstreamServerHealthManager.UpstreamRequestPermit? permit = await _healthManager.AcquireUpstreamRequestPermitAsync(
-                endPoint,
-                priority,
-                cancellationToken);
-            if (permit is null || cancellationToken.IsCancellationRequested)
-            {
-                return UpstreamExchangeResult.Failed(
-                    TcpWorkerExchangeStatus.Canceled,
-                    $"TCP exchange with {endPoint} canceled while waiting for upstream request permit.");
-            }
-
-            long attemptStartTicks = Environment.TickCount64;
-            if (exchangeDeadlineTicks == 0)
-            {
-                exchangeDeadlineTicks = UpstreamServerHealthManager.AddTickDurationClamped(
-                    attemptStartTicks,
-                    Math.Max(1L, UpstreamServerHealthManager.ToClampedMilliseconds(queryTimeout)));
-            }
-
-            long remainingMs = exchangeDeadlineTicks - attemptStartTicks;
-            if (remainingMs <= 0)
-            {
-                string exhaustedMsg = $"Timed out after {queryTimeout.TotalSeconds:0.#}s waiting for TCP exchange with {endPoint}.";
-                Log_ExchangeBudgetExhausted(attempt + 1, endPoint, spec.DomainName, DnsTypes.FormatRecordType(spec.QType), exhaustedMsg);
-                return UpstreamExchangeResult.Failed(
-                    TcpWorkerExchangeStatus.TimedOut,
-                    exhaustedMsg,
-                    SocketError.TimedOut);
-            }
-
-            TimeSpan remainingTimeout = TimeSpan.FromMilliseconds(remainingMs);
-            var tcs = new TaskCompletionSource<TcpWorkerExchangeResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-            var workItem = new TcpQueryWorkItem(
-                txId => DnsWireProtocol.TryBuildTcpDnsQuery(txId, spec, recursionDesired, useEdns, dnssecOk, checkingDisabled).Value,
-                remainingTimeout,
-                exchangeDeadlineTicks,
-                capturedScope,
-                tcs)
-            {
-                IsLivePriority = isLivePriority
-            };
-
-            if (!TryEnqueueToActiveOrReplacementWorker(endPoint, workItem, out TcpServerWorker? worker, out TcpWorkerExchangeStatus enqueueStatus, out string? enqueueErr))
-            {
-                return UpstreamExchangeResult.Failed(
-                    enqueueStatus,
-                    enqueueErr ?? $"Failed to enqueue TCP query to {endPoint}.");
-            }
-
-            using var timerCts = new CancellationTokenSource(remainingTimeout);
-            using CancellationTokenRegistration callerReg = cancellationToken.Register(
-                static state => ((TcpQueryWorkItem)state!).MarkCallerCancelled(),
-                workItem);
-            using CancellationTokenRegistration timeoutReg = timerCts.Token.Register(
-                static state =>
+                if (effectiveToken.IsCancellationRequested)
                 {
-                    (TcpQueryWorkItem Item, IPEndPoint Ep, double TimeoutSec) s = ((TcpQueryWorkItem, IPEndPoint, double))state!;
-                    s.Item.MarkTimedOut($"Timed out after {s.TimeoutSec:0.#}s waiting for TCP response from {s.Ep}.");
-                },
-                (workItem, endPoint, queryTimeout.TotalSeconds));
+                    bool poolDisposed = Volatile.Read(ref _disposeState) != 0 && !cancellationToken.IsCancellationRequested;
+                    return UpstreamExchangeResult.Failed(
+                        poolDisposed ? TcpWorkerExchangeStatus.PoolDisposed : TcpWorkerExchangeStatus.Canceled,
+                        poolDisposed ? "TCP connection pool is disposed." : $"TCP exchange with {endPoint} canceled by caller.");
+                }
 
-            TcpWorkerExchangeResult workerResult = await tcs.Task;
-
-            if (workerResult.Status == TcpWorkerExchangeStatus.Canceled || cancellationToken.IsCancellationRequested)
-            {
-                return UpstreamExchangeResult.Failed(
-                    TcpWorkerExchangeStatus.Canceled,
-                    workerResult.ErrorMessage ?? $"TCP exchange with {endPoint} canceled.");
-            }
-
-            if (workerResult.Status == TcpWorkerExchangeStatus.TimedOut)
-            {
-                _healthManager.RecordTcpTransportFault(endPoint, workerResult.Status, workerResult.SocketErrorCode, workerResult.SocketAgeMs);
-                Log_UpstreamQueryTimedOut(
-                    Math.Round(queryTimeout.TotalSeconds, 2),
+                // Enforce request-level concurrency, RPM, adaptive backoff, and quiet-window throttling per TCP send attempt.
+                using UpstreamServerHealthManager.UpstreamRequestPermit? permit = await _healthManager.AcquireUpstreamRequestPermitAsync(
                     endPoint,
-                    spec.DomainName,
-                    DnsTypes.FormatRecordType(spec.QType));
-                return UpstreamExchangeResult.Failed(
-                    TcpWorkerExchangeStatus.TimedOut,
-                    workerResult.ErrorMessage ?? $"Timed out waiting for TCP response from {endPoint}.",
-                    SocketError.TimedOut,
-                    workerResult.WasReusedConnection,
-                    workerResult.SocketAgeMs);
-            }
-
-            if (workerResult.Status == TcpWorkerExchangeStatus.ConnectionBroken && attempt == 0)
-            {
-                _healthManager.RecordTcpTransportFault(endPoint, workerResult.Status, workerResult.SocketErrorCode, workerResult.SocketAgeMs);
-                lastFailure = UpstreamExchangeResult.Failed(
-                    workerResult.Status,
-                    workerResult.ErrorMessage ?? $"TCP connection to {endPoint} broke.",
-                    workerResult.SocketErrorCode,
-                    workerResult.WasReusedConnection,
-                    workerResult.SocketAgeMs);
-                Log_ConnectionBrokenRetrying(endPoint, workerResult.ErrorMessage ?? "Connection broken");
-                continue;
-            }
-
-            if (!workerResult.IsSuccess || workerResult.Payload is null)
-            {
-                _healthManager.RecordTcpTransportFault(endPoint, workerResult.Status, workerResult.SocketErrorCode, workerResult.SocketAgeMs);
-                return UpstreamExchangeResult.Failed(
-                    workerResult.Status,
-                    workerResult.ErrorMessage ?? $"TCP exchange with {endPoint} failed ({workerResult.Status}).",
-                    workerResult.SocketErrorCode,
-                    workerResult.WasReusedConnection,
-                    workerResult.SocketAgeMs);
-            }
-
-            byte[] responseBytes = workerResult.Payload;
-            WireParseResult<DnsMessage> parsedResult = DnsWireProtocol.TryParseDnsResponse(
-                responseBytes,
-                workItem.AssignedTxId,
-                spec,
-                _logger);
-            if (!parsedResult.IsSuccess || parsedResult.Value is not { } parsed)
-            {
-                return UpstreamExchangeResult.Failed(
-                    TcpWorkerExchangeStatus.ProtocolError,
-                    parsedResult.ErrorMessage ?? $"Malformed DNS TCP response from {endPoint}.",
-                    wasReusedConnection: workerResult.WasReusedConnection,
-                    socketAgeMs: workerResult.SocketAgeMs);
-            }
-
-            _healthManager.RecordTcpTransportConnectedOrReused(endPoint, workerResult.WasReusedConnection, workerResult.SocketAgeMs);
-
-            // Apply any RFC 7828 server idle timeout or immediate close(0) advertisement.
-            if (parsed.EdnsInfo?.KeepaliveTimeoutCs is ushort timeoutUnits)
-            {
-                if (timeoutUnits == 0)
+                    priority,
+                    effectiveToken);
+                if (permit is null || effectiveToken.IsCancellationRequested)
                 {
-                    Log_UpstreamKeepaliveCloseRequested(endPoint);
-                    worker!.NotifyServerRequestedClose();
+                    bool poolDisposed = Volatile.Read(ref _disposeState) != 0 && !cancellationToken.IsCancellationRequested;
+                    return UpstreamExchangeResult.Failed(
+                        poolDisposed ? TcpWorkerExchangeStatus.PoolDisposed : TcpWorkerExchangeStatus.Canceled,
+                        poolDisposed ? "TCP connection pool is disposed." : $"TCP exchange with {endPoint} canceled while waiting for upstream request permit.");
                 }
-                else
-                {
-                    TimeSpan negotiated = TimeSpan.FromMilliseconds(timeoutUnits * 100.0);
-                    Log_UpstreamKeepaliveNegotiated(endPoint, (long)Math.Round(negotiated.TotalMilliseconds));
-                    worker!.UpdateServerIdleTimeout(negotiated, "RFC7828-Negotiated");
-                }
-            }
 
-            return UpstreamExchangeResult.Succeeded(new DnsQueryResult(
-                endPoint,
-                workerResult.WasReusedConnection,
-                responseBytes.Length,
-                worker!.IdleTimeout,
-                parsed));
+                long attemptStartTicks = Environment.TickCount64;
+                if (exchangeDeadlineTicks == 0)
+                {
+                    exchangeDeadlineTicks = UpstreamServerHealthManager.AddTickDurationClamped(
+                        attemptStartTicks,
+                        Math.Max(1L, UpstreamServerHealthManager.ToClampedMilliseconds(queryTimeout)));
+                }
+
+                long remainingMs = exchangeDeadlineTicks - attemptStartTicks;
+                if (remainingMs <= 0)
+                {
+                    string exhaustedMsg = $"Timed out after {queryTimeout.TotalSeconds:0.#}s waiting for TCP exchange with {endPoint}.";
+                    Log_ExchangeBudgetExhausted(attempt + 1, endPoint, spec.DomainName, DnsTypes.FormatRecordType(spec.QType), exhaustedMsg);
+                    return UpstreamExchangeResult.Failed(
+                        TcpWorkerExchangeStatus.TimedOut,
+                        exhaustedMsg,
+                        SocketError.TimedOut);
+                }
+
+                TimeSpan remainingTimeout = TimeSpan.FromMilliseconds(remainingMs);
+                var tcs = new TaskCompletionSource<TcpWorkerExchangeResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                var workItem = new TcpQueryWorkItem(
+                    txId => DnsWireProtocol.TryBuildTcpDnsQuery(txId, spec, recursionDesired, useEdns, dnssecOk, checkingDisabled).Value,
+                    remainingTimeout,
+                    exchangeDeadlineTicks,
+                    capturedScope,
+                    tcs)
+                {
+                    IsLivePriority = isLivePriority
+                };
+
+                if (!TryEnqueueToActiveOrReplacementWorker(endPoint, workItem, out TcpServerWorker? worker, out TcpWorkerExchangeStatus enqueueStatus, out string? enqueueErr))
+                {
+                    return UpstreamExchangeResult.Failed(
+                        enqueueStatus,
+                        enqueueErr ?? $"Failed to enqueue TCP query to {endPoint}.");
+                }
+
+                using var timerCts = new CancellationTokenSource(remainingTimeout);
+                using CancellationTokenRegistration callerReg = effectiveToken.Register(
+                    static state => ((TcpQueryWorkItem)state!).MarkCallerCancelled(),
+                    workItem);
+                using CancellationTokenRegistration timeoutReg = timerCts.Token.Register(
+                    static state =>
+                    {
+                        (TcpQueryWorkItem Item, IPEndPoint Ep, double TimeoutSec) s = ((TcpQueryWorkItem, IPEndPoint, double))state!;
+                        s.Item.MarkTimedOut($"Timed out after {s.TimeoutSec:0.#}s waiting for TCP response from {s.Ep}.");
+                    },
+                    (workItem, endPoint, queryTimeout.TotalSeconds));
+
+                TcpWorkerExchangeResult workerResult = await tcs.Task;
+
+                if (workerResult.Status == TcpWorkerExchangeStatus.Canceled || effectiveToken.IsCancellationRequested)
+                {
+                    bool poolDisposed = Volatile.Read(ref _disposeState) != 0 && !cancellationToken.IsCancellationRequested;
+                    return UpstreamExchangeResult.Failed(
+                        poolDisposed ? TcpWorkerExchangeStatus.PoolDisposed : TcpWorkerExchangeStatus.Canceled,
+                        workerResult.ErrorMessage ?? (poolDisposed ? "TCP connection pool is disposed." : $"TCP exchange with {endPoint} canceled."));
+                }
+
+                if (workerResult.Status == TcpWorkerExchangeStatus.TimedOut)
+                {
+                    _healthManager.RecordTcpTransportFault(endPoint, workerResult.Status, workerResult.SocketErrorCode, workerResult.SocketAgeMs);
+                    Log_UpstreamQueryTimedOut(
+                        Math.Round(queryTimeout.TotalSeconds, 2),
+                        endPoint,
+                        spec.DomainName,
+                        DnsTypes.FormatRecordType(spec.QType));
+                    return UpstreamExchangeResult.Failed(
+                        TcpWorkerExchangeStatus.TimedOut,
+                        workerResult.ErrorMessage ?? $"Timed out waiting for TCP response from {endPoint}.",
+                        SocketError.TimedOut,
+                        workerResult.WasReusedConnection,
+                        workerResult.SocketAgeMs);
+                }
+
+                if (workerResult.Status == TcpWorkerExchangeStatus.ConnectionBroken && attempt == 0)
+                {
+                    _healthManager.RecordTcpTransportFault(endPoint, workerResult.Status, workerResult.SocketErrorCode, workerResult.SocketAgeMs);
+                    lastFailure = UpstreamExchangeResult.Failed(
+                        workerResult.Status,
+                        workerResult.ErrorMessage ?? $"TCP connection to {endPoint} broke.",
+                        workerResult.SocketErrorCode,
+                        workerResult.WasReusedConnection,
+                        workerResult.SocketAgeMs);
+                    Log_ConnectionBrokenRetrying(endPoint, workerResult.ErrorMessage ?? "Connection broken");
+                    continue;
+                }
+
+                if (!workerResult.IsSuccess || workerResult.Payload is null)
+                {
+                    _healthManager.RecordTcpTransportFault(endPoint, workerResult.Status, workerResult.SocketErrorCode, workerResult.SocketAgeMs);
+                    return UpstreamExchangeResult.Failed(
+                        workerResult.Status,
+                        workerResult.ErrorMessage ?? $"TCP exchange with {endPoint} failed ({workerResult.Status}).",
+                        workerResult.SocketErrorCode,
+                        workerResult.WasReusedConnection,
+                        workerResult.SocketAgeMs);
+                }
+
+                byte[] responseBytes = workerResult.Payload;
+                WireParseResult<DnsMessage> parsedResult = DnsWireProtocol.TryParseDnsResponse(
+                    responseBytes,
+                    workItem.AssignedTxId,
+                    spec,
+                    _logger);
+                if (!parsedResult.IsSuccess || parsedResult.Value is not { } parsed)
+                {
+                    return UpstreamExchangeResult.Failed(
+                        TcpWorkerExchangeStatus.ProtocolError,
+                        parsedResult.ErrorMessage ?? $"Malformed DNS TCP response from {endPoint}.",
+                        wasReusedConnection: workerResult.WasReusedConnection,
+                        socketAgeMs: workerResult.SocketAgeMs);
+                }
+
+                _healthManager.RecordTcpTransportConnectedOrReused(endPoint, workerResult.WasReusedConnection, workerResult.SocketAgeMs);
+
+                // Apply any RFC 7828 server idle timeout or immediate close(0) advertisement.
+                if (parsed.EdnsInfo?.KeepaliveTimeoutCs is ushort timeoutUnits)
+                {
+                    if (timeoutUnits == 0)
+                    {
+                        Log_UpstreamKeepaliveCloseRequested(endPoint);
+                        worker!.NotifyServerRequestedClose();
+                    }
+                    else
+                    {
+                        TimeSpan negotiated = TimeSpan.FromMilliseconds(timeoutUnits * 100.0);
+                        Log_UpstreamKeepaliveNegotiated(endPoint, (long)Math.Round(negotiated.TotalMilliseconds));
+                        worker!.UpdateServerIdleTimeout(negotiated, "RFC7828-Negotiated");
+                    }
+                }
+
+                return UpstreamExchangeResult.Succeeded(new DnsQueryResult(
+                    endPoint,
+                    workerResult.WasReusedConnection,
+                    responseBytes.Length,
+                    worker!.IdleTimeout,
+                    parsed));
+            }
         }
 
         return lastFailure ?? UpstreamExchangeResult.Failed(

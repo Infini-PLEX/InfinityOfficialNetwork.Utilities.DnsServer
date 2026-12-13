@@ -115,7 +115,17 @@ internal static partial class Program
 
         // Configure custom scoped console + optional file logger honoring EnableRequestLogging.
         builder.Logging.ClearProviders();
-        using var loggerProvider = new DnsServerLoggerProvider(runtimeControl, configLogChannelCapacity);
+        DnsServerLoggerProvider loggerProvider;
+        try
+        {
+            loggerProvider = new DnsServerLoggerProvider(runtimeControl, configLogChannelCapacity);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Console.Error.WriteLine($"Failed to initialize log provider (LogFile='{effectiveLogFilePath ?? "none"}'): {ex.Message}");
+            return 1;
+        }
+        using DnsServerLoggerProvider ownedLoggerProvider = loggerProvider;
         builder.Logging.AddProvider(loggerProvider);
 
 #if DEBUG
@@ -527,39 +537,45 @@ internal static partial class Program
     /// <returns><see langword="true"/> when <paramref name="raw"/> parsed cleanly.</returns>
     private static bool TryParseFlexibleTimeout(string raw, out TimeSpan duration)
     {
+        static bool TryCreateBounded(double value, double maxAbsUnits, Func<double, TimeSpan> factory, out TimeSpan result)
+        {
+            if (!double.IsFinite(value) || Math.Abs(value) > maxAbsUnits)
+            {
+                result = TimeSpan.Zero;
+                return false;
+            }
+            result = factory(value);
+            return true;
+        }
+
         string trimmed = raw.Trim();
         if (trimmed.EndsWith("ms", StringComparison.OrdinalIgnoreCase) &&
             double.TryParse(trimmed[..^2], CultureInfo.InvariantCulture, out double msVal))
         {
-            duration = TimeSpan.FromMilliseconds(msVal);
-            return true;
+            return TryCreateBounded(msVal, 9_000_000_000_000.0, TimeSpan.FromMilliseconds, out duration);
         }
 
-        if (trimmed.EndsWith('s') &&
+        if ((trimmed.EndsWith('s') || trimmed.EndsWith('S')) &&
             double.TryParse(trimmed[..^1], CultureInfo.InvariantCulture, out double sVal))
         {
-            duration = TimeSpan.FromSeconds(sVal);
-            return true;
+            return TryCreateBounded(sVal, 9_000_000_000.0, TimeSpan.FromSeconds, out duration);
         }
 
-        if (trimmed.EndsWith('m') &&
+        if ((trimmed.EndsWith('m') || trimmed.EndsWith('M')) &&
             double.TryParse(trimmed[..^1], CultureInfo.InvariantCulture, out double mVal))
         {
-            duration = TimeSpan.FromMinutes(mVal);
-            return true;
+            return TryCreateBounded(mVal, 150_000_000.0, TimeSpan.FromMinutes, out duration);
         }
 
-        if (trimmed.EndsWith('h') &&
+        if ((trimmed.EndsWith('h') || trimmed.EndsWith('H')) &&
             double.TryParse(trimmed[..^1], CultureInfo.InvariantCulture, out double hVal))
         {
-            duration = TimeSpan.FromHours(hVal);
-            return true;
+            return TryCreateBounded(hVal, 2_500_000.0, TimeSpan.FromHours, out duration);
         }
 
         if (double.TryParse(trimmed, CultureInfo.InvariantCulture, out double bareSeconds))
         {
-            duration = TimeSpan.FromSeconds(bareSeconds);
-            return true;
+            return TryCreateBounded(bareSeconds, 9_000_000_000.0, TimeSpan.FromSeconds, out duration);
         }
 
         return TimeSpan.TryParse(trimmed, CultureInfo.InvariantCulture, out duration);

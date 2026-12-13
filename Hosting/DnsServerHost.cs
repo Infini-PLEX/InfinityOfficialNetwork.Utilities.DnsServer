@@ -88,6 +88,11 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             throw new ArgumentException($"Bind host '{_options.Listener.BindHost}' must be a valid IP address.", nameof(options));
         }
 
+        if (parsedIp.IsIPv4MappedToIPv6)
+        {
+            parsedIp = parsedIp.MapToIPv4();
+        }
+
         if (!_options.EnableIPv6 && parsedIp.Equals(IPAddress.IPv6Any))
         {
             parsedIp = IPAddress.Any;
@@ -353,10 +358,18 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                 {
                     Log_UdpReceiveError(ex, ex.SocketErrorCode, ex.Message);
                 }
+                if (!await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(50), cancellationToken))
+                {
+                    break;
+                }
             }
             catch (Exception ex)
             {
                 Log_UdpAcceptLoopUnexpectedError(ex, ex.Message);
+                if (!await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(50), cancellationToken))
+                {
+                    break;
+                }
             }
         }
 
@@ -450,10 +463,18 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                 {
                     Log_TcpAcceptError(ex, ex.SocketErrorCode, ex.Message);
                 }
+                if (!await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(50), cancellationToken))
+                {
+                    break;
+                }
             }
             catch (Exception ex)
             {
                 Log_TcpAcceptLoopUnexpectedError(ex, ex.Message);
+                if (!await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(50), cancellationToken))
+                {
+                    break;
+                }
             }
         }
 
@@ -542,7 +563,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
         {
             if (acquiredGate)
             {
-                _clientConcurrencyLimit.Release();
+                try { _clientConcurrencyLimit.Release(); } catch (ObjectDisposedException) { }
             }
         }
     }
@@ -763,7 +784,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                 }
             }
 
-            _tcpConnectionLimit.Release();
+            try { _tcpConnectionLimit.Release(); } catch (ObjectDisposedException) { }
             Log_TcpClientReleased(connId, remoteEp);
         }
     }
@@ -860,7 +881,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
         {
             if (acquiredGlobalGate)
             {
-                _clientConcurrencyLimit.Release();
+                try { _clientConcurrencyLimit.Release(); } catch (ObjectDisposedException) { }
             }
             perConnPipelineLimit.Release();
             inFlightClientTasks.TryRemove(reqId, out _);

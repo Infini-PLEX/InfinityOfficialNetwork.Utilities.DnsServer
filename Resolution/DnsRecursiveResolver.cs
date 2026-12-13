@@ -119,25 +119,27 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         _healthManager.GetStatsSnapshot();
 
     /// <summary>
-    /// Removes expired entries from the temporary unreachable-zone negative backoff map.
+    /// Removes expired entries from the temporary unreachable-zone negative backoff map
+    /// and prunes stale inactive upstream health tracking entries.
     /// </summary>
-    /// <returns>Number of expired zone entries evicted.</returns>
+    /// <returns>Number of transient state entries evicted.</returns>
     public int ScrubTransientState()
     {
-        if (_unreachableZoneCache.IsEmpty)
-        {
-            return 0;
-        }
-
-        long now = Environment.TickCount64;
         int removed = 0;
-        foreach (KeyValuePair<string, long> kvp in _unreachableZoneCache)
+        if (!_unreachableZoneCache.IsEmpty)
         {
-            if (now >= kvp.Value && _unreachableZoneCache.TryRemove(kvp))
+            long now = Environment.TickCount64;
+            foreach (KeyValuePair<string, long> kvp in _unreachableZoneCache)
             {
-                removed++;
+                if (now >= kvp.Value && _unreachableZoneCache.TryRemove(kvp))
+                {
+                    removed++;
+                }
             }
         }
+
+        int maxEndpointEntries = Math.Max(10_000, _options.Resolution.MaxUnreachableZoneCacheEntries * 2);
+        removed += _healthManager.ScrubStaleEntries(maxEntries: maxEndpointEntries);
         return removed;
     }
 
@@ -602,7 +604,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
         if (_healthManager.IsClientQueryingDomain(normalized))
         {
-            return DnsScrapeOutcome.Skipped;
+            return DnsScrapeOutcome.PreemptedByClient;
         }
 
         bool effectiveDnssecOk = _options.Dnssec.Enabled && dnssecOk;
@@ -682,6 +684,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         int succeededTypes = 0;
         int totalQueries = 0;
         int observedNxDomain = 0;
+        int preemptedByClient = 0;
         int consecutiveUpstreamFailures = 0;
 
         // Warm core primary RR types sequentially first (A, optional AAAA, NS) so zone delegations & DNSSEC keys cache cleanly
@@ -693,9 +696,15 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
         foreach (ushort primaryType in primaryCandidates)
         {
-            if (_healthManager.IsClientQueryingDomain(normalized) || scrapeCts.IsCancellationRequested)
+            if (_healthManager.IsClientQueryingDomain(normalized))
             {
-                return Volatile.Read(ref succeededTypes) > 0 ? DnsScrapeOutcome.Success : DnsScrapeOutcome.Skipped;
+                return Volatile.Read(ref succeededTypes) > 0 ? DnsScrapeOutcome.Success : DnsScrapeOutcome.PreemptedByClient;
+            }
+            if (scrapeCts.IsCancellationRequested)
+            {
+                return Volatile.Read(ref succeededTypes) > 0
+                    ? DnsScrapeOutcome.Success
+                    : (cancellationToken.IsCancellationRequested || Volatile.Read(ref attemptedTypes) == 0 ? DnsScrapeOutcome.Skipped : DnsScrapeOutcome.Failed);
             }
 
             if (_cache.TryGetEntry(normalized, primaryType, qclass, effectiveDnssecOk, out CachedRecordResult? cachedPrimary))
@@ -711,9 +720,15 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             if (_healthManager.IsClientTrafficRecentlyActive())
             {
                 _ = await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(75), scrapeCts.Token);
-                if (_healthManager.IsClientQueryingDomain(normalized) || scrapeCts.IsCancellationRequested)
+                if (_healthManager.IsClientQueryingDomain(normalized))
                 {
-                    return Volatile.Read(ref succeededTypes) > 0 ? DnsScrapeOutcome.Success : DnsScrapeOutcome.Skipped;
+                    return Volatile.Read(ref succeededTypes) > 0 ? DnsScrapeOutcome.Success : DnsScrapeOutcome.PreemptedByClient;
+                }
+                if (scrapeCts.IsCancellationRequested)
+                {
+                    return Volatile.Read(ref succeededTypes) > 0
+                        ? DnsScrapeOutcome.Success
+                        : (cancellationToken.IsCancellationRequested || Volatile.Read(ref attemptedTypes) == 0 ? DnsScrapeOutcome.Skipped : DnsScrapeOutcome.Failed);
                 }
             }
 
@@ -736,7 +751,11 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
             Interlocked.Add(ref totalQueries, primaryStep.NetworkQueries);
 
-            if (cancellationToken.IsCancellationRequested || _healthManager.IsClientQueryingDomain(normalized))
+            if (_healthManager.IsClientQueryingDomain(normalized))
+            {
+                return Volatile.Read(ref succeededTypes) > 0 ? DnsScrapeOutcome.Success : DnsScrapeOutcome.PreemptedByClient;
+            }
+            if (cancellationToken.IsCancellationRequested)
             {
                 return Volatile.Read(ref succeededTypes) > 0 ? DnsScrapeOutcome.Success : DnsScrapeOutcome.Skipped;
             }
@@ -789,6 +808,10 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 _ = await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(75), scrapeCts.Token);
             }
 
+            if (!scrapeCts.IsCancellationRequested && _healthManager.IsClientQueryingDomain(normalized))
+            {
+                return Volatile.Read(ref succeededTypes) > 0 ? DnsScrapeOutcome.Success : DnsScrapeOutcome.PreemptedByClient;
+            }
             if (!scrapeCts.IsCancellationRequested && !_healthManager.IsClientQueryingDomain(normalized))
             {
                 Interlocked.Increment(ref attemptedTypes);
@@ -811,7 +834,11 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
             Interlocked.Add(ref totalQueries, nsecProbe.NetworkQueries);
 
-            if (cancellationToken.IsCancellationRequested || _healthManager.IsClientQueryingDomain(normalized))
+            if (_healthManager.IsClientQueryingDomain(normalized))
+            {
+                return Volatile.Read(ref succeededTypes) > 0 ? DnsScrapeOutcome.Success : DnsScrapeOutcome.PreemptedByClient;
+            }
+            if (cancellationToken.IsCancellationRequested)
             {
                 return Volatile.Read(ref succeededTypes) > 0 ? DnsScrapeOutcome.Success : DnsScrapeOutcome.Skipped;
             }
@@ -904,9 +931,14 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             workerTasks[w] = Task.Run(async () =>
             {
                 while (!scrapeCts.IsCancellationRequested &&
-                       Volatile.Read(ref observedNxDomain) == 0 &&
-                       !_healthManager.IsClientQueryingDomain(normalized))
+                       Volatile.Read(ref observedNxDomain) == 0)
                 {
+                    if (_healthManager.IsClientQueryingDomain(normalized))
+                    {
+                        Interlocked.Exchange(ref preemptedByClient, 1);
+                        break;
+                    }
+
                     int index = Interlocked.Increment(ref nextIndex);
                     if (index >= typesToScrape.Count)
                     {
@@ -922,7 +954,12 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                     if (_healthManager.IsClientTrafficRecentlyActive())
                     {
                         _ = await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromMilliseconds(75), scrapeCts.Token);
-                        if (scrapeCts.IsCancellationRequested || _healthManager.IsClientQueryingDomain(normalized))
+                        if (_healthManager.IsClientQueryingDomain(normalized))
+                        {
+                            Interlocked.Exchange(ref preemptedByClient, 1);
+                            break;
+                        }
+                        if (scrapeCts.IsCancellationRequested)
                         {
                             break;
                         }
@@ -948,7 +985,12 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
                     Interlocked.Add(ref totalQueries, step.NetworkQueries);
 
-                    if (scrapeCts.IsCancellationRequested || _healthManager.IsClientQueryingDomain(normalized))
+                    if (_healthManager.IsClientQueryingDomain(normalized))
+                    {
+                        Interlocked.Exchange(ref preemptedByClient, 1);
+                        break;
+                    }
+                    if (scrapeCts.IsCancellationRequested)
                     {
                         break;
                     }
@@ -1001,9 +1043,9 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             return DnsScrapeOutcome.Success;
         }
 
-        if (_healthManager.IsClientQueryingDomain(normalized))
+        if (Volatile.Read(ref preemptedByClient) != 0 || _healthManager.IsClientQueryingDomain(normalized))
         {
-            return DnsScrapeOutcome.Skipped;
+            return DnsScrapeOutcome.PreemptedByClient;
         }
 
         return finalAttempted > 0 ? DnsScrapeOutcome.Failed : DnsScrapeOutcome.Skipped;

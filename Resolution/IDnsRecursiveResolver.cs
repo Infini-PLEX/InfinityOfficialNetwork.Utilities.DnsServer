@@ -19,7 +19,10 @@ internal enum DnsScrapeOutcome
     Failed = 2,
 
     /// <summary>No uncached eligible RR types remained to scrape (e.g., special-use domain or already fully cached).</summary>
-    Skipped = 3
+    Skipped = 3,
+
+    /// <summary>Scrape yielded before any uncached RR type completed because a live client query requested the domain.</summary>
+    PreemptedByClient = 4
 }
 
 /// <summary>

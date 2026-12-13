@@ -5551,9 +5551,10 @@
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.ScrubTransientState">
             <summary>
-            Removes expired entries from the temporary unreachable-zone negative backoff map.
+            Removes expired entries from the temporary unreachable-zone negative backoff map
+            and prunes stale inactive upstream health tracking entries.
             </summary>
-            <returns>Number of expired zone entries evicted.</returns>
+            <returns>Number of transient state entries evicted.</returns>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.ResolveNonRecursiveFromCacheOrReferral(InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsQuerySpec,System.Boolean)">
             <summary>
@@ -6135,6 +6136,9 @@
         <member name="F:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsScrapeOutcome.Skipped">
             <summary>No uncached eligible RR types remained to scrape (e.g., special-use domain or already fully cached).</summary>
         </member>
+        <member name="F:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsScrapeOutcome.PreemptedByClient">
+            <summary>Scrape yielded before any uncached RR type completed because a live client query requested the domain.</summary>
+        </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.IDnsRecursiveResolver">
             <summary>
             Abstraction for resolving DNS queries either locally (<c>RD=0</c> cache/referral or RFC 6761/7686 special-use),
@@ -6357,6 +6361,16 @@
             Returns the number of tracked upstream endpoints currently inside an active exponential backoff window.
             </summary>
             <returns>Count of endpoints currently marked backed off.</returns>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.ScrubStaleEntries(System.Int64,System.Int32)">
+            <summary>
+            Evicts stale inactive endpoint health entries that have no in-flight requests, active backoffs,
+            or TCP bans, and caps total retained endpoints at <paramref name="maxEntries"/> to prevent unbounded
+            growth when contacting arbitrary authoritative nameservers over long uptimes.
+            </summary>
+            <param name="staleCutoffMs">Inactivity age threshold in milliseconds before a quiescent entry is pruned.</param>
+            <param name="maxEntries">Maximum endpoint entries to retain after pruning stale entries.</param>
+            <returns>Number of endpoint entries removed.</returns>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.GetOrCreateStats(System.Net.IPEndPoint)">
             <summary>

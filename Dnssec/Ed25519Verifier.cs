@@ -89,8 +89,8 @@ internal static class Ed25519Verifier
         ExtPoint diff = AddPoints(lhs, NegatePoint(rhs));
         ExtPoint eightDiff = DoublePoint(DoublePoint(DoublePoint(diff)));
 
-        // Identity in extended coordinates has X == 0 and Y == Z (modulo P).
-        return eightDiff.X.IsZero && Mod(eightDiff.Y - eightDiff.Z).IsZero;
+        // Identity in extended coordinates has Z != 0, X == 0, and Y == Z (modulo P).
+        return !eightDiff.Z.IsZero && eightDiff.X.IsZero && Mod(eightDiff.Y - eightDiff.Z).IsZero;
     }
 
     /// <summary>Constructs the RFC 8032 base point <c>B</c> from <c>By = 4/5 mod p</c>.</summary>

@@ -174,6 +174,81 @@ internal sealed partial class UpstreamServerHealthManager
     }
 
     /// <summary>
+    /// Evicts stale inactive endpoint health entries that have no in-flight requests, active backoffs,
+    /// or TCP bans, and caps total retained endpoints at <paramref name="maxEntries"/> to prevent unbounded
+    /// growth when contacting arbitrary authoritative nameservers over long uptimes.
+    /// </summary>
+    /// <param name="staleCutoffMs">Inactivity age threshold in milliseconds before a quiescent entry is pruned.</param>
+    /// <param name="maxEntries">Maximum endpoint entries to retain after pruning stale entries.</param>
+    /// <returns>Number of endpoint entries removed.</returns>
+    public int ScrubStaleEntries(long staleCutoffMs = 3_600_000L, int maxEntries = 10_000)
+    {
+        if (_endpoints.IsEmpty)
+        {
+            return 0;
+        }
+
+        long now = Environment.TickCount64;
+        int removed = 0;
+
+        foreach (KeyValuePair<IPEndPoint, EndpointHealthEntry> kvp in _endpoints)
+        {
+            EndpointHealthEntry entry = kvp.Value;
+            long lastTicks = Volatile.Read(ref entry.LastActivityTicks);
+            if ((now - lastTicks) < staleCutoffMs)
+            {
+                continue;
+            }
+
+            bool canRemove;
+            lock (entry.StateLock)
+            {
+                canRemove = entry.InFlightTotal == 0 &&
+                            !entry.IsTcpPermanentlyDisabled &&
+                            now >= entry.BackoffUntilTicks &&
+                            now >= entry.TcpDisabledUntilTicks &&
+                            now >= entry.TcpRejectedUntilTicks;
+            }
+
+            if (canRemove && _endpoints.TryRemove(new KeyValuePair<IPEndPoint, EndpointHealthEntry>(kvp.Key, entry)))
+            {
+                removed++;
+            }
+        }
+
+        int cap = Math.Max(256, maxEntries);
+        if (_endpoints.Count > cap)
+        {
+            var excessCandidates = new List<(IPEndPoint Ep, EndpointHealthEntry Entry, long LastTicks)>();
+            foreach (KeyValuePair<IPEndPoint, EndpointHealthEntry> kvp in _endpoints)
+            {
+                EndpointHealthEntry entry = kvp.Value;
+                lock (entry.StateLock)
+                {
+                    if (entry.InFlightTotal == 0 && !entry.IsTcpPermanentlyDisabled && now >= entry.BackoffUntilTicks)
+                    {
+                        excessCandidates.Add((kvp.Key, entry, Volatile.Read(ref entry.LastActivityTicks)));
+                    }
+                }
+            }
+
+            int excessCount = _endpoints.Count - cap;
+            if (excessCount > 0 && excessCandidates.Count > 0)
+            {
+                foreach ((IPEndPoint ep, EndpointHealthEntry entry, _) in excessCandidates.OrderBy(c => c.LastTicks).Take(excessCount))
+                {
+                    if (_endpoints.TryRemove(new KeyValuePair<IPEndPoint, EndpointHealthEntry>(ep, entry)))
+                    {
+                        removed++;
+                    }
+                }
+            }
+        }
+
+        return removed;
+    }
+
+    /// <summary>
     /// Ensures a telemetry entry exists for <paramref name="endPoint"/> and returns its stats counter object.
     /// </summary>
     /// <param name="endPoint">Remote upstream server endpoint.</param>
@@ -469,7 +544,7 @@ internal sealed partial class UpstreamServerHealthManager
                 status is TcpWorkerExchangeStatus.TimedOut or TcpWorkerExchangeStatus.ConnectTimedOut or TcpWorkerExchangeStatus.ConnectionBroken or TcpWorkerExchangeStatus.ConnectRefused)
             {
                 double minMult = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleMinMultiplier, 0.05, 1.0);
-                double decay = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleDecayFactor, 0.1, 0.99);
+                double decay = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleDecayFactor, 0.2, 0.95);
                 entry.BackgroundThrottleMultiplier = Math.Max(minMult, entry.BackgroundThrottleMultiplier * decay);
             }
         }
@@ -523,8 +598,8 @@ internal sealed partial class UpstreamServerHealthManager
             if (_options.Upstream.Throttle.AdaptiveThrottleEnabled)
             {
                 double minMult = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleMinMultiplier, 0.05, 1.0);
-                double decay = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleDecayFactor, 0.1, 0.99);
-                double recover = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleRecoveryStep, 0.01, 0.5);
+                double decay = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleDecayFactor, 0.2, 0.95);
+                double recover = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleRecoveryStep, 0.005, 0.5);
                 int highLatMs = _options.Upstream.Throttle.AdaptiveHighLatencyThresholdMs;
 
                 if (highLatMs > 0 && rttMs > highLatMs)
@@ -555,7 +630,7 @@ internal sealed partial class UpstreamServerHealthManager
         if (_options.Upstream.Throttle.AdaptiveThrottleEnabled)
         {
             double minMult = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleMinMultiplier, 0.05, 1.0);
-            double decay = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleDecayFactor, 0.1, 0.99);
+            double decay = Math.Clamp(_options.Upstream.Throttle.AdaptiveThrottleDecayFactor, 0.2, 0.95);
             lock (entry.StateLock)
             {
                 entry.BackgroundThrottleMultiplier = Math.Max(minMult, entry.BackgroundThrottleMultiplier * decay);
@@ -888,12 +963,16 @@ internal sealed partial class UpstreamServerHealthManager
         return true;
     }
 
-    private EndpointHealthEntry GetOrCreateEntry(IPEndPoint endPoint) =>
-        _endpoints.GetOrAdd(endPoint, ep => new EndpointHealthEntry(
+    private EndpointHealthEntry GetOrCreateEntry(IPEndPoint endPoint)
+    {
+        EndpointHealthEntry entry = _endpoints.GetOrAdd(endPoint, ep => new EndpointHealthEntry(
             ep,
             Math.Max(1000L, (long)_options.Upstream.KeepAlive.IdleTimeout.TotalMilliseconds),
             Math.Max(1000L, (long)_options.Upstream.KeepAlive.Interval.TotalMilliseconds),
             Math.Max(1000L, (long)_options.Upstream.KeepAlive.DummyQueryInterval.TotalMilliseconds)));
+        Volatile.Write(ref entry.LastActivityTicks, Environment.TickCount64);
+        return entry;
+    }
 
     internal sealed class EndpointHealthEntry
     {
@@ -904,6 +983,7 @@ internal sealed partial class UpstreamServerHealthManager
         public Queue<long> ScrapeTimestampsMs { get; } = new();
         public long NextBackgroundAllowedTicks { get; set; }
         public long NextScrapeAllowedTicks { get; set; }
+        public long LastActivityTicks = Environment.TickCount64;
         public int InFlightTotal;
         public double BackgroundThrottleMultiplier { get; set; } = 1.0;
 

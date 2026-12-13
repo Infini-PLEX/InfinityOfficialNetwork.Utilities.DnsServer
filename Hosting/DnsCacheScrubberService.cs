@@ -426,9 +426,10 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
             return;
         }
 
-        if (outcome == DnsScrapeOutcome.Skipped && _healthManager.IsClientTrafficRecentlyActive())
+        if (outcome == DnsScrapeOutcome.PreemptedByClient ||
+            (outcome == DnsScrapeOutcome.Skipped && _healthManager.IsClientTrafficRecentlyActive()))
         {
-            // Requeue at the tail without advancing the failure streak when yielded to a live client lookup.
+            // Requeue at the tail without advancing the failure streak when preempted by a live client lookup.
             _ = _cache.EnqueueDomainScrape(
                 target.Domain,
                 target.QClass,
@@ -798,6 +799,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         try
         {
             var domainsToQueue = new List<string>();
+            long versionBeforeLoad = _cache.PriorityDomainsVersion;
             int loadedCount = 0;
             int lineIndex = 0;
             bool hadInvalidLines = false;
@@ -835,7 +837,7 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
                 }
             }
 
-            if (!hadInvalidLines)
+            if (!hadInvalidLines && _cache.PriorityDomainsVersion == versionBeforeLoad + loadedCount)
             {
                 Interlocked.CompareExchange(ref _lastPersistedPriorityVersion, _cache.PriorityDomainsVersion, -1);
             }

@@ -231,9 +231,11 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                 List<DnsResourceRecord> rrSet = rrSetGroup.ToList();
                 string owner = rrSetGroup.Key.Owner;
                 ushort rrType = rrSetGroup.Key.Type;
+                ushort rrClass = rrSetGroup.Key.RawClass;
 
                 List<DnsResourceRecord> matchingSigs = message.Answers
-                    .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                    .Where(r => r.RawClass == rrClass &&
+                                TryGetRrsigTypeCovered(r, out ushort coveredType) &&
                                 coveredType == rrType &&
                                 DnsNameUtil.NormalizeFqdn(r.Name) == owner)
                     .ToList();
@@ -412,7 +414,8 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         {
             return DnssecStatus.Insecure;
         }
-        if (signerTrust.Status != DnssecStatus.Secure)
+        if (signerTrust.Status != DnssecStatus.Secure ||
+            !string.Equals(signerTrust.ZoneName, DnsNameUtil.NormalizeFqdn(signerZone), StringComparison.Ordinal))
         {
             LogWildcardProofFailed(owner, signerZone);
             return DnssecStatus.Bogus;
@@ -423,17 +426,18 @@ internal sealed partial class DnssecValidator : IDnssecValidator
 
         if (nsecRecords.Count > 0)
         {
-            foreach (var group in nsecRecords.GroupBy(r => DnsNameUtil.NormalizeFqdn(r.Name)))
+            foreach (var group in nsecRecords.GroupBy(r => (Owner: DnsNameUtil.NormalizeFqdn(r.Name), r.RawClass)))
             {
                 List<DnsResourceRecord> nsecSigs = authorities
-                    .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                    .Where(r => r.RawClass == group.Key.RawClass &&
+                                TryGetRrsigTypeCovered(r, out ushort coveredType) &&
                                 coveredType == 47 &&
-                                DnsNameUtil.NormalizeFqdn(r.Name) == group.Key)
+                                DnsNameUtil.NormalizeFqdn(r.Name) == group.Key.Owner)
                     .ToList();
 
                 if (!VerifyRrSetWithTrustedKeys(group.ToList(), nsecSigs, signerTrust.ZoneName, signerTrust.Dnskeys, nowUnix))
                 {
-                    LogNsecSigFailed(group.Key, signerTrust.ZoneName);
+                    LogNsecSigFailed(group.Key.Owner, signerTrust.ZoneName);
                     return DnssecStatus.Bogus;
                 }
             }
@@ -478,17 +482,18 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         }
         else if (nsec3Records.Count > 0)
         {
-            foreach (var group in nsec3Records.GroupBy(r => DnsNameUtil.NormalizeFqdn(r.Name)))
+            foreach (var group in nsec3Records.GroupBy(r => (Owner: DnsNameUtil.NormalizeFqdn(r.Name), r.RawClass)))
             {
                 List<DnsResourceRecord> nsec3Sigs = authorities
-                    .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                    .Where(r => r.RawClass == group.Key.RawClass &&
+                                TryGetRrsigTypeCovered(r, out ushort coveredType) &&
                                 coveredType == 50 &&
-                                DnsNameUtil.NormalizeFqdn(r.Name) == group.Key)
+                                DnsNameUtil.NormalizeFqdn(r.Name) == group.Key.Owner)
                     .ToList();
 
                 if (!VerifyRrSetWithTrustedKeys(group.ToList(), nsec3Sigs, signerTrust.ZoneName, signerTrust.Dnskeys, nowUnix))
                 {
-                    LogNsec3SigFailed(group.Key, signerTrust.ZoneName);
+                    LogNsec3SigFailed(group.Key.Owner, signerTrust.ZoneName);
                     return DnssecStatus.Bogus;
                 }
             }
@@ -679,7 +684,8 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         {
             string soaOwner = DnsNameUtil.NormalizeFqdn(soa.Name);
             List<DnsResourceRecord> soaSigs = authorities
-                .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                .Where(r => r.RawClass == soa.RawClass &&
+                            TryGetRrsigTypeCovered(r, out ushort coveredType) &&
                             coveredType == 6 &&
                             DnsNameUtil.NormalizeFqdn(r.Name) == soaOwner)
                 .ToList();
@@ -703,17 +709,18 @@ internal sealed partial class DnssecValidator : IDnssecValidator
 
         if (nsecRecords.Count > 0)
         {
-            foreach (var group in nsecRecords.GroupBy(r => DnsNameUtil.NormalizeFqdn(r.Name)))
+            foreach (var group in nsecRecords.GroupBy(r => (Owner: DnsNameUtil.NormalizeFqdn(r.Name), r.RawClass)))
             {
                 List<DnsResourceRecord> nsecSigs = authorities
-                    .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                    .Where(r => r.RawClass == group.Key.RawClass &&
+                                TryGetRrsigTypeCovered(r, out ushort coveredType) &&
                                 coveredType == 47 &&
-                                DnsNameUtil.NormalizeFqdn(r.Name) == group.Key)
+                                DnsNameUtil.NormalizeFqdn(r.Name) == group.Key.Owner)
                     .ToList();
 
                 if (!VerifyRrSetWithTrustedKeys(group.ToList(), nsecSigs, trustedSigner, zoneTrust.Dnskeys, nowUnix))
                 {
-                    LogNsecSigFailed(group.Key, trustedSigner);
+                    LogNsecSigFailed(group.Key.Owner, trustedSigner);
                     return DnssecStatus.Bogus;
                 }
             }
@@ -727,17 +734,18 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             return DnssecStatus.Bogus;
         }
 
-        foreach (var group in nsec3Records.GroupBy(r => DnsNameUtil.NormalizeFqdn(r.Name)))
+        foreach (var group in nsec3Records.GroupBy(r => (Owner: DnsNameUtil.NormalizeFqdn(r.Name), r.RawClass)))
         {
             List<DnsResourceRecord> nsec3Sigs = authorities
-                .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                .Where(r => r.RawClass == group.Key.RawClass &&
+                            TryGetRrsigTypeCovered(r, out ushort coveredType) &&
                             coveredType == 50 &&
-                            DnsNameUtil.NormalizeFqdn(r.Name) == group.Key)
+                            DnsNameUtil.NormalizeFqdn(r.Name) == group.Key.Owner)
                 .ToList();
 
             if (!VerifyRrSetWithTrustedKeys(group.ToList(), nsec3Sigs, trustedSigner, zoneTrust.Dnskeys, nowUnix))
             {
-                LogNsec3SigFailed(group.Key, trustedSigner);
+                LogNsec3SigFailed(group.Key.Owner, trustedSigner);
                 return DnssecStatus.Bogus;
             }
         }
@@ -796,7 +804,8 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             {
                 return (DnssecStatus.Insecure, false, signerZone, null);
             }
-            if (signerTrust.Status != DnssecStatus.Secure)
+            if (signerTrust.Status != DnssecStatus.Secure ||
+                !string.Equals(signerTrust.ZoneName, signerZone, StringComparison.Ordinal))
             {
                 sawBogusSignerChain = true;
                 continue;
@@ -905,7 +914,8 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         string normalized = DnsNameUtil.NormalizeFqdn(zoneCut);
         if (_zoneTrustCache.TryGetValue(normalized, out ZoneTrustEntry? cached) &&
             Environment.TickCount64 < cached.ExpiresAtTicks &&
-            (cached.Status != DnssecStatus.Secure || cached.Dnskeys.Count > 0))
+            (cached.Status != DnssecStatus.Secure ||
+             (cached.Dnskeys.Count > 0 && string.Equals(cached.ZoneName, normalized, StringComparison.Ordinal))))
         {
             return Task.FromResult(cached);
         }
@@ -960,11 +970,12 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             }
 
             List<DnsResourceRecord> keys = keyMsg.Answers
-                .Where(r => r.Type == 48 && DnsNameUtil.NormalizeFqdn(r.Name) == "." && r.ParsedData is DnskeyRecordData)
+                .Where(r => r.Type == 48 && r.RawClass == 1 && DnsNameUtil.NormalizeFqdn(r.Name) == "." && r.ParsedData is DnskeyRecordData)
                 .ToList();
 
             List<DnsResourceRecord> keySigs = keyMsg.Answers
-                .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                .Where(r => r.RawClass == 1 &&
+                            TryGetRrsigTypeCovered(r, out ushort coveredType) &&
                             coveredType == 48 &&
                             DnsNameUtil.NormalizeFqdn(r.Name) == ".")
                 .ToList();
@@ -1150,14 +1161,15 @@ internal sealed partial class DnssecValidator : IDnssecValidator
             }
 
             List<DnsResourceRecord> dsRecords = dsMsg.Answers
-                .Where(r => r.Type == 43 && DnsNameUtil.NormalizeFqdn(r.Name) == childName && r.ParsedData is DsRecordData)
+                .Where(r => r.Type == 43 && r.RawClass == 1 && DnsNameUtil.NormalizeFqdn(r.Name) == childName && r.ParsedData is DsRecordData)
                 .ToList();
 
             // Subcase A: Parent returned DS records — verify DS RRSIG under parent keys, then fetch & verify child DNSKEY.
             if (dsRecords.Count > 0)
             {
                 List<DnsResourceRecord> dsSigs = dsMsg.Answers
-                    .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                    .Where(r => r.RawClass == 1 &&
+                                TryGetRrsigTypeCovered(r, out ushort coveredType) &&
                                 coveredType == 43 &&
                                 DnsNameUtil.NormalizeFqdn(r.Name) == childName)
                     .ToList();
@@ -1195,11 +1207,12 @@ internal sealed partial class DnssecValidator : IDnssecValidator
                 }
 
                 List<DnsResourceRecord> childKeys = keyMsg.Answers
-                    .Where(r => r.Type == 48 && DnsNameUtil.NormalizeFqdn(r.Name) == childName && r.ParsedData is DnskeyRecordData)
+                    .Where(r => r.Type == 48 && r.RawClass == 1 && DnsNameUtil.NormalizeFqdn(r.Name) == childName && r.ParsedData is DnskeyRecordData)
                     .ToList();
 
                 List<DnsResourceRecord> childKeySigs = keyMsg.Answers
-                    .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                    .Where(r => r.RawClass == 1 &&
+                                TryGetRrsigTypeCovered(r, out ushort coveredType) &&
                                 coveredType == 48 &&
                                 DnsNameUtil.NormalizeFqdn(r.Name) == childName)
                     .ToList();
@@ -1343,12 +1356,13 @@ internal sealed partial class DnssecValidator : IDnssecValidator
 
         // Check verified CNAME at childName signed by parentTrust.
         List<DnsResourceRecord> cnames = answers
-            .Where(r => r.Type == 5 && DnsNameUtil.NormalizeFqdn(r.Name) == childName && r.ParsedData is DomainTargetRecordData)
+            .Where(r => r.Type == 5 && r.RawClass == 1 && DnsNameUtil.NormalizeFqdn(r.Name) == childName && r.ParsedData is DomainTargetRecordData)
             .ToList();
         if (cnames.Count > 0)
         {
             List<DnsResourceRecord> cnameSigs = answers
-                .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                .Where(r => r.RawClass == 1 &&
+                            TryGetRrsigTypeCovered(r, out ushort coveredType) &&
                             coveredType == 5 &&
                             DnsNameUtil.NormalizeFqdn(r.Name) == childName)
                 .ToList();
@@ -1363,6 +1377,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         // Check verified DNAME at an ancestor inside parentTrust.ZoneName covering childName.
         foreach (var dnameGroup in answers
             .Where(r => r.Type == 39 &&
+                        r.RawClass == 1 &&
                         r.ParsedData is DomainTargetRecordData &&
                         DnsNameUtil.IsSubdomainOrEqual(r.Name, parentTrust.ZoneName) &&
                         DnsNameUtil.IsStrictSubdomain(childName, DnsNameUtil.NormalizeFqdn(r.Name)))
@@ -1370,7 +1385,8 @@ internal sealed partial class DnssecValidator : IDnssecValidator
         {
             List<DnsResourceRecord> dnames = dnameGroup.ToList();
             List<DnsResourceRecord> dnameSigs = answers
-                .Where(r => TryGetRrsigTypeCovered(r, out ushort coveredType) &&
+                .Where(r => r.RawClass == 1 &&
+                            TryGetRrsigTypeCovered(r, out ushort coveredType) &&
                             coveredType == 39 &&
                             DnsNameUtil.NormalizeFqdn(r.Name) == dnameGroup.Key)
                 .ToList();

@@ -186,6 +186,10 @@ internal sealed partial class DnsServerTelemetryService : BackgroundService
                 catch (Exception ex)
                 {
                     Log_TelemetryTickUnexpectedError(ex, ex.Message);
+                    if (!await UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromSeconds(1), stoppingToken))
+                    {
+                        throw new OperationCanceledException(stoppingToken);
+                    }
                 }
             }
         }
