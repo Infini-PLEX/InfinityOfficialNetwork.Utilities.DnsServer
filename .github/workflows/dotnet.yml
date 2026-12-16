@@ -33,7 +33,7 @@ jobs:
     # This packs it into a neat zip file for release.
     - name: Zip Published Output
       run: |
-        cd InfinityOfficialNetwork.Utilities.DnsServer/bin/Release/net10.0/publish/linux-x64
+        cd bin/Release/net10.0/publish/linux-x64
         zip -r "$GITHUB_WORKSPACE/dns-server-linux-x64.zip" .
 
     - name: Upload Build Artifacts (Downloadable in GitHub UI)
