@@ -541,29 +541,29 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
             ("Component", nameof(DnsCacheScrubberService))));
 
         int intervalSeconds = Math.Max(1, _options.Cache.ScrubberIntervalSeconds);
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(intervalSeconds));
+        TimeSpan normalInterval = TimeSpan.FromSeconds(intervalSeconds);
+        TimeSpan catchupDelay = TimeSpan.FromMilliseconds(250);
 
-        try
+        while (!stoppingToken.IsCancellationRequested)
         {
-            while (await timer.WaitForNextTickAsync(stoppingToken))
+            bool batchFull = false;
+            try
             {
-                try
-                {
-                    await RefreshExpiringPriorityDomainsAsync(stoppingToken);
-                }
-                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    Log_ScrubberIterationUnexpectedError(ex, ex.Message);
-                }
+                batchFull = await RefreshExpiringPriorityDomainsAsync(stoppingToken);
             }
-        }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-            // Normal termination when host signals shutdown.
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                Log_ScrubberIterationUnexpectedError(ex, ex.Message);
+            }
+
+            if (!await UpstreamServerHealthManager.TryDelayAsync(batchFull ? catchupDelay : normalInterval, stoppingToken))
+            {
+                break;
+            }
         }
     }
 
@@ -572,14 +572,14 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
     /// and executes them via a fixed worker pool with smooth 60-second leaky-bucket pacing and live-client yielding.
     /// </summary>
     /// <param name="stoppingToken">Host shutdown cancellation token.</param>
-    /// <returns>A task completing when the current batch of priority refreshes settles.</returns>
-    private async Task RefreshExpiringPriorityDomainsAsync(CancellationToken stoppingToken)
+    /// <returns><see langword="true"/> when the cycle hit <c>MaxPriorityRefreshTargetsPerCycle</c> and more overdue targets may remain.</returns>
+    private async Task<bool> RefreshExpiringPriorityDomainsAsync(CancellationToken stoppingToken)
     {
         IReadOnlyList<PriorityDomainRefreshTarget> targets = _cache.GetPriorityRefreshTargets();
 
         if (targets.Count == 0)
         {
-            return;
+            return false;
         }
 
         Log_PriorityTargetsFound(targets.Count);
@@ -655,11 +655,14 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         }
 
         await Task.WhenAll(workers);
+
+        int maxPerCycle = _options.Cache.MaxPriorityRefreshTargetsPerCycle;
+        return maxPerCycle > 0 && targets.Count >= maxPerCycle;
     }
 
     /// <summary>
     /// Executes an individual priority-domain record refresh under a dedicated nested <c>Internal</c> log scope
-    /// and updates refresh cooldown bookkeeping so short-TTL entries do not spin continuously.
+    /// and updates refresh cooldown bookkeeping with success or failure streak so dead domains back off exponentially.
     /// </summary>
     /// <param name="target">Priority target descriptor to refresh.</param>
     /// <param name="stoppingToken">Host shutdown cancellation token.</param>
@@ -675,12 +678,12 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
             ("PriorityDomain", target.Domain),
             ("PriorityQType", qtypeName)));
 
+        bool succeeded = false;
         try
         {
-            _cache.MarkPriorityRefreshAttempt(target, Environment.TickCount64);
             Log_RefreshingPriorityRecord(target.Domain, qtypeName, target.RemainingMs);
 
-            await _resolver.RefreshCachedRecordAsync(
+            succeeded = await _resolver.RefreshCachedRecordAsync(
                 target.Domain,
                 target.QType,
                 target.QClass,
@@ -698,6 +701,10 @@ internal sealed partial class DnsCacheScrubberService : BackgroundService
         catch (Exception ex)
         {
             Log_PriorityRefreshUnexpectedFailure(ex, target.Domain, qtypeName, ex.Message);
+        }
+        finally
+        {
+            _cache.MarkPriorityRefreshAttempt(target, Environment.TickCount64, succeeded);
         }
     }
 

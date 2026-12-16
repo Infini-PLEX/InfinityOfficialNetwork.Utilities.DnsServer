@@ -46,7 +46,7 @@ internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
     /// <summary>
     /// Initializes a new <see cref="DnsTcpConnectionPool"/> ready to multiplex upstream DNS-over-TCP exchanges.
     /// </summary>
-    /// <param name="options">Configured server options governing upstream timeouts, keep-alive probes, and dummy query frequency.</param>
+    /// <param name="options">Configured server options governing upstream timeouts and DSO keep-alive policy.</param>
     /// <param name="healthManager">Shared health manager receiving TCP connect refusal and adaptive keep-alive drop signals.</param>
     /// <param name="logger">Pool-level structured logger.</param>
     /// <param name="loggerFactory">Factory used to create typed loggers for dedicated <see cref="TcpServerWorker"/> instances.</param>
@@ -268,7 +268,10 @@ internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
 
                 if (workerResult.Status == TcpWorkerExchangeStatus.ConnectionBroken && attempt == 0)
                 {
-                    _healthManager.RecordTcpTransportFault(endPoint, workerResult.Status, workerResult.SocketErrorCode, workerResult.SocketAgeMs);
+                    if (!workerResult.IsCleanPeerClose)
+                    {
+                        _healthManager.RecordTcpTransportFault(endPoint, workerResult.Status, workerResult.SocketErrorCode, workerResult.SocketAgeMs);
+                    }
                     lastFailure = UpstreamExchangeResult.Failed(
                         workerResult.Status,
                         workerResult.ErrorMessage ?? $"TCP connection to {endPoint} broke.",
@@ -281,7 +284,10 @@ internal sealed partial class DnsTcpConnectionPool : IDnsTcpConnectionPool
 
                 if (!workerResult.IsSuccess || workerResult.Payload is null)
                 {
-                    _healthManager.RecordTcpTransportFault(endPoint, workerResult.Status, workerResult.SocketErrorCode, workerResult.SocketAgeMs);
+                    if (!workerResult.IsCleanPeerClose)
+                    {
+                        _healthManager.RecordTcpTransportFault(endPoint, workerResult.Status, workerResult.SocketErrorCode, workerResult.SocketAgeMs);
+                    }
                     return UpstreamExchangeResult.Failed(
                         workerResult.Status,
                         workerResult.ErrorMessage ?? $"TCP exchange with {endPoint} failed ({workerResult.Status}).",

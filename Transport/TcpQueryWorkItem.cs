@@ -52,13 +52,15 @@ internal enum TcpWorkerExchangeStatus
 /// <param name="WasReusedConnection">Indicates whether this exchange reused an already-open pooled TCP socket.</param>
 /// <param name="SocketAgeMs">Elapsed lifetime of the underlying TCP socket in milliseconds when closed or dropped.</param>
 /// <param name="ErrorMessage">Concise diagnostic detail when <see cref="Status"/> is non-success.</param>
+/// <param name="IsCleanPeerClose">Indicates that the remote server closed the TCP stream cleanly (EOF) or while idle and must not be penalized as a failure.</param>
 internal readonly record struct TcpWorkerExchangeResult(
     TcpWorkerExchangeStatus Status,
     byte[]? Payload,
     SocketError? SocketErrorCode,
     bool WasReusedConnection,
     long SocketAgeMs,
-    string? ErrorMessage)
+    string? ErrorMessage,
+    bool IsCleanPeerClose = false)
 {
     /// <summary>Gets <see langword="true"/> when <see cref="Status"/> is <see cref="TcpWorkerExchangeStatus.Success"/> and <see cref="Payload"/> is non-null.</summary>
     public bool IsSuccess => Status == TcpWorkerExchangeStatus.Success && Payload is not null;
@@ -69,7 +71,7 @@ internal readonly record struct TcpWorkerExchangeResult(
     /// <param name="socketAgeMs">Current socket lifetime in milliseconds.</param>
     /// <returns>Successful <see cref="TcpWorkerExchangeResult"/>.</returns>
     public static TcpWorkerExchangeResult Succeeded(byte[] payload, bool wasReusedConnection, long socketAgeMs) =>
-        new(TcpWorkerExchangeStatus.Success, payload, null, wasReusedConnection, socketAgeMs, null);
+        new(TcpWorkerExchangeStatus.Success, payload, null, wasReusedConnection, socketAgeMs, null, false);
 
     /// <summary>Constructs a typed failed worker exchange result without throwing exceptions.</summary>
     /// <param name="status">Structured failure classification.</param>
@@ -77,14 +79,16 @@ internal readonly record struct TcpWorkerExchangeResult(
     /// <param name="socketErrorCode">Optional OS socket error code.</param>
     /// <param name="wasReusedConnection">Whether the failure occurred on a reused socket.</param>
     /// <param name="socketAgeMs">Observed socket lifetime prior to failure.</param>
+    /// <param name="isCleanPeerClose">Whether the disconnect was a graceful/idle close from the peer.</param>
     /// <returns>Failed <see cref="TcpWorkerExchangeResult"/>.</returns>
     public static TcpWorkerExchangeResult Failed(
         TcpWorkerExchangeStatus status,
         string errorMessage,
         SocketError? socketErrorCode = null,
         bool wasReusedConnection = false,
-        long socketAgeMs = 0) =>
-        new(status, null, socketErrorCode, wasReusedConnection, socketAgeMs, errorMessage);
+        long socketAgeMs = 0,
+        bool isCleanPeerClose = false) =>
+        new(status, null, socketErrorCode, wasReusedConnection, socketAgeMs, errorMessage, isCleanPeerClose);
 }
 
 /// <summary>
@@ -128,7 +132,7 @@ internal sealed class TcpQueryWorkItem
     /// <summary>Indicates whether this query was dispatched over an already-open pooled TCP socket.</summary>
     public bool WasReusedConnection { get; set; }
 
-    /// <summary><see langword="true"/> for internal RFC 8490 DSO or dummy DNS keep-alive probes; <see langword="false"/> for client queries.</summary>
+    /// <summary><see langword="true"/> for internal RFC 8490 DSO keep-alive probes; <see langword="false"/> for client queries.</summary>
     public bool IsInternalProbe { get; set; }
 
     /// <summary><see langword="true"/> for live client queries prioritized ahead of background refresh/scrape items.</summary>

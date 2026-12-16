@@ -334,17 +334,17 @@ internal sealed partial class UpstreamServerHealthManager
     }
 
     /// <summary>
-    /// Returns the current adaptive TCP idle eviction timeout and keep-alive probe intervals (in milliseconds)
+    /// Returns the current adaptive TCP idle eviction timeout and keep-alive probe interval (in milliseconds)
     /// learned for <paramref name="endPoint"/> from observed premature drops and timeouts.
     /// </summary>
     /// <param name="endPoint">Target remote upstream endpoint.</param>
-    /// <returns>Tuple of adaptive <c>IdleTimeoutMs</c>, <c>KeepAliveIntervalMs</c>, and <c>DummyIntervalMs</c>.</returns>
-    public (long IdleTimeoutMs, long KeepAliveIntervalMs, long DummyIntervalMs) GetAdaptiveTcpTimings(IPEndPoint endPoint)
+    /// <returns>Tuple of adaptive <c>IdleTimeoutMs</c> and <c>KeepAliveIntervalMs</c>.</returns>
+    public (long IdleTimeoutMs, long KeepAliveIntervalMs) GetAdaptiveTcpTimings(IPEndPoint endPoint)
     {
         EndpointHealthEntry entry = GetOrCreateEntry(endPoint);
         lock (entry.StateLock)
         {
-            return (entry.AdaptiveIdleTimeoutMs, entry.AdaptiveKeepAliveIntervalMs, entry.AdaptiveDummyIntervalMs);
+            return (entry.AdaptiveIdleTimeoutMs, entry.AdaptiveKeepAliveIntervalMs);
         }
     }
 
@@ -361,7 +361,6 @@ internal sealed partial class UpstreamServerHealthManager
         EndpointHealthEntry entry = GetOrCreateEntry(endPoint);
         long baselineIdleMs = Math.Max(1000L, (long)_options.Upstream.KeepAlive.IdleTimeout.TotalMilliseconds);
         long baselineKaMs = Math.Max(1000L, (long)_options.Upstream.KeepAlive.Interval.TotalMilliseconds);
-        long baselineDummyMs = Math.Max(1000L, (long)_options.Upstream.KeepAlive.DummyQueryInterval.TotalMilliseconds);
 
         bool recovered = false;
         long recoveredIdle = 0;
@@ -384,8 +383,7 @@ internal sealed partial class UpstreamServerHealthManager
 
             if (wasReused &&
                 (entry.AdaptiveIdleTimeoutMs < baselineIdleMs ||
-                 entry.AdaptiveKeepAliveIntervalMs < baselineKaMs ||
-                 entry.AdaptiveDummyIntervalMs < baselineDummyMs))
+                 entry.AdaptiveKeepAliveIntervalMs < baselineKaMs))
             {
                 entry.TcpReuseSuccessStreak++;
                 if (entry.TcpReuseSuccessStreak >= 5)
@@ -393,7 +391,6 @@ internal sealed partial class UpstreamServerHealthManager
                     entry.TcpReuseSuccessStreak = 0;
                     entry.AdaptiveIdleTimeoutMs = Math.Min(baselineIdleMs, (long)Math.Ceiling(entry.AdaptiveIdleTimeoutMs * 1.15));
                     entry.AdaptiveKeepAliveIntervalMs = Math.Min(baselineKaMs, (long)Math.Ceiling(entry.AdaptiveKeepAliveIntervalMs * 1.15));
-                    entry.AdaptiveDummyIntervalMs = Math.Min(baselineDummyMs, (long)Math.Ceiling(entry.AdaptiveDummyIntervalMs * 1.15));
                     recovered = true;
                     recoveredIdle = entry.AdaptiveIdleTimeoutMs;
                 }
@@ -511,10 +508,6 @@ internal sealed partial class UpstreamServerHealthManager
                             Math.Min((long)(entry.AdaptiveKeepAliveIntervalMs * shrinkFactor), Math.Max(minIntervalMs, nextIdle / 2L)),
                             minIntervalMs,
                             entry.AdaptiveKeepAliveIntervalMs);
-                        entry.AdaptiveDummyIntervalMs = Math.Clamp(
-                            Math.Min((long)(entry.AdaptiveDummyIntervalMs * shrinkFactor), Math.Max(minIntervalMs, nextIdle / 2L)),
-                            minIntervalMs,
-                            entry.AdaptiveDummyIntervalMs);
 
                         logAdaptiveShrink = true;
                         newIdleMs = entry.AdaptiveIdleTimeoutMs;
@@ -531,7 +524,6 @@ internal sealed partial class UpstreamServerHealthManager
                         {
                             entry.AdaptiveIdleTimeoutMs = nextIdle;
                             entry.AdaptiveKeepAliveIntervalMs = Math.Max(minIntervalMs, (long)(entry.AdaptiveKeepAliveIntervalMs * shrinkFactor));
-                            entry.AdaptiveDummyIntervalMs = Math.Max(minIntervalMs, (long)(entry.AdaptiveDummyIntervalMs * shrinkFactor));
                             logAdaptiveShrink = true;
                             newIdleMs = entry.AdaptiveIdleTimeoutMs;
                             newKaMs = entry.AdaptiveKeepAliveIntervalMs;
@@ -968,8 +960,7 @@ internal sealed partial class UpstreamServerHealthManager
         EndpointHealthEntry entry = _endpoints.GetOrAdd(endPoint, ep => new EndpointHealthEntry(
             ep,
             Math.Max(1000L, (long)_options.Upstream.KeepAlive.IdleTimeout.TotalMilliseconds),
-            Math.Max(1000L, (long)_options.Upstream.KeepAlive.Interval.TotalMilliseconds),
-            Math.Max(1000L, (long)_options.Upstream.KeepAlive.DummyQueryInterval.TotalMilliseconds)));
+            Math.Max(1000L, (long)_options.Upstream.KeepAlive.Interval.TotalMilliseconds)));
         Volatile.Write(ref entry.LastActivityTicks, Environment.TickCount64);
         return entry;
     }
@@ -1001,15 +992,13 @@ internal sealed partial class UpstreamServerHealthManager
 
         public long AdaptiveIdleTimeoutMs { get; set; }
         public long AdaptiveKeepAliveIntervalMs { get; set; }
-        public long AdaptiveDummyIntervalMs { get; set; }
         public int TcpReuseSuccessStreak { get; set; }
 
-        public EndpointHealthEntry(IPEndPoint ep, long baseIdleMs, long baseKaMs, long baseDummyMs)
+        public EndpointHealthEntry(IPEndPoint ep, long baseIdleMs, long baseKaMs)
         {
             Stats = new UpstreamEndpointStats(ep);
             AdaptiveIdleTimeoutMs = baseIdleMs;
             AdaptiveKeepAliveIntervalMs = baseKaMs;
-            AdaptiveDummyIntervalMs = baseDummyMs;
         }
     }
 

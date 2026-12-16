@@ -157,6 +157,7 @@ internal static partial class Program
         builder.Services.AddSingleton<IDnsRecordCache, DnsRecordCache>();
         builder.Services.AddSingleton<IDnssecValidator, DnssecValidator>();
         builder.Services.AddSingleton<UpstreamServerHealthManager>();
+        builder.Services.AddSingleton<DnsTrafficAnomalyModeler>();
         builder.Services.AddSingleton<IDnsTcpConnectionPool, DnsTcpConnectionPool>();
         builder.Services.AddSingleton<UpstreamTransportExecutor>();
         builder.Services.AddSingleton<IDnsRecursiveResolver, DnsRecursiveResolver>();
@@ -183,7 +184,7 @@ internal static partial class Program
                 : "IANA-Root-Hints";
 
             string transportLabel = opts.Upstream.EnableUdp
-                ? $"UDP-{(int)Math.Round(opts.Upstream.UdpFallbackDelay.TotalMilliseconds)}ms-TCP"
+                ? "Strict-UDP-First+TCP-On-Demand"
                 : "TCP-Only";
 
             Log_ServerStarting(
@@ -210,10 +211,7 @@ internal static partial class Program
                 opts.Cache.MaxRecordCacheEntries,
                 opts.Cache.FallbackNegativeTtlSeconds,
                 opts.Upstream.KeepAlive.EnableDsoProbe,
-                opts.Upstream.KeepAlive.EnableDummyQuery,
-                (int)opts.Upstream.KeepAlive.DummyQueryInterval.TotalMilliseconds,
-                opts.Upstream.KeepAlive.DummyQueryName,
-                opts.Upstream.KeepAlive.DummyQueryType,
+                opts.TrafficProtection.Enabled,
                 opts.Logging.Verbose,
                 opts.Logging.EnableRequestLogging,
                 opts.Resolution.MinimalResponses,
@@ -265,8 +263,7 @@ internal static partial class Program
                   "MaxRetries={MaxRetries}, Dnssec={DnssecValidation}, MaximizeNamespace={MaximizeNamespace}, " +
                   "PriorityThreshold={PriorityThreshold}, PriorityRefetch={PriorityRefetchPct}%/{PriorityRefetchLead}s, ScrapeRpmPerUpstream={ScrapeRpm}, ScrubberInterval={ScrubberInterval}s, CacheStatsInterval={CacheStatsInterval}s, " +
                   "MinTtl={MinTtl}s, MaxCacheEntries={MaxCacheEntries}, FallbackNegTtl={FallbackNegTtl}s, KeepAliveDso={DsoKeepAlive}, " +
-                  "DummyKeepAlive={DummyKeepAlive}/{DummyIntervalMs}ms [{DummyQName} {DummyQType}], " +
-                  "Verbose={Verbose}, RequestLogging={RequestLogging}, MinimalResponses={MinimalResponses}, " +
+                  "TrafficProtection={TrafficProtectionEnabled}, Verbose={Verbose}, RequestLogging={RequestLogging}, MinimalResponses={MinimalResponses}, " +
                   "SpecialUseLocalDomains={SpecialUse}, AllowPrivateNs={AllowPrivate}, AllowLoopbackNs={AllowLoopback}, " +
                   "TestMode={TestMode}, TestTimeout={TestTimeout}, LogFile={LogFile}, BuildMode={BuildMode})")]
     private static partial void Log_ServerStarting(
@@ -293,10 +290,7 @@ internal static partial class Program
         int maxCacheEntries,
         uint fallbackNegTtl,
         bool dsoKeepAlive,
-        bool dummyKeepAlive,
-        int dummyIntervalMs,
-        string dummyQName,
-        string dummyQType,
+        bool trafficProtectionEnabled,
         bool verbose,
         bool requestLogging,
         bool minimalResponses,

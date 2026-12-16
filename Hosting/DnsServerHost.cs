@@ -42,6 +42,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
     private readonly DnsServerOptions _options;
     private readonly IPAddress _bindIp;
     private readonly IDnsRecursiveResolver _resolver;
+    private readonly DnsTrafficAnomalyModeler _anomalyModeler;
     private readonly IHostApplicationLifetime _lifetime;
     private readonly DnsServerRuntimeControl _runtimeControl;
     private readonly ILogger<DnsServerHost> _logger;
@@ -61,10 +62,11 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
     private int _disposeState;
 
     /// <summary>
-    /// Initializes a new <see cref="DnsServerHost"/> with configured listener options, resolver service, lifetime control, and structured logger.
+    /// Initializes a new <see cref="DnsServerHost"/> with configured listener options, resolver service, anomaly modeler, lifetime control, and structured logger.
     /// </summary>
     /// <param name="options">Validated DNS server configuration options.</param>
     /// <param name="resolver">Recursive/upstream resolver handling client DNS questions.</param>
+    /// <param name="anomalyModeler">Statistical EWMA traffic anomaly modeler gating malformed packet floods.</param>
     /// <param name="lifetime">Host application lifetime used for clean test-timeout and <c>0.0.0.0</c> sentinel shutdowns.</param>
     /// <param name="runtimeControl">Startup runtime control describing test mode, timeout, log file, and request logging toggle.</param>
     /// <param name="logger">Structured logger for listener lifecycle and per-request telemetry.</param>
@@ -73,12 +75,14 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
     public DnsServerHost(
         IOptions<DnsServerOptions> options,
         IDnsRecursiveResolver resolver,
+        DnsTrafficAnomalyModeler anomalyModeler,
         IHostApplicationLifetime lifetime,
         DnsServerRuntimeControl runtimeControl,
         ILogger<DnsServerHost> logger)
     {
         _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
         _resolver = resolver ?? throw new ArgumentNullException(nameof(resolver));
+        _anomalyModeler = anomalyModeler ?? throw new ArgumentNullException(nameof(anomalyModeler));
         _lifetime = lifetime ?? throw new ArgumentNullException(nameof(lifetime));
         _runtimeControl = runtimeControl ?? throw new ArgumentNullException(nameof(runtimeControl));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -277,16 +281,20 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
         if (remaining.Length > 0)
         {
             Log_WaitingForInFlightHandlers(remaining.Length);
-            try
+            Task allTasks = Task.WhenAll(remaining);
+            Task delayTask = UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromSeconds(5), cancellationToken);
+            Task winner = await Task.WhenAny(allTasks, delayTask);
+            if (winner == allTasks && allTasks.IsCompletedSuccessfully)
             {
-                using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                drainCts.CancelAfter(TimeSpan.FromSeconds(5));
-                await Task.WhenAll(remaining).WaitAsync(drainCts.Token);
                 Log_AllHandlersCompleted();
             }
-            catch (Exception ex)
+            else
             {
-                Log_TimedOutWaitingHandlers(ex, remaining.Count(t => !t.IsCompleted));
+                if (winner == allTasks)
+                {
+                    _ = allTasks.Exception;
+                }
+                Log_TimedOutWaitingHandlers(remaining.Count(static t => !t.IsCompleted));
             }
         }
     }
@@ -744,13 +752,16 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             if (remaining.Length > 0)
             {
                 Log_WaitingForPipelinedQueries(remaining.Length);
-                try
+                Task allTasks = Task.WhenAll(remaining);
+                Task delayTask = UpstreamServerHealthManager.TryDelayAsync(TimeSpan.FromSeconds(30), serverToken);
+                Task winner = await Task.WhenAny(allTasks, delayTask);
+                if (winner != allTasks || !allTasks.IsCompletedSuccessfully)
                 {
-                    await Task.WhenAll(remaining).WaitAsync(TimeSpan.FromSeconds(30), serverToken);
-                }
-                catch (Exception ex)
-                {
-                    Log_WaitingForPipelinedQueriesInterrupted(ex);
+                    if (winner == allTasks)
+                    {
+                        _ = allTasks.Exception;
+                    }
+                    Log_WaitingForPipelinedQueriesInterrupted();
                 }
             }
         }
@@ -774,11 +785,8 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
             // Yield briefly so DisposeAsync/StopAsync draining knows whether the socket is already quiescent, while never blocking forever.
             if (!allReleasedTcs.Task.IsCompleted)
             {
-                try
-                {
-                    await allReleasedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
-                }
-                catch (TimeoutException)
+                Task timeoutTask = Task.Delay(TimeSpan.FromSeconds(5));
+                if (await Task.WhenAny(allReleasedTcs.Task, timeoutTask) != allReleasedTcs.Task)
                 {
                     Log_TcpParticipantCleanupTimeout(connId);
                 }
@@ -950,10 +958,18 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
         }
 #endif
 
-        // Parse incoming client request packet non-throwingly and return FORMERR on malformed standard queries.
+        IPAddress? clientIp = (clientEndPoint as IPEndPoint)?.Address;
+
+        // Parse incoming client request packet non-throwingly and mute/drop abusive malformed floods early.
         WireParseResult<IncomingDnsQuery> parseResult = DnsWireProtocol.TryParseIncomingQuery(rawQuery, _logger);
         if (!parseResult.IsSuccess)
         {
+            if (clientIp is not null &&
+                _anomalyModeler.EvaluateMalformedPacket(clientIp).Action == TrafficAdmissionAction.DropMalformedFlood)
+            {
+                return Array.Empty<byte>();
+            }
+
             string reason = parseResult.ErrorMessage ?? parseResult.Status.ToString();
             if (rawQuery.Length >= 12 && (rawQuery[2] & 0x80) == 0)
             {
@@ -1163,7 +1179,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
 
             if (!request.RecursionDesired)
             {
-                resolvedMessage = _resolver.ResolveNonRecursiveFromCacheOrReferral(spec, clientDnssecOk);
+                resolvedMessage = _resolver.ResolveNonRecursiveFromCacheOrReferral(spec, clientDnssecOk, clientIp);
                 fromCache = resolvedMessage.Answers.Count > 0 || resolvedMessage.EffectiveResponseCode == 3;
                 Log_NonRecursiveResponsePrepared(
                     spec.DomainName,
@@ -1183,7 +1199,8 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
                     perExchangeTimeout: _options.Upstream.QueryTimeout,
                     totalBudget: _options.Resolution.PerClientQueryBudget,
                     cancellationToken,
-                    checkingDisabled: request.CheckingDisabled);
+                    checkingDisabled: request.CheckingDisabled,
+                    clientAddress: clientIp);
 
                 resolvedMessage = rec.Message;
                 fromCache = rec.FromCache;
@@ -1465,7 +1482,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
 
     /// <summary>Logs shutdown drain timeout expiration with remaining handler count.</summary>
     [LoggerMessage(Level = LogLevel.Warning, Message = "Timed out or canceled waiting for {Remaining} handlers during shutdown.")]
-    private partial void Log_TimedOutWaitingHandlers(Exception ex, int remaining);
+    private partial void Log_TimedOutWaitingHandlers(int remaining);
 
     /// <summary>Logs activation of the UDP accept loop.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "UDP accept loop active on {EndPoint}.")]
@@ -1557,7 +1574,7 @@ internal sealed partial class DnsServerHost : IHostedService, IAsyncDisposable
 
     /// <summary>Logs interruption while awaiting pipelined TCP queries on connection closure.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "Waiting for remaining pipelined TCP queries interrupted.")]
-    private partial void Log_WaitingForPipelinedQueriesInterrupted(Exception ex);
+    private partial void Log_WaitingForPipelinedQueriesInterrupted();
 
     /// <summary>Logs stopping a client TCP connection loop due to server shutdown.</summary>
     [LoggerMessage(Level = LogLevel.Debug, Message = "TCP client handler #{ConnectionId} stopped due to server shutdown.")]

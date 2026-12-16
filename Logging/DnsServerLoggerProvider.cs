@@ -1014,7 +1014,8 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
                categoryName.EndsWith(".DnsSpecialUseHandler", StringComparison.Ordinal) ||
                categoryName.EndsWith(".DnssecValidator", StringComparison.Ordinal) ||
                categoryName.EndsWith(".DnsWireProtocol", StringComparison.Ordinal) ||
-               categoryName.EndsWith(".DnsRecordCache", StringComparison.Ordinal);
+               categoryName.EndsWith(".DnsRecordCache", StringComparison.Ordinal) ||
+               categoryName.EndsWith(".DnsTrafficAnomalyModeler", StringComparison.Ordinal);
     }
 
     private sealed class DnsServerLogger : ILogger

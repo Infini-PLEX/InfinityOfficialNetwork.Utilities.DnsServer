@@ -66,13 +66,11 @@ internal sealed partial class TcpServerWorker
     private readonly long _localIdleTimeoutMs;
     private long _serverIdleTimeoutMs;
     private long _dsoKeepAliveIntervalMs;
-    private readonly long _dummyKeepAliveIntervalMs;
     private long _lastRealRequestTicks = Environment.TickCount64;
     private long _lastKeepAliveTicks = Environment.TickCount64;
     private long _socketConnectedTicks;
     private long _queriesCompleted;
     private int _consecutiveTimeouts;
-    private bool _dummyQueryUseEdns = true;
     private DsoSupportState _dsoState;
     private volatile bool _serverRequestedClose;
     private volatile bool _closingLocally;
@@ -94,7 +92,7 @@ internal sealed partial class TcpServerWorker
     /// <param name="initialDsoUnsupported"><see langword="true"/> if pool cache already marked <paramref name="endPoint"/> DSO-unsupported.</param>
     /// <param name="markEndpointDsoUnsupported">Callback persisting DSO-unsupported status into the pool endpoint cache.</param>
     /// <param name="healthManager">Shared upstream health manager supplying learned adaptive keep-alive timings.</param>
-    /// <param name="options">Server configuration options providing timeouts and keep-alive/dummy query settings.</param>
+    /// <param name="options">Server configuration options providing timeouts and keep-alive settings.</param>
     /// <param name="logger">Structured logger for this worker.</param>
     /// <param name="poolShutdownToken">Pool-wide shutdown cancellation token.</param>
     public TcpServerWorker(
@@ -119,10 +117,9 @@ internal sealed partial class TcpServerWorker
         _logger = logger;
         _poolShutdownToken = poolShutdownToken;
 
-        (long adaptiveIdleMs, long adaptiveKaMs, long adaptiveDummyMs) = healthManager.GetAdaptiveTcpTimings(endPoint);
+        (long adaptiveIdleMs, long adaptiveKaMs) = healthManager.GetAdaptiveTcpTimings(endPoint);
         _localIdleTimeoutMs = adaptiveIdleMs;
         _dsoKeepAliveIntervalMs = adaptiveKaMs;
-        _dummyKeepAliveIntervalMs = adaptiveDummyMs;
         if (adaptiveIdleMs < (long)options.Upstream.KeepAlive.IdleTimeout.TotalMilliseconds)
         {
             _timeoutSource = "AdaptiveHealth";
@@ -507,7 +504,7 @@ internal sealed partial class TcpServerWorker
                     break;
                 }
 
-                // Determine active keep-alive probe mode (DSO or Dummy DNS query) and compute next timer wake deadline.
+                // Only actively probe keep-alive (RFC 8490 DSO) when more than 1 real query is simultaneously outstanding.
                 (KeepAliveProbeMode probeMode, long probeIntervalMs) = GetKeepAliveProbeModeAndInterval(_dsoState);
                 long keepAliveWaitMs = (socket is not null && probeMode != KeepAliveProbeMode.None)
                     ? Math.Max(0, probeIntervalMs - (now - Interlocked.Read(ref _lastKeepAliveTicks)))
@@ -608,10 +605,11 @@ internal sealed partial class TcpServerWorker
                     break;
                 }
 
-                // Send due application-layer keep-alive probe (RFC 8490 DSO or configured Dummy DNS Query) while socket stays healthy.
+                // Send due RFC 8490 DSO keep-alive probe only when > 1 real query is simultaneously outstanding.
                 if (socket is not null &&
                     stream is not null &&
-                    readerDeadCts is { IsCancellationRequested: false })
+                    readerDeadCts is { IsCancellationRequested: false } &&
+                    CountActiveRealInFlight() > 1)
                 {
                     (KeepAliveProbeMode dueMode, long dueIntervalMs) = GetKeepAliveProbeModeAndInterval(_dsoState);
                     if (dueMode != KeepAliveProbeMode.None &&
@@ -690,61 +688,73 @@ internal sealed partial class TcpServerWorker
         }
     }
 
+    private int CountActiveRealInFlight()
+    {
+        int count = 0;
+        foreach (TcpQueryWorkItem item in _inFlight.Values)
+        {
+            if (!item.IsInternalProbe && !item.IsCancelled && !item.IsTimedOut)
+            {
+                count++;
+            }
+        }
+        return count;
+    }
+
     /// <summary>
-    /// Computes the effective local idle eviction timeout in milliseconds: keeps cached connections alive
-    /// for the learned idle timeout while active probes are running, or caps by server timeout when probing is disabled.
+    /// Computes the effective local idle eviction timeout in milliseconds: allows connections with &lt;= 1 outstanding
+    /// query to respect server timeouts and close cleanly, while maintaining active DSO connections when &gt; 1 real
+    /// queries are simultaneously in flight.
     /// </summary>
     /// <param name="dsoState">Current DSO capability state for this endpoint.</param>
     /// <returns>Idle timeout threshold in milliseconds.</returns>
     private long GetEffectiveIdleTimeoutMs(DsoSupportState dsoState)
     {
-        bool hasAppKeepAlive = (_options.Upstream.KeepAlive.EnableDsoProbe && dsoState != DsoSupportState.Unsupported) ||
-                               _options.Upstream.KeepAlive.EnableDummyQuery;
+        bool hasActiveMultiQueryKeepAlive =
+            _options.Upstream.KeepAlive.EnableDsoProbe &&
+            dsoState != DsoSupportState.Unsupported &&
+            CountActiveRealInFlight() > 1;
 
         long serverIdle = Interlocked.Read(ref _serverIdleTimeoutMs);
-        if (!hasAppKeepAlive && serverIdle > 0)
+        if (!hasActiveMultiQueryKeepAlive)
         {
-            return Math.Min(_localIdleTimeoutMs, serverIdle);
+            if (serverIdle > 0)
+            {
+                return Math.Min(_localIdleTimeoutMs, serverIdle);
+            }
+
+            // Avoid holding completely idle sockets longer than MinAdaptiveIdleTimeout when <= 1 query is active.
+            long shortIdleCapMs = Math.Max(1000L, (long)_options.Upstream.KeepAlive.MinAdaptiveIdleTimeout.TotalMilliseconds);
+            return Math.Min(_localIdleTimeoutMs, shortIdleCapMs);
         }
 
         return _localIdleTimeoutMs;
     }
 
     /// <summary>
-    /// Selects the active keep-alive probing strategy (RFC 8490 DSO vs Dummy DNS Query) and computes
-    /// the cadence clamped safely below any advertised server idle timeout or shrunk adaptive idle limit.
+    /// Enables RFC 8490 DSO KeepAlive probing strictly when enabled, not marked unsupported, and more than
+    /// 1 real (non-probe) query is currently outstanding on this socket.
     /// </summary>
     /// <param name="dsoState">Current endpoint DSO state.</param>
     /// <returns>Selected <see cref="KeepAliveProbeMode"/> and interval in milliseconds.</returns>
     private (KeepAliveProbeMode Mode, long IntervalMs) GetKeepAliveProbeModeAndInterval(DsoSupportState dsoState)
     {
-        long baseInterval;
-        KeepAliveProbeMode mode;
-
-        if (_options.Upstream.KeepAlive.EnableDsoProbe && dsoState != DsoSupportState.Unsupported)
-        {
-            mode = KeepAliveProbeMode.Rfc8490Dso;
-            baseInterval = Interlocked.Read(ref _dsoKeepAliveIntervalMs);
-        }
-        else if (_options.Upstream.KeepAlive.EnableDummyQuery)
-        {
-            mode = KeepAliveProbeMode.DummyDnsQuery;
-            baseInterval = _dummyKeepAliveIntervalMs;
-        }
-        else
+        if (!_options.Upstream.KeepAlive.EnableDsoProbe ||
+            dsoState == DsoSupportState.Unsupported ||
+            CountActiveRealInFlight() <= 1)
         {
             return (KeepAliveProbeMode.None, long.MaxValue);
         }
 
-        // Clamp probe interval below 2/3 of any server-advertised idle timeout so probes precede server eviction.
+        long baseInterval = Interlocked.Read(ref _dsoKeepAliveIntervalMs);
         long serverIdle = Interlocked.Read(ref _serverIdleTimeoutMs);
         if (serverIdle > 0)
         {
             long serverSafeCadence = Math.Max(1000L, (serverIdle * 2L) / 3L);
-            return (mode, Math.Min(baseInterval, serverSafeCadence));
+            return (KeepAliveProbeMode.Rfc8490Dso, Math.Min(baseInterval, serverSafeCadence));
         }
 
-        return (mode, baseInterval);
+        return (KeepAliveProbeMode.Rfc8490Dso, baseInterval);
     }
 
     /// <summary>
@@ -1038,8 +1048,7 @@ internal sealed partial class TcpServerWorker
     }
 
     /// <summary>
-    /// Executes an idle application-layer keep-alive probe over the cached TCP socket—either an RFC 8490 DSO KeepAlive
-    /// TLV frame or a lightweight standard DNS-over-TCP dummy query (<c>RD=0</c>).
+    /// Executes an RFC 8490 DSO KeepAlive probe over the cached TCP socket when multiple real queries are outstanding.
     /// </summary>
     private async Task<(DsoSupportState NextDsoState, bool SocketBroken)> SendKeepAliveProbeAsync(
         NetworkStream stream,
@@ -1050,12 +1059,6 @@ internal sealed partial class TcpServerWorker
         if (mode == KeepAliveProbeMode.Rfc8490Dso)
         {
             return await SendDsoKeepAliveProbeAsync(stream, dsoState, shutdownToken);
-        }
-
-        if (mode == KeepAliveProbeMode.DummyDnsQuery)
-        {
-            bool dummyBroken = await SendDummyQueryKeepAliveAsync(stream, shutdownToken);
-            return (dsoState, dummyBroken);
         }
 
         return (dsoState, false);
@@ -1210,157 +1213,6 @@ internal sealed partial class TcpServerWorker
     }
 
     /// <summary>
-    /// Sends a lightweight configured dummy DNS-over-TCP query (<c>RD=0</c>) on an idle cached TCP connection
-    /// to reset upstream DNS inactivity timers, negotiate RFC 7828 keepalive parameters, and detect half-open sockets.
-    /// </summary>
-    private async Task<bool> SendDummyQueryKeepAliveAsync(NetworkStream stream, CancellationToken shutdownToken)
-    {
-        using IDisposable? probeScope = _logger.BeginScope(new DnsLogScope(
-            ("ScopeType", "Internal"),
-            ("InternalScope", "TcpKeepAliveProbe"),
-            ("ProbeType", "DummyDnsQuery")));
-
-        ushort probeId = AllocateKeepAliveTxId();
-        if (probeId == 0)
-        {
-            return false;
-        }
-
-        ushort qtype = DnsTypes.TryParseRecordType(_options.Upstream.KeepAlive.DummyQueryType, out ushort parsedType)
-            ? parsedType
-            : (ushort)2;
-        string qname = string.IsNullOrWhiteSpace(_options.Upstream.KeepAlive.DummyQueryName) ? "." : _options.Upstream.KeepAlive.DummyQueryName;
-        var dummySpec = new DnsQuerySpec(qname, qtype, QClass: 1);
-
-        long probeTimeoutMs = Math.Clamp((long)_options.Upstream.QueryTimeout.TotalMilliseconds, 1000L, 5000L);
-        long startTicks = Environment.TickCount64;
-
-        var probeItem = new TcpQueryWorkItem(
-            id => DnsWireProtocol.TryBuildTcpDnsQuery(id, dummySpec, recursionDesired: false, includeEdns: _dummyQueryUseEdns, dnssecOk: false).Value,
-            TimeSpan.FromMilliseconds(probeTimeoutMs),
-            startTicks + probeTimeoutMs,
-            requestScope: null,
-            new TaskCompletionSource<TcpWorkerExchangeResult>(TaskCreationOptions.RunContinuationsAsynchronously))
-        {
-            AssignedTxId = probeId,
-            IsInternalProbe = true
-        };
-
-        if (!_inFlight.TryAdd(probeId, probeItem))
-        {
-            return false;
-        }
-
-        try
-        {
-            byte[]? payload = probeItem.BuildPayload(probeId);
-            if (payload is null)
-            {
-                return false;
-            }
-
-            byte[] framed = new byte[2 + payload.Length];
-            BinaryPrimitives.WriteUInt16BigEndian(framed.AsSpan(0, 2), (ushort)payload.Length);
-            payload.CopyTo(framed.AsSpan(2));
-
-            Log_SendingDummyProbe(
-                $"0x{probeId:X4}",
-                dummySpec.DomainName,
-                DnsTypes.FormatRecordType(dummySpec.QType),
-                _dummyQueryUseEdns,
-                _endPoint);
-
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
-            cts.CancelAfter(TimeSpan.FromMilliseconds(probeTimeoutMs));
-
-            await stream.WriteAsync(framed, cts.Token);
-            await stream.FlushAsync(cts.Token);
-
-            (bool timedOutOrCanceled, TcpWorkerExchangeResult? waitedProbeRes) =
-                await WaitForProbeCompletionAsync(probeItem.Completion.Task, probeTimeoutMs, shutdownToken);
-            if (timedOutOrCanceled || !waitedProbeRes.HasValue)
-            {
-                if (shutdownToken.IsCancellationRequested)
-                {
-                    return false;
-                }
-
-                Log_DummyProbeFailed(_endPoint, $"0x{probeId:X4}", "Dummy keep-alive query timed out.");
-                return true;
-            }
-
-            TcpWorkerExchangeResult probeRes = waitedProbeRes.Value;
-            if (!probeRes.IsSuccess || probeRes.Payload is null)
-            {
-                Log_DummyProbeFailed(_endPoint, $"0x{probeId:X4}", probeRes.ErrorMessage ?? probeRes.Status.ToString());
-                return true;
-            }
-
-            byte[] reply = probeRes.Payload;
-            WireParseResult<DnsMessage> parseResult = DnsWireProtocol.TryParseDnsResponse(reply, probeId, dummySpec, _logger);
-            if (!parseResult.IsSuccess || parseResult.Value is not { } parsed)
-            {
-                Log_DummyProbeFailed(_endPoint, $"0x{probeId:X4}", parseResult.ErrorMessage ?? "Malformed dummy probe response.");
-                return true;
-            }
-
-            uint rcode = parsed.EffectiveResponseCode;
-            if (_dummyQueryUseEdns && ((parsed.EdnsInfo is null && rcode is 1 or 4) || rcode == 16))
-            {
-                _dummyQueryUseEdns = false;
-                Log_DisablingDummyEdns(_endPoint, DnsTypes.FormatRCode(rcode));
-            }
-
-            if (parsed.EdnsInfo?.KeepaliveTimeoutCs is ushort timeoutUnits)
-            {
-                if (timeoutUnits == 0)
-                {
-                    Log_DummyRfc7828Close(_endPoint);
-                    NotifyServerRequestedClose();
-                }
-                else
-                {
-                    TimeSpan negotiated = TimeSpan.FromMilliseconds(timeoutUnits * 100.0);
-                    UpdateServerIdleTimeout(negotiated, "RFC7828-Negotiated");
-                }
-            }
-
-            long elapsedMs = Math.Max(0, Environment.TickCount64 - startTicks);
-            Log_DummyProbeReply(
-                _endPoint,
-                $"0x{probeId:X4}",
-                DnsTypes.FormatRCode(rcode),
-                reply.Length,
-                Interlocked.Read(ref _serverIdleTimeoutMs),
-                elapsedMs);
-
-            return false;
-        }
-        catch (OperationCanceledException) when (shutdownToken.IsCancellationRequested)
-        {
-            return false;
-        }
-        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
-        {
-            Log_DummyProbeFailed(_endPoint, $"0x{probeId:X4}", ex.Message);
-            if (!_closingLocally && !_serverRequestedClose && !_poolShutdownToken.IsCancellationRequested && ex is IOException or SocketException)
-            {
-                SocketError? sockErr = (ex as SocketException)?.SocketErrorCode ?? (ex.InnerException as SocketException)?.SocketErrorCode;
-                _healthManager.RecordTcpTransportFault(
-                    _endPoint,
-                    TcpWorkerExchangeStatus.ConnectionBroken,
-                    sockErr,
-                    GetCurrentSocketAgeMs());
-            }
-            return true;
-        }
-        finally
-        {
-            _inFlight.TryRemove(probeId, out _);
-        }
-    }
-
-    /// <summary>
     /// Continuously reads length-prefixed upstream DNS-over-TCP response frames and dispatches each payload
     /// to its matching <see cref="TcpQueryWorkItem"/> inside <see cref="_inFlight"/> by 16-bit transaction ID.
     /// </summary>
@@ -1385,11 +1237,13 @@ internal sealed partial class TcpServerWorker
                 {
                     long ageMs = GetCurrentSocketAgeMs();
                     Log_UpstreamEof(_endPoint);
-                    peerInitiatedDrop = !_closingLocally && !_serverRequestedClose && !_poolShutdownToken.IsCancellationRequested;
+                    // Clean remote closes (idle or <= 1 outstanding query) are permitted and never count as transport faults.
+                    peerInitiatedDrop = false;
                     terminalFailure = TcpWorkerExchangeResult.Failed(
                         TcpWorkerExchangeStatus.ConnectionBroken,
-                        $"Upstream {_endPoint} closed TCP connection (EOF).",
-                        socketAgeMs: ageMs);
+                        $"Upstream {_endPoint} closed TCP connection cleanly (EOF).",
+                        socketAgeMs: ageMs,
+                        isCleanPeerClose: true);
                     break;
                 }
                 if (headerRead.Status == TcpFrameReadStatus.Canceled)
@@ -1397,18 +1251,21 @@ internal sealed partial class TcpServerWorker
                     terminalFailure = TcpWorkerExchangeResult.Failed(
                         TcpWorkerExchangeStatus.ConnectionBroken,
                         "TCP reader canceled.",
-                        socketAgeMs: GetCurrentSocketAgeMs());
+                        socketAgeMs: GetCurrentSocketAgeMs(),
+                        isCleanPeerClose: true);
                     break;
                 }
                 if (headerRead.Status != TcpFrameReadStatus.Success)
                 {
                     long ageMs = GetCurrentSocketAgeMs();
-                    peerInitiatedDrop = !_closingLocally && !_poolShutdownToken.IsCancellationRequested;
+                    bool hasRealInFlight = CountActiveRealInFlight() > 0;
+                    peerInitiatedDrop = !_closingLocally && !_serverRequestedClose && !_poolShutdownToken.IsCancellationRequested && hasRealInFlight;
                     terminalFailure = TcpWorkerExchangeResult.Failed(
                         TcpWorkerExchangeStatus.ConnectionBroken,
                         headerRead.ErrorMessage ?? $"TCP header read from {_endPoint} failed.",
                         headerRead.SocketErrorCode,
-                        socketAgeMs: ageMs);
+                        socketAgeMs: ageMs,
+                        isCleanPeerClose: !hasRealInFlight);
                     break;
                 }
 
@@ -1430,15 +1287,17 @@ internal sealed partial class TcpServerWorker
                     terminalFailure = TcpWorkerExchangeResult.Failed(
                         TcpWorkerExchangeStatus.ConnectionBroken,
                         "TCP reader canceled.",
-                        socketAgeMs: GetCurrentSocketAgeMs());
+                        socketAgeMs: GetCurrentSocketAgeMs(),
+                        isCleanPeerClose: true);
                     break;
                 }
                 if (bodyRead.Status != TcpFrameReadStatus.Success)
                 {
                     long ageMs = GetCurrentSocketAgeMs();
-                    peerInitiatedDrop = !_closingLocally && !_poolShutdownToken.IsCancellationRequested;
+                    bool hasRealInFlight = CountActiveRealInFlight() > 0;
+                    peerInitiatedDrop = !_closingLocally && !_serverRequestedClose && !_poolShutdownToken.IsCancellationRequested && hasRealInFlight;
                     string reason = bodyRead.ErrorMessage ?? $"TCP payload read from {_endPoint} failed.";
-                    if (_inFlight.IsEmpty)
+                    if (!hasRealInFlight)
                     {
                         Log_IdleSocketResetByPeer(_endPoint, reason);
                     }
@@ -1451,7 +1310,8 @@ internal sealed partial class TcpServerWorker
                         TcpWorkerExchangeStatus.ConnectionBroken,
                         reason,
                         bodyRead.SocketErrorCode,
-                        socketAgeMs: ageMs);
+                        socketAgeMs: ageMs,
+                        isCleanPeerClose: !hasRealInFlight);
                     break;
                 }
 
@@ -1504,8 +1364,8 @@ internal sealed partial class TcpServerWorker
         finally
         {
             if (peerInitiatedDrop &&
-                terminalFailure is { } failInfo &&
-                !_inFlight.Values.Any(static item => !item.IsInternalProbe))
+                terminalFailure is { IsCleanPeerClose: false } failInfo &&
+                CountActiveRealInFlight() > 0)
             {
                 _healthManager.RecordTcpTransportFault(
                     _endPoint,
@@ -1518,7 +1378,8 @@ internal sealed partial class TcpServerWorker
             FailAllInFlight(terminalFailure ?? TcpWorkerExchangeResult.Failed(
                 TcpWorkerExchangeStatus.ConnectionBroken,
                 $"TCP reader for {_endPoint} exited.",
-                socketAgeMs: GetCurrentSocketAgeMs()));
+                socketAgeMs: GetCurrentSocketAgeMs(),
+                isCleanPeerClose: true));
         }
     }
 
@@ -1619,8 +1480,7 @@ internal sealed partial class TcpServerWorker
     private enum KeepAliveProbeMode
     {
         None,
-        Rfc8490Dso,
-        DummyDnsQuery
+        Rfc8490Dso
     }
 
 #if DEBUG
@@ -1691,21 +1551,6 @@ internal sealed partial class TcpServerWorker
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "DSO KeepAlive probe to {EndPoint} timed out; caching DSO-unsupported status.")]
     private partial void Log_DsoProbeTimedOut(IPEndPoint endPoint);
-
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Sending dummy keep-alive DNS query (TxId={TxId}, Name={QName}, Type={QType}, RD=false, EDNS={Edns}) to idle upstream {EndPoint}.")]
-    private partial void Log_SendingDummyProbe(string txId, string qName, string qType, bool edns, IPEndPoint endPoint);
-
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Disabling EDNS0 on future dummy keep-alive queries for {EndPoint} after RCode={RCode}.")]
-    private partial void Log_DisablingDummyEdns(IPEndPoint endPoint, string rCode);
-
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream {EndPoint} signaled RFC 7828 keepalive timeout=0 on dummy keep-alive reply; draining worker.")]
-    private partial void Log_DummyRfc7828Close(IPEndPoint endPoint);
-
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Dummy keep-alive DNS reply from {EndPoint} (TxId={TxId}): RCode={RCode}, ResponseBytes={Bytes}, ServerIdleMs={ServerIdleMs}, ElapsedMs={ElapsedMs}.")]
-    private partial void Log_DummyProbeReply(IPEndPoint endPoint, string txId, string rCode, int bytes, long serverIdleMs, long elapsedMs);
-
-    [LoggerMessage(Level = LogLevel.Debug, Message = "Dummy keep-alive DNS query failed/timed out on cached TCP socket to {EndPoint} (TxId={TxId}): {Reason}")]
-    private partial void Log_DummyProbeFailed(IPEndPoint endPoint, string txId, string reason);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Upstream {EndPoint} closed TCP connection cleanly (EOF).")]
     private partial void Log_UpstreamEof(IPEndPoint endPoint);

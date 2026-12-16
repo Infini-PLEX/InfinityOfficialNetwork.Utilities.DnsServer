@@ -1,5 +1,6 @@
 #nullable enable
 
+using System.Net;
 using InfinityOfficialNetwork.Utilities.DnsServer.Models;
 
 namespace InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
@@ -27,7 +28,7 @@ internal enum DnsScrapeOutcome
 
 /// <summary>
 /// Abstraction for resolving DNS queries either locally (<c>RD=0</c> cache/referral or RFC 6761/7686 special-use),
-/// recursively (<c>RD=1</c>) via upstream UDP-first (500ms fallback to persistent TCP) or TCP-only connections with DNSSEC validation and namespace harvesting,
+/// recursively (<c>RD=1</c>) via upstream UDP-first with on-demand pooled TCP fallback or TCP-only connections with DNSSEC validation and namespace harvesting,
 /// or proactively refreshing expiring priority domain records in the background.
 /// </summary>
 /// <remarks>
@@ -44,8 +45,9 @@ internal interface IDnsRecursiveResolver
     /// </summary>
     /// <param name="spec">Target DNS question (<c>QNAME</c>, <c>QTYPE</c>, <c>QCLASS</c>).</param>
     /// <param name="dnssecOk">Whether DNSSEC records (<c>DO=1</c>) are requested from cache.</param>
+    /// <param name="clientAddress">Optional remote client IP address for statistical traffic tracking.</param>
     /// <returns>A synthetic <see cref="DnsMessage"/> holding cached answers, negative SOA, or NS referral.</returns>
-    DnsMessage ResolveNonRecursiveFromCacheOrReferral(DnsQuerySpec spec, bool dnssecOk = false);
+    DnsMessage ResolveNonRecursiveFromCacheOrReferral(DnsQuerySpec spec, bool dnssecOk = false, IPAddress? clientAddress = null);
 
     /// <summary>
     /// Resolves a client DNS query asynchronously within <paramref name="totalBudget"/>, using cache,
@@ -58,6 +60,7 @@ internal interface IDnsRecursiveResolver
     /// <param name="totalBudget">Overall end-to-end resolution budget before cleanly returning <c>SERVFAIL</c>.</param>
     /// <param name="cancellationToken">Server shutdown or client disconnect cancellation token.</param>
     /// <param name="checkingDisabled">Whether the client requested Checking Disabled (<c>CD=1</c>) bypassing <c>Bogus</c> failure.</param>
+    /// <param name="clientAddress">Optional remote client IP address for statistical anomaly modeling and dampening.</param>
     /// <returns>A <see cref="RecursiveResolutionResult"/> containing the resolved message and attribution metrics.</returns>
     Task<RecursiveResolutionResult> ResolveAsync(
         DnsQuerySpec spec,
@@ -66,7 +69,8 @@ internal interface IDnsRecursiveResolver
         TimeSpan perExchangeTimeout,
         TimeSpan totalBudget,
         CancellationToken cancellationToken,
-        bool checkingDisabled = false);
+        bool checkingDisabled = false,
+        IPAddress? clientAddress = null);
 
     /// <summary>
     /// Proactively refreshes a cached or expired priority domain RRSet upstream without incrementing client domain
@@ -77,8 +81,8 @@ internal interface IDnsRecursiveResolver
     /// <param name="qclass">16-bit DNS class code.</param>
     /// <param name="dnssecOk">Effective DNSSEC partition flag.</param>
     /// <param name="cancellationToken">Background scrubber shutdown cancellation token.</param>
-    /// <returns>A task representing completion of the background refresh.</returns>
-    Task RefreshCachedRecordAsync(
+    /// <returns><see langword="true"/> if upstream refresh resolved cleanly; <see langword="false"/> if it failed or timed out.</returns>
+    Task<bool> RefreshCachedRecordAsync(
         string domainName,
         ushort qtype,
         ushort qclass,

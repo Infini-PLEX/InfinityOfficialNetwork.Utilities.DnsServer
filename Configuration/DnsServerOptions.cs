@@ -47,6 +47,9 @@ internal sealed class DnsServerOptions
     /// <summary>Anti-SSRF restrictions governing private and loopback IP addresses discovered in public referrals.</summary>
     public DnsSecurityOptions Security { get; set; } = new();
 
+    /// <summary>Lightweight statistical anomaly modeling, malformed-packet dampening, and water-torture suppression.</summary>
+    public DnsTrafficProtectionOptions TrafficProtection { get; set; } = new();
+
     /// <summary>Per-request logging suppression toggle, periodic telemetry cadence, and verbose logging controls.</summary>
     public DnsLoggingOptions Logging { get; set; } = new();
 }

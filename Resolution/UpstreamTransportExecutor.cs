@@ -15,19 +15,19 @@ using Microsoft.Extensions.Options;
 namespace InfinityOfficialNetwork.Utilities.DnsServer.Resolution;
 
 /// <summary>
-/// Executes multi-server simultaneous DNS races with aggressive multi-round exponential retries,
-/// UDP-first transport with configurable fallback delay into persistent pooled TCP (<see cref="IDnsTcpConnectionPool"/>),
-/// TCP-rejection skipping for impatient endpoints, and non-throwing fault propagation into <see cref="UpstreamServerHealthManager"/>.
+/// Executes simultaneous DNS races for live uncached queries and strict single-server sequential queries for
+/// background refreshes/scrapes, with multi-round exponential retries, protocol/transport fallback diversity
+/// (UDP-first -> on-demand pooled TCP when needed, optional EDNS fallback), and non-throwing health accounting.
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Purpose:</b> Decouples low-level upstream transport dispatch, UDP/TCP racing, background scrape rate-limiting,
+/// <b>Purpose:</b> Decouples low-level upstream transport dispatch, live-vs-background server scheduling,
 /// and multi-round retry policies cleanly from recursive state machine orchestration in <see cref="DnsRecursiveResolver"/>.
 /// </para>
 /// <para>
 /// <b>Contract:</b> Never throws operational exceptions on upstream timeouts, rejections, EOF drops, truncated datagrams,
-/// or server error RCODEs. Preserves ambient <c>ScopeType=Request</c> or <c>ScopeType=Internal</c> contexts across awaited hops
-/// and keeps started background pooled TCP opens alive whenever a late UDP response wins first.
+/// or server error RCODEs. Preserves ambient <c>ScopeType=Request</c> or <c>ScopeType=Internal</c> contexts across awaited hops.
+/// When UDP is enabled, queries stay strictly UDP-only unless TCP is required (<c>TC=1</c> truncation or retry fallback after UDP failure).
 /// </para>
 /// </remarks>
 internal sealed partial class UpstreamTransportExecutor
@@ -57,16 +57,16 @@ internal sealed partial class UpstreamTransportExecutor
     }
 
     /// <summary>
-    /// Races all <paramref name="candidates"/> simultaneously across up to <c>1 + Upstream.Retry.MaxRetries</c> rounds
-    /// with jittered exponential inter-round backoff, UDP-first with fallback delay to pooled TCP, and per-endpoint
-    /// health accounting until a strictly valid (or final soft-fallback) response completes.
+    /// Dispatches upstream DNS resolution across up to <c>1 + Upstream.Retry.MaxRetries</c> rounds:
+    /// races <paramref name="candidates"/> in parallel for live uncached client requests, and queries one server
+    /// at a time sequentially for background refreshes and priority scrapes, diversifying retries across EDNS and TCP fallback.
     /// </summary>
     /// <param name="candidates">Candidate upstream IP endpoints for the current delegation zone, route, or forwarder pool.</param>
     /// <param name="zoneCutLabel">Diagnostic zone/pool identifier for logs.</param>
     /// <param name="wireSpec">DNS question specification transmitted upstream.</param>
     /// <param name="recursionDesired"><c>RD</c> header flag.</param>
-    /// <param name="useEdns">Whether to advertise EDNS0.</param>
-    /// <param name="dnssecOk">Whether to set <c>DO=1</c>.</param>
+    /// <param name="useEdns">Whether to advertise EDNS0 initially.</param>
+    /// <param name="dnssecOk">Whether to set <c>DO=1</c> when EDNS0 is enabled.</param>
     /// <param name="checkingDisabled">Whether to set <c>CD=1</c>.</param>
     /// <param name="perExchangeTimeout">Timeout ceiling per transport exchange.</param>
     /// <param name="isScrapeRequest"><see langword="true"/> only for background domain scrapes gated by <c>Cache.MaxScrapeRequestsPerUpstreamPerMinute</c>.</param>
@@ -99,14 +99,25 @@ internal sealed partial class UpstreamTransportExecutor
         UpstreamRequestPriority effectivePriority = isScrapeRequest
             ? UpstreamRequestPriority.BackgroundScrape
             : UpstreamRequestContext.Current;
+        bool isLiveClient = effectivePriority == UpstreamRequestPriority.LiveClient;
 
         int maxRetries = Math.Max(0, _options.Upstream.Retry.MaxRetries);
+        if (!isLiveClient)
+        {
+            // Background refreshes/scrapes traverse every server sequentially inside round 0; keep at most one fallback round.
+            maxRetries = Math.Min(maxRetries, 1);
+        }
+
         int totalQueriesSent = 0;
         string? lastErr = null;
         (DnsMessage Message, IPEndPoint Responder, double RttMs)? bestSoftFallback = null;
 
         long retryBaseMs = Math.Max(1L, UpstreamServerHealthManager.ToClampedMilliseconds(_options.Upstream.Retry.RetryBaseDelay));
         long retryMaxMs = Math.Max(retryBaseMs, UpstreamServerHealthManager.ToClampedMilliseconds(_options.Upstream.Retry.RetryMaxDelay));
+
+        bool roundUseEdns = useEdns;
+        bool roundDnssecOk = useEdns && dnssecOk;
+        bool forceTcpRetry = false;
 
         for (int round = 0; round <= maxRetries; round++)
         {
@@ -133,43 +144,91 @@ internal sealed partial class UpstreamTransportExecutor
 
             bool isFinalRound = round == maxRetries;
             List<IPEndPoint> ranked = _healthManager.RankCandidates(candidates, preferUdp: _options.Upstream.EnableUdp);
+            if (round > 0 && ranked.Count > 1)
+            {
+                // Rotate starting endpoint across retry rounds so retries explore fresh paths instead of repeating the same leader.
+                int offset = round % ranked.Count;
+                if (offset > 0)
+                {
+                    var rotated = new List<IPEndPoint>(ranked.Count);
+                    rotated.AddRange(ranked.Skip(offset));
+                    rotated.AddRange(ranked.Take(offset));
+                    ranked = rotated;
+                }
+            }
 
-            (DnsMessage? strictWinner, IPEndPoint? strictResponder, (DnsMessage Message, IPEndPoint Responder, double RttMs)? roundSoft, int roundQueries, string? roundErr) =
-                await ExecuteSingleRaceRoundAsync(
+            bool allowTcpOnUdpFailure = isFinalRound || ranked.Count == 1 || (isLiveClient && round >= 1);
+
+            RoundExecutionResult roundResult = isLiveClient
+                ? await ExecuteSingleRaceRoundAsync(
                     ranked,
                     zoneCutLabel,
                     wireSpec,
                     recursionDesired,
-                    useEdns,
-                    dnssecOk,
+                    roundUseEdns,
+                    roundDnssecOk,
                     checkingDisabled,
                     perExchangeTimeout,
                     effectivePriority,
                     isFinalRound,
+                    forceTcpRetry,
+                    allowTcpOnUdpFailure,
+                    validateResponse,
+                    cancellationToken)
+                : await ExecuteSequentialRoundAsync(
+                    ranked,
+                    zoneCutLabel,
+                    wireSpec,
+                    recursionDesired,
+                    roundUseEdns,
+                    roundDnssecOk,
+                    checkingDisabled,
+                    perExchangeTimeout,
+                    effectivePriority,
+                    isFinalRound,
+                    forceTcpRetry,
+                    allowTcpOnUdpFailure,
                     validateResponse,
                     cancellationToken);
 
-            totalQueriesSent += roundQueries;
-            if (!string.IsNullOrWhiteSpace(roundErr))
+            totalQueriesSent += roundResult.QueriesSent;
+            if (!string.IsNullOrWhiteSpace(roundResult.LastError))
             {
-                lastErr = roundErr;
+                lastErr = roundResult.LastError;
             }
 
-            if (strictWinner is not null && strictResponder is not null)
+            if (roundResult.StrictWinner is not null && roundResult.Responder is not null)
             {
-                return (strictWinner, strictResponder, totalQueriesSent, null);
+                return (roundResult.StrictWinner, roundResult.Responder, totalQueriesSent, null);
             }
 
-            if (roundSoft is { } soft && bestSoftFallback is null)
+            if (roundResult.SoftFallback is { } soft && bestSoftFallback is null)
             {
                 bestSoftFallback = soft;
             }
 
             // If we obtained a valid soft-fallback response (e.g., non-AA SOA negative reply when no NS differs),
-            // do one extra retry round at most if multiple candidates existed, otherwise accept it cleanly.
-            if (bestSoftFallback is not null && (round >= 1 || ranked.Count == 1))
+            // do at most one extra retry round for live queries, otherwise accept it cleanly.
+            if (bestSoftFallback is not null && (!isLiveClient || round >= 1 || ranked.Count == 1))
             {
                 break;
+            }
+
+            // Do not waste retry rounds if all candidates explicitly refused/did not implement this query and EDNS wasn't rejected.
+            if (roundResult.AllExplicitTerminalRefusal && (!roundUseEdns || !roundResult.SawEdnsRejection))
+            {
+                break;
+            }
+
+            // Diversify transport & protocol strategies on retry rounds.
+            if (roundUseEdns && roundResult.SawEdnsRejection && (!roundDnssecOk || !_options.Dnssec.Enabled))
+            {
+                roundUseEdns = false;
+                roundDnssecOk = false;
+            }
+            else if (isLiveClient && _options.Upstream.EnableUdp && round >= 1 && roundResult.SawUdpTimeoutOrFailure)
+            {
+                forceTcpRetry = true;
             }
         }
 
@@ -182,7 +241,11 @@ internal sealed partial class UpstreamTransportExecutor
         return (null, null, totalQueriesSent, lastErr ?? $"All {candidates.Count} upstream servers failed across {maxRetries + 1} rounds.");
     }
 
-    private async Task<(DnsMessage? StrictWinner, IPEndPoint? Responder, (DnsMessage Message, IPEndPoint Responder, double RttMs)? SoftFallback, int QueriesSent, string? LastError)> ExecuteSingleRaceRoundAsync(
+    /// <summary>
+    /// Queries candidate upstream servers strictly one-by-one sequentially for background refreshes and priority scrapes,
+    /// stopping immediately on the first strict success and avoiding parallel multi-server fanout.
+    /// </summary>
+    private async Task<RoundExecutionResult> ExecuteSequentialRoundAsync(
         List<IPEndPoint> rankedCandidates,
         string zoneCutLabel,
         DnsQuerySpec wireSpec,
@@ -193,6 +256,8 @@ internal sealed partial class UpstreamTransportExecutor
         TimeSpan perExchangeTimeout,
         UpstreamRequestPriority priority,
         bool isFinalRound,
+        bool forceDirectTcp,
+        bool allowTcpOnUdpFailure,
         Func<DnsQueryResult, IPEndPoint, bool, (bool Valid, string? Error)> validateResponse,
         CancellationToken cancellationToken)
     {
@@ -203,6 +268,117 @@ internal sealed partial class UpstreamTransportExecutor
         int queriesSent = 0;
         string? lastErr = null;
         (DnsMessage Message, IPEndPoint Responder, double RttMs)? softFallback = null;
+        int respondedEndpoints = 0;
+        int terminalRefusals = 0;
+        bool sawEdnsRejection = false;
+        bool sawUdpTimeoutOrFailure = false;
+
+        for (int i = 0; i < rankedCandidates.Count; i++)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+
+            IPEndPoint ep = rankedCandidates[i];
+            EndpointAttemptOutcome outcome = await QueryOneEndpointAsync(
+                ep,
+                zoneCutLabel,
+                wireSpec,
+                recursionDesired,
+                useEdns,
+                dnssecOk,
+                checkingDisabled,
+                perExchangeTimeout,
+                priority,
+                allowTcpFallbackForRejected,
+                forceDirectTcp,
+                allowTcpOnUdpFailure: allowTcpOnUdpFailure && (i == rankedCandidates.Count - 1),
+                validateResponse,
+                () => Interlocked.Increment(ref queriesSent),
+                cancellationToken);
+
+            if (outcome.SawEdnsRejection) sawEdnsRejection = true;
+            if (outcome.SawUdpTimeoutOrFailure) sawUdpTimeoutOrFailure = true;
+
+            if (outcome.Accepted is not null)
+            {
+                _healthManager.RecordEndpointSuccess(outcome.Responder, outcome.RttMs, priority);
+                return new RoundExecutionResult(
+                    outcome.Accepted,
+                    outcome.Responder,
+                    softFallback,
+                    queriesSent,
+                    null,
+                    AllExplicitTerminalRefusal: false,
+                    SawEdnsRejection: sawEdnsRejection,
+                    SawUdpTimeoutOrFailure: sawUdpTimeoutOrFailure);
+            }
+
+            if (outcome.SoftAccepted is not null)
+            {
+                if (softFallback is null)
+                {
+                    softFallback = (outcome.SoftAccepted, outcome.Responder, outcome.RttMs);
+                }
+                respondedEndpoints++;
+                continue;
+            }
+
+            if (!outcome.WasCanceled)
+            {
+                respondedEndpoints++;
+                if (outcome.IsTerminalRefusal)
+                {
+                    terminalRefusals++;
+                }
+
+                if (!string.IsNullOrWhiteSpace(outcome.ErrorMessage))
+                {
+                    lastErr = outcome.ErrorMessage;
+                }
+            }
+        }
+
+        bool allExplicitRefusal = respondedEndpoints > 0 && terminalRefusals == respondedEndpoints;
+        return new RoundExecutionResult(
+            null,
+            null,
+            softFallback,
+            queriesSent,
+            lastErr,
+            allExplicitRefusal,
+            sawEdnsRejection,
+            sawUdpTimeoutOrFailure);
+    }
+
+    private async Task<RoundExecutionResult> ExecuteSingleRaceRoundAsync(
+        List<IPEndPoint> rankedCandidates,
+        string zoneCutLabel,
+        DnsQuerySpec wireSpec,
+        bool recursionDesired,
+        bool useEdns,
+        bool dnssecOk,
+        bool checkingDisabled,
+        TimeSpan perExchangeTimeout,
+        UpstreamRequestPriority priority,
+        bool isFinalRound,
+        bool forceDirectTcp,
+        bool allowTcpOnUdpFailure,
+        Func<DnsQueryResult, IPEndPoint, bool, (bool Valid, string? Error)> validateResponse,
+        CancellationToken cancellationToken)
+    {
+        long now = Environment.TickCount64;
+        bool hasHealthyTcpPeer = rankedCandidates.Any(ep => !_healthManager.IsTcpRejected(ep, now) && !_healthManager.IsTcpDisabled(ep, now));
+        bool allowTcpFallbackForRejected = isFinalRound || rankedCandidates.Count == 1 || !hasHealthyTcpPeer;
+
+        int queriesSent = 0;
+        string? lastErr = null;
+        (DnsMessage Message, IPEndPoint Responder, double RttMs)? softFallback = null;
+        int respondedEndpoints = 0;
+        int terminalRefusals = 0;
+        bool sawEdnsRejection = false;
+        bool sawUdpTimeoutOrFailure = false;
 
         var pending = new List<(Task<EndpointAttemptOutcome> Task, CancellationTokenSource Cts)>(rankedCandidates.Count);
         foreach (IPEndPoint ep in rankedCandidates)
@@ -219,6 +395,8 @@ internal sealed partial class UpstreamTransportExecutor
                 perExchangeTimeout,
                 priority,
                 allowTcpFallbackForRejected,
+                forceDirectTcp,
+                allowTcpOnUdpFailure,
                 validateResponse,
                 () => Interlocked.Increment(ref queriesSent),
                 attemptCts.Token);
@@ -250,6 +428,9 @@ internal sealed partial class UpstreamTransportExecutor
                     finishedCts.Dispose();
                 }
 
+                if (outcome.SawEdnsRejection) sawEdnsRejection = true;
+                if (outcome.SawUdpTimeoutOrFailure) sawUdpTimeoutOrFailure = true;
+
                 if (outcome.Accepted is not null)
                 {
                     _healthManager.RecordEndpointSuccess(outcome.Responder, outcome.RttMs, priority);
@@ -261,22 +442,51 @@ internal sealed partial class UpstreamTransportExecutor
                     }
                     pending.Clear();
 
-                    return (outcome.Accepted, outcome.Responder, null, queriesSent, null);
+                    return new RoundExecutionResult(
+                        outcome.Accepted,
+                        outcome.Responder,
+                        null,
+                        queriesSent,
+                        null,
+                        AllExplicitTerminalRefusal: false,
+                        SawEdnsRejection: sawEdnsRejection,
+                        SawUdpTimeoutOrFailure: sawUdpTimeoutOrFailure);
                 }
 
-                if (outcome.SoftAccepted is not null && softFallback is null)
+                if (outcome.SoftAccepted is not null)
                 {
-                    softFallback = (outcome.SoftAccepted, outcome.Responder, outcome.RttMs);
+                    respondedEndpoints++;
+                    if (softFallback is null)
+                    {
+                        softFallback = (outcome.SoftAccepted, outcome.Responder, outcome.RttMs);
+                    }
                     continue;
                 }
 
-                if (!outcome.WasCanceled && !string.IsNullOrWhiteSpace(outcome.ErrorMessage))
+                if (!outcome.WasCanceled)
                 {
-                    lastErr = outcome.ErrorMessage;
+                    respondedEndpoints++;
+                    if (outcome.IsTerminalRefusal)
+                    {
+                        terminalRefusals++;
+                    }
+                    if (!string.IsNullOrWhiteSpace(outcome.ErrorMessage))
+                    {
+                        lastErr = outcome.ErrorMessage;
+                    }
                 }
             }
 
-            return (null, null, softFallback, queriesSent, lastErr);
+            bool allExplicitRefusal = respondedEndpoints > 0 && terminalRefusals == respondedEndpoints;
+            return new RoundExecutionResult(
+                null,
+                null,
+                softFallback,
+                queriesSent,
+                lastErr,
+                allExplicitRefusal,
+                sawEdnsRejection,
+                sawUdpTimeoutOrFailure);
         }
         finally
         {
@@ -303,6 +513,8 @@ internal sealed partial class UpstreamTransportExecutor
         TimeSpan perExchangeTimeout,
         UpstreamRequestPriority priority,
         bool allowTcpFallbackForRejected,
+        bool forceDirectTcp,
+        bool allowTcpOnUdpFailure,
         Func<DnsQueryResult, IPEndPoint, bool, (bool Valid, string? Error)> validateResponse,
         Action onSent,
         CancellationToken cancellationToken)
@@ -335,6 +547,8 @@ internal sealed partial class UpstreamTransportExecutor
             perExchangeTimeout,
             priority,
             allowTcpFallbackForRejected,
+            forceDirectTcp,
+            allowTcpOnUdpFailure,
             cancellationToken);
 
         double rttMs = Math.Max(1.0, Environment.TickCount64 - startTicks);
@@ -348,7 +562,9 @@ internal sealed partial class UpstreamTransportExecutor
 
             string failReason = exchange.ErrorMessage ?? exchange.Status.ToString();
             _healthManager.RecordEndpointFailure(ep, failReason, priority);
-            return EndpointAttemptOutcome.Failed(ep, rttMs, failReason);
+            bool udpFailed = _options.Upstream.EnableUdp && !forceDirectTcp &&
+                             exchange.Status is TcpWorkerExchangeStatus.TimedOut or TcpWorkerExchangeStatus.ConnectFailed or TcpWorkerExchangeStatus.ConnectRefused or TcpWorkerExchangeStatus.ConnectionBroken;
+            return EndpointAttemptOutcome.Failed(ep, rttMs, failReason, sawEdnsRejection: false, isTerminalRefusal: false, sawUdpTimeoutOrFailure: udpFailed);
         }
 
         DnsQueryResult queryResult = exchange.Result!;
@@ -364,10 +580,13 @@ internal sealed partial class UpstreamTransportExecutor
             return EndpointAttemptOutcome.SoftSuccess(ep, queryResult.Message, rttMs, validationErr);
         }
 
+        uint rcode = queryResult.Message.EffectiveResponseCode;
+        bool sawEdnsReject = useEdns && rcode is 1 or 4 or 16;
+        bool isTerminalRefusal = rcode is 4 or 5;
         string rejectReason = validationErr ?? "Rejected invalid upstream DNS response";
         _healthManager.RecordEndpointFailure(ep, rejectReason, priority);
         Log_UpstreamResponseRejected(ep, zoneCutLabel, wireSpec.DomainName, rejectReason);
-        return EndpointAttemptOutcome.Failed(ep, rttMs, rejectReason);
+        return EndpointAttemptOutcome.Failed(ep, rttMs, rejectReason, sawEdnsReject, isTerminalRefusal, sawUdpTimeoutOrFailure: false);
     }
 
     private async Task<UpstreamExchangeResult> QuerySingleEndpointTransportAsync(
@@ -380,11 +599,17 @@ internal sealed partial class UpstreamTransportExecutor
         TimeSpan perExchangeTimeout,
         UpstreamRequestPriority priority,
         bool allowTcpFallbackForRejected,
+        bool forceDirectTcp,
+        bool allowTcpOnUdpFailure,
         CancellationToken cancellationToken)
     {
-        if (!_options.Upstream.EnableUdp)
+        long nowTicks = Environment.TickCount64;
+        bool tcpDisabled = _healthManager.IsTcpDisabled(ep, nowTicks);
+
+        // Use TCP directly only when UDP is disabled or a live retry explicitly escalated to direct TCP (with usable TCP endpoint).
+        if (!_options.Upstream.EnableUdp || (forceDirectTcp && !tcpDisabled))
         {
-            if (_healthManager.IsTcpDisabled(ep, Environment.TickCount64))
+            if (tcpDisabled)
             {
                 return UpstreamExchangeResult.Failed(
                     TcpWorkerExchangeStatus.ConnectFailed,
@@ -403,8 +628,8 @@ internal sealed partial class UpstreamTransportExecutor
                 priority);
         }
 
-        var udpCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        Task<UpstreamExchangeResult> udpTask = QueryEndpointUdpAsync(
+        // Strict UDP-first: complete the UDP exchange cleanly without speculative parallel TCP timer opens.
+        UpstreamExchangeResult udpResult = await QueryEndpointUdpAsync(
             ep,
             wireSpec,
             recursionDesired,
@@ -413,177 +638,49 @@ internal sealed partial class UpstreamTransportExecutor
             checkingDisabled,
             perExchangeTimeout,
             priority,
-            udpCts.Token);
+            cancellationToken);
 
-        using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        Task<bool> delayTask = UpstreamServerHealthManager.TryDelayAsync(_options.Upstream.UdpFallbackDelay, delayCts.Token);
-        Task firstCompleted = await Task.WhenAny(udpTask, delayTask);
-
-        if (firstCompleted == udpTask)
+        if (udpResult.IsSuccess && !udpResult.Result!.Message.Header.Truncated)
         {
-            delayCts.Cancel();
-            if (cancellationToken.IsCancellationRequested)
-            {
-                try { udpCts.Cancel(); } catch (ObjectDisposedException) { }
-                ObserveAndDisposeCts(udpTask, udpCts);
-                return UpstreamExchangeResult.Failed(TcpWorkerExchangeStatus.Canceled, "Upstream UDP attempt canceled.");
-            }
-
-            UpstreamExchangeResult udpResult = await udpTask;
-            udpCts.Dispose();
-
-            if (udpResult.IsSuccess && !udpResult.Result!.Message.Header.Truncated)
-            {
-                return udpResult;
-            }
-
-            bool truncated = udpResult.IsSuccess && udpResult.Result!.Message.Header.Truncated;
-            string reason = truncated
-                ? "TC=1 truncated datagram"
-                : (udpResult.ErrorMessage ?? udpResult.Status.ToString());
-
-            if (_healthManager.IsTcpDisabled(ep, Environment.TickCount64) ||
-                (!truncated &&
-                 !allowTcpFallbackForRejected &&
-                 _healthManager.IsTcpRejected(ep, Environment.TickCount64)))
-            {
-                Log_SkippingTcpFallbackForRejectedPeer(ep, wireSpec.DomainName, reason);
-                return udpResult;
-            }
-
-            Log_UpstreamUdpFallbackTcp(ep, wireSpec.DomainName, reason);
-            return await _pool.QueryEndPointAsync(
-                ep,
-                wireSpec,
-                recursionDesired,
-                useEdns,
-                dnssecOk,
-                perExchangeTimeout,
-                cancellationToken,
-                checkingDisabled,
-                priority);
+            return udpResult;
         }
 
-        if (cancellationToken.IsCancellationRequested)
+        if (udpResult.Status == TcpWorkerExchangeStatus.Canceled || cancellationToken.IsCancellationRequested)
         {
-            try { udpCts.Cancel(); } catch (ObjectDisposedException) { }
-            ObserveAndDisposeCts(udpTask, udpCts);
-            return UpstreamExchangeResult.Failed(TcpWorkerExchangeStatus.Canceled, "Upstream exchange canceled while waiting for UDP fallback delay.");
+            return udpResult;
         }
 
-        // If endpoint has TCP disabled or is currently marked TCP-rejected, avoid opening futile TCP sockets
-        // and continue awaiting the live UDP exchange until perExchangeTimeout/cancellation.
-        long nowTicks = Environment.TickCount64;
-        bool tcpDisabled = _healthManager.IsTcpDisabled(ep, nowTicks);
-        if (tcpDisabled || (!allowTcpFallbackForRejected && _healthManager.IsTcpRejected(ep, nowTicks)))
+        bool truncated = udpResult.IsSuccess && udpResult.Result!.Message.Header.Truncated;
+        if (!truncated && !allowTcpOnUdpFailure)
         {
-            string skipReason = tcpDisabled ? "TCP permanently/long-term disabled" : "TCP-rejection cooldown active";
-            Log_SkippingTcpFallbackForRejectedPeer(ep, wireSpec.DomainName, skipReason);
-            UpstreamExchangeResult waitedUdp = await udpTask;
-            udpCts.Dispose();
-
-            if (waitedUdp.IsSuccess && waitedUdp.Result!.Message.Header.Truncated && !tcpDisabled)
-            {
-                Log_UpstreamUdpFallbackTcp(ep, wireSpec.DomainName, "TC=1 truncated datagram");
-                return await _pool.QueryEndPointAsync(
-                    ep,
-                    wireSpec,
-                    recursionDesired,
-                    useEdns,
-                    dnssecOk,
-                    perExchangeTimeout,
-                    cancellationToken,
-                    checkingDisabled,
-                    priority);
-            }
-
-            return waitedUdp;
+            return udpResult;
         }
 
-        int fallbackMs = (int)Math.Round(_options.Upstream.UdpFallbackDelay.TotalMilliseconds);
-        Log_UpstreamUdpFallbackTcp(ep, wireSpec.DomainName, $"{fallbackMs}ms timeout elapsed; opening TCP in parallel");
+        nowTicks = Environment.TickCount64;
+        string reason = truncated
+            ? "TC=1 truncated datagram"
+            : (udpResult.ErrorMessage ?? udpResult.Status.ToString());
 
-        // Launch pooled TCP with CancellationToken.None for live queries so TCP finishes opening in the pool
-        // even if UDP wins first; pass cancellationToken for background traffic so aborted scrapes/refreshes drop cleanly.
-        Task<UpstreamExchangeResult> tcpTask = _pool.QueryEndPointAsync(
+        if (_healthManager.IsTcpDisabled(ep, nowTicks) ||
+            (!truncated &&
+             !allowTcpFallbackForRejected &&
+             _healthManager.IsTcpRejected(ep, nowTicks)))
+        {
+            Log_SkippingTcpFallbackForRejectedPeer(ep, wireSpec.DomainName, reason);
+            return udpResult;
+        }
+
+        Log_UpstreamUdpFallbackTcp(ep, wireSpec.DomainName, reason);
+        return await _pool.QueryEndPointAsync(
             ep,
             wireSpec,
             recursionDesired,
             useEdns,
             dnssecOk,
             perExchangeTimeout,
-            priority == UpstreamRequestPriority.LiveClient ? CancellationToken.None : cancellationToken,
+            cancellationToken,
             checkingDisabled,
             priority);
-
-        using var cancelSignal = new CancellationSignal(cancellationToken);
-        Task cancelSignalTask = cancelSignal.Task;
-        Task parallelWinner = await Task.WhenAny(udpTask, tcpTask, cancelSignalTask);
-
-        if (parallelWinner == cancelSignalTask || cancellationToken.IsCancellationRequested)
-        {
-            try { udpCts.Cancel(); } catch (ObjectDisposedException) { }
-            ObserveAndDisposeCts(udpTask, udpCts);
-            ObserveTaskFault(tcpTask);
-            return UpstreamExchangeResult.Failed(TcpWorkerExchangeStatus.Canceled, "Upstream UDP/TCP parallel exchange canceled.");
-        }
-
-        if (parallelWinner == udpTask)
-        {
-            UpstreamExchangeResult udpOutcome = await udpTask;
-            if (udpOutcome.IsSuccess && !udpOutcome.Result!.Message.Header.Truncated)
-            {
-                udpCts.Dispose();
-                ObserveTaskFault(tcpTask);
-                Log_UpstreamUdpWonAfterTcpStarted(ep, wireSpec.DomainName);
-                return udpOutcome;
-            }
-
-            udpCts.Dispose();
-            return await AwaitTaskWithCancellationAsync(tcpTask, cancelSignalTask, cancellationToken, "TCP fallback canceled");
-        }
-
-        // tcpTask completed first.
-        UpstreamExchangeResult tcpOutcome = await tcpTask;
-        if (tcpOutcome.IsSuccess)
-        {
-            try { udpCts.Cancel(); } catch (ObjectDisposedException) { }
-            ObserveAndDisposeCts(udpTask, udpCts);
-            return tcpOutcome;
-        }
-
-        // TCP failed early: give still-pending UDP datagram a chance before declaring failure.
-        if (!udpTask.IsCompleted)
-        {
-            UpstreamExchangeResult lateUdp = await AwaitTaskWithCancellationAsync(udpTask, cancelSignalTask, cancellationToken, "Late UDP canceled");
-            udpCts.Dispose();
-            if (lateUdp.IsSuccess && !lateUdp.Result!.Message.Header.Truncated)
-            {
-                return lateUdp;
-            }
-
-            if (lateUdp.IsSuccess &&
-                lateUdp.Result!.Message.Header.Truncated &&
-                !_healthManager.IsTcpDisabled(ep, Environment.TickCount64))
-            {
-                return await _pool.QueryEndPointAsync(
-                    ep,
-                    wireSpec,
-                    recursionDesired,
-                    useEdns,
-                    dnssecOk,
-                    perExchangeTimeout,
-                    cancellationToken,
-                    checkingDisabled,
-                    priority);
-            }
-        }
-        else
-        {
-            ObserveAndDisposeCts(udpTask, udpCts);
-        }
-
-        return tcpOutcome;
     }
 
     private async Task<UpstreamExchangeResult> QueryEndpointUdpAsync(
@@ -879,72 +976,6 @@ internal sealed partial class UpstreamTransportExecutor
         }
     }
 
-    private sealed class CancellationSignal : IDisposable
-    {
-        private readonly CancellationTokenRegistration _registration;
-
-        public Task Task { get; }
-
-        public CancellationSignal(CancellationToken cancellationToken)
-        {
-            if (cancellationToken.IsCancellationRequested)
-            {
-                Task = Task.CompletedTask;
-                return;
-            }
-
-            if (!cancellationToken.CanBeCanceled)
-            {
-                Task = System.Threading.Tasks.Task.Delay(Timeout.InfiniteTimeSpan);
-                return;
-            }
-
-            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            Task = tcs.Task;
-            _registration = cancellationToken.Register(
-                static state => ((TaskCompletionSource)state!).TrySetResult(),
-                tcs);
-        }
-
-        public void Dispose() => _registration.Dispose();
-    }
-
-    private static async Task<UpstreamExchangeResult> AwaitTaskWithCancellationAsync(
-        Task<UpstreamExchangeResult> task,
-        Task cancelSignalTask,
-        CancellationToken cancellationToken,
-        string cancelMessage)
-    {
-        Task finished = await Task.WhenAny(task, cancelSignalTask);
-        if (finished == task)
-        {
-            return await task;
-        }
-
-        if (cancellationToken.IsCancellationRequested)
-        {
-            ObserveTaskFault(task);
-            return UpstreamExchangeResult.Failed(TcpWorkerExchangeStatus.Canceled, cancelMessage);
-        }
-
-        return await task;
-    }
-
-    private static void ObserveTaskFault(Task task)
-    {
-        if (task.IsCompleted)
-        {
-            _ = task.Exception;
-            return;
-        }
-
-        _ = task.ContinueWith(
-            static t => _ = t.Exception,
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.OnlyOnFaulted,
-            TaskScheduler.Default);
-    }
-
     private static void ObserveAndDisposeCts(Task task, CancellationTokenSource cts)
     {
         _ = task.ContinueWith(
@@ -959,25 +990,44 @@ internal sealed partial class UpstreamTransportExecutor
             TaskScheduler.Default);
     }
 
+    private readonly record struct RoundExecutionResult(
+        DnsMessage? StrictWinner,
+        IPEndPoint? Responder,
+        (DnsMessage Message, IPEndPoint Responder, double RttMs)? SoftFallback,
+        int QueriesSent,
+        string? LastError,
+        bool AllExplicitTerminalRefusal,
+        bool SawEdnsRejection,
+        bool SawUdpTimeoutOrFailure);
+
     private sealed record EndpointAttemptOutcome(
         IPEndPoint Responder,
         DnsMessage? Accepted,
         DnsMessage? SoftAccepted,
         double RttMs,
         bool WasCanceled,
-        string? ErrorMessage)
+        string? ErrorMessage,
+        bool SawEdnsRejection,
+        bool IsTerminalRefusal,
+        bool SawUdpTimeoutOrFailure)
     {
         public static EndpointAttemptOutcome StrictSuccess(IPEndPoint ep, DnsMessage msg, double rttMs) =>
-            new(ep, msg, null, rttMs, false, null);
+            new(ep, msg, null, rttMs, false, null, false, false, false);
 
         public static EndpointAttemptOutcome SoftSuccess(IPEndPoint ep, DnsMessage msg, double rttMs, string? note) =>
-            new(ep, null, msg, rttMs, false, note);
+            new(ep, null, msg, rttMs, false, note, false, false, false);
 
-        public static EndpointAttemptOutcome Failed(IPEndPoint ep, double rttMs, string reason) =>
-            new(ep, null, null, rttMs, false, reason);
+        public static EndpointAttemptOutcome Failed(
+            IPEndPoint ep,
+            double rttMs,
+            string reason,
+            bool sawEdnsRejection,
+            bool isTerminalRefusal,
+            bool sawUdpTimeoutOrFailure) =>
+            new(ep, null, null, rttMs, false, reason, sawEdnsRejection, isTerminalRefusal, sawUdpTimeoutOrFailure);
 
         public static EndpointAttemptOutcome Canceled(IPEndPoint ep) =>
-            new(ep, null, null, 0, true, "Canceled");
+            new(ep, null, null, 0, true, "Canceled", false, false, false);
     }
 
     /// <summary>Logs dispatching an upstream query attempt to a specific candidate endpoint.</summary>
@@ -1024,10 +1074,4 @@ internal sealed partial class UpstreamTransportExecutor
         Level = LogLevel.Debug,
         Message = "Skipping proactive TCP fallback to {UpstreamEndPoint} for '{QName}' ({Reason}).")]
     private partial void Log_SkippingTcpFallbackForRejectedPeer(IPEndPoint upstreamEndPoint, string qName, string reason);
-
-    /// <summary>Logs a valid UDP response winning after parallel TCP connection opening already started.</summary>
-    [LoggerMessage(
-        Level = LogLevel.Debug,
-        Message = "Upstream UDP response from {UpstreamEndPoint} for '{QName}' arrived after parallel TCP open started; returning UDP immediately while TCP finishes opening.")]
-    private partial void Log_UpstreamUdpWonAfterTcpStarted(IPEndPoint upstreamEndPoint, string qName);
 }

@@ -56,6 +56,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     private int _delegationEvictionInProgress;
     private int _domainTrackerPruneInProgress;
     private long _priorityDomainsVersion;
+    private int _priorityRefreshCursor;
 
     private int MaxTrackedDomains => Math.Max(
         Math.Max(1000, _options.Cache.MinTrackedDomainsCapacity),
@@ -147,7 +148,9 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                 return true;
             }
 
-            if (entry.Credibility == CredibilityRank.Authoritative && _priorityDomains.ContainsKey(norm))
+            if (entry.Credibility == CredibilityRank.Authoritative &&
+                _priorityDomains.ContainsKey(norm) &&
+                (entry.Kind == CachedResultKind.Positive || IsCorePriorityObservedType(qtype)))
             {
                 RegisterObservedQueryForDomain(norm, qtype, qclass, dnssecOk, now, isPriority: true);
             }
@@ -501,7 +504,9 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                 ttlMs,
                 now));
 
-            if (_priorityDomains.ContainsKey(norm))
+            if (_priorityDomains.ContainsKey(norm) &&
+                (UpstreamRequestContext.Current != UpstreamRequestPriority.BackgroundScrape ||
+                 IsCorePriorityObservedType(qtype)))
             {
                 RegisterObservedQueryForDomain(norm, qtype, qclass, dnssecOk, now, isPriority: true);
             }
@@ -570,6 +575,23 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         List<NsTarget> normalizedServers = servers.Select(s => s with { Ttl = minTtl }).ToList();
         _delegations[norm] = new CachedDelegationEntry(normalizedServers, now + (minTtl * 1000L), now);
         Log_CachedDelegation(norm, normalizedServers.Count, minTtl);
+    }
+
+    /// <summary>
+    /// Removes a cached delegation entry for <paramref name="zoneCut"/> so live iterative resolution can re-discover
+    /// nameservers from Root Hints when cached NS addresses become unreachable or stale.
+    /// </summary>
+    /// <param name="zoneCut">Delegated zone cut domain name.</param>
+    /// <returns><see langword="true"/> if an existing entry was removed; otherwise <see langword="false"/>.</returns>
+    public bool RemoveDelegation(string zoneCut)
+    {
+        if (string.IsNullOrWhiteSpace(zoneCut))
+        {
+            return false;
+        }
+
+        string norm = DnsNameUtil.NormalizeFqdn(zoneCut);
+        return _delegations.TryRemove(norm, out _);
     }
 
     /// <summary>
@@ -874,9 +896,9 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     }
 
     /// <summary>
-    /// Identifies all priority-listed domain query tuples whose TTL has expired or reached the configured
-    /// 75%-elapsed / 10-minute-prior threshold (whichever occurs first, using strictly 75% elapsed when total TTL is
-    /// shorter than the configured lead time), deduplicating against already-refreshed generations and per-target cooldowns.
+    /// Identifies priority-listed domain query tuples whose TTL has expired or reached the configured
+    /// 75%-elapsed / 10-minute-prior threshold, scanning every priority domain for expiring cached entries first
+    /// and advancing a persistent round-robin cursor for missing/unpopulated entries with exponential backoff on misses.
     /// </summary>
     /// <returns>Ordered list of targets ready for proactive background refresh.</returns>
     public IReadOnlyList<PriorityDomainRefreshTarget> GetPriorityRefreshTargets()
@@ -886,6 +908,16 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             return Array.Empty<PriorityDomainRefreshTarget>();
         }
 
+        string[] priorityList = _priorityDomains.Keys.ToArray();
+        if (priorityList.Length == 0)
+        {
+            return Array.Empty<PriorityDomainRefreshTarget>();
+        }
+
+        Array.Sort(priorityList, StringComparer.Ordinal);
+        int domainCount = priorityList.Length;
+        int startIndex = (int)((uint)Volatile.Read(ref _priorityRefreshCursor) % (uint)domainCount);
+
         long now = Environment.TickCount64;
         int percentElapsed = Math.Clamp(_options.Cache.PriorityRefetchTtlPercentElapsed, 1, 99);
         long maxLeadMs = Math.Max(1, _options.Cache.PriorityRefetchMaxLeadTimeSeconds) * 1000L;
@@ -893,13 +925,24 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         long missingCooldownMs = Math.Max(1_000L, (long)_options.Cache.PriorityRefreshMissingCooldown.TotalMilliseconds);
         int maxTargetsPerCycle = _options.Cache.MaxPriorityRefreshTargetsPerCycle;
         bool defaultDnssecOk = _options.Dnssec.Enabled;
-        var targets = new List<PriorityDomainRefreshTarget>();
 
-        foreach (string priorityDomain in _priorityDomains.Keys)
+        var cachedTargets = new List<PriorityDomainRefreshTarget>();
+        var missingTargets = new List<PriorityDomainRefreshTarget>();
+        int missingCap = maxTargetsPerCycle > 0 ? maxTargetsPerCycle : int.MaxValue;
+        int missingDomainsAdvanced = 0;
+
+        for (int step = 0; step < domainCount; step++)
         {
+            int idx = startIndex + step;
+            if (idx >= domainCount)
+            {
+                idx -= domainCount;
+            }
+
+            string priorityDomain = priorityList[idx];
             var keysToCheck = new HashSet<ObservedQueryKey>();
 
-            // Include every observed query tuple for this priority domain (normalized to active DNSSEC/IPv6 flags).
+            // Include observed live query tuples + cached authoritative positive/core tuples for this priority domain.
             if (_domainObservedQueries.TryGetValue(priorityDomain, out ConcurrentDictionary<ObservedQueryKey, long>? observed))
             {
                 foreach (ObservedQueryKey obs in observed.Keys)
@@ -910,7 +953,6 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                 }
             }
 
-            // Include any authoritative positive or NODATA cached RRSet types currently held for this exact priority domain via O(1) index.
             foreach (CacheKey domainKey in SnapshotKeysForDomain(priorityDomain))
             {
                 if (domainKey.DnssecOk == defaultDnssecOk &&
@@ -918,7 +960,8 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                     (_options.EnableIPv6 || domainKey.QType != 28) &&
                     _records.TryGetValue(domainKey, out CachedRecordEntry? domainEntry) &&
                     domainEntry.Credibility == CredibilityRank.Authoritative &&
-                    domainEntry.Kind is CachedResultKind.Positive or CachedResultKind.NoData)
+                    (domainEntry.Kind == CachedResultKind.Positive ||
+                     (domainEntry.Kind == CachedResultKind.NoData && IsCorePriorityObservedType(domainKey.QType))))
                 {
                     keysToCheck.Add(new ObservedQueryKey(domainKey.QType, domainKey.QClass, defaultDnssecOk));
                 }
@@ -929,7 +972,12 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                 keysToCheck.Add(new ObservedQueryKey(1, 1, defaultDnssecOk));
             }
 
-            // Evaluate 75% / 10-minute expiration window (+ deterministic early-only jitter) and cooldown per candidate tuple.
+            bool collectMissingForThisDomain = missingTargets.Count < missingCap;
+            if (collectMissingForThisDomain)
+            {
+                missingDomainsAdvanced++;
+            }
+
             foreach (ObservedQueryKey queryKey in keysToCheck)
             {
                 var cacheKey = new CacheKey(priorityDomain, queryKey.QType, queryKey.QClass, queryKey.DnssecOk);
@@ -959,13 +1007,19 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                                 : Math.Min(baseCooldownMs, 10_000L))
                             : baseCooldownMs;
 
+                        if (hist.ConsecutiveMisses > 0)
+                        {
+                            long failBackoff = effectiveCooldownMs << Math.Min(hist.ConsecutiveMisses - 1, 6);
+                            effectiveCooldownMs = Math.Min(Math.Max(effectiveCooldownMs, failBackoff), 900_000L);
+                        }
+
                         if (now - hist.LastAttemptTicks < effectiveCooldownMs)
                         {
                             continue;
                         }
                     }
 
-                    targets.Add(new PriorityDomainRefreshTarget(
+                    cachedTargets.Add(new PriorityDomainRefreshTarget(
                         priorityDomain,
                         queryKey.QType,
                         queryKey.QClass,
@@ -974,7 +1028,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                         remainingMs,
                         existing.EffectiveTtlMs));
                 }
-                else
+                else if (collectMissingForThisDomain && missingTargets.Count < missingCap)
                 {
                     // Skip missing non-CNAME types when a fresh live CNAME entry covers the owner.
                     if (queryKey.QType is not (5 or 43 or 46 or 47 or 48 or 50 or 255) &&
@@ -1017,13 +1071,19 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
                         }
                     }
 
-                    if (_priorityRefreshHistory.TryGetValue(cacheKey, out RefreshCooldownState? hist) &&
-                        now - hist.LastAttemptTicks < missingCooldownMs)
+                    if (_priorityRefreshHistory.TryGetValue(cacheKey, out RefreshCooldownState? hist))
                     {
-                        continue;
+                        long effectiveMissingCooldownMs = hist.ConsecutiveMisses <= 1
+                            ? missingCooldownMs
+                            : Math.Min(missingCooldownMs << Math.Min(hist.ConsecutiveMisses - 1, 7), 1_800_000L);
+
+                        if (now - hist.LastAttemptTicks < effectiveMissingCooldownMs)
+                        {
+                            continue;
+                        }
                     }
 
-                    targets.Add(new PriorityDomainRefreshTarget(
+                    missingTargets.Add(new PriorityDomainRefreshTarget(
                         priorityDomain,
                         queryKey.QType,
                         queryKey.QClass,
@@ -1035,27 +1095,41 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             }
         }
 
-        // Order targets strictly by urgency: cached/expiring entries sorted by earliest remaining TTL first,
-        // then missing/backfill priority entries, so live priority records never lapse during large startup backfills.
-        if (targets.Count > 1)
+        if (missingDomainsAdvanced > 0)
         {
-            targets.Sort(static (a, b) =>
-            {
-                bool aCached = a.EffectiveTtlMs > 0;
-                bool bCached = b.EffectiveTtlMs > 0;
-                if (aCached != bCached)
-                {
-                    return aCached ? -1 : 1;
-                }
+            Interlocked.Add(ref _priorityRefreshCursor, missingDomainsAdvanced);
+        }
 
+        // Order live cached/expiring targets by earliest remaining TTL first, then append cursor-rotated missing targets.
+        if (cachedTargets.Count > 1)
+        {
+            cachedTargets.Sort(static (a, b) =>
+            {
                 int remCmp = a.RemainingMs.CompareTo(b.RemainingMs);
                 return remCmp != 0 ? remCmp : string.CompareOrdinal(a.Domain, b.Domain);
             });
         }
 
-        if (maxTargetsPerCycle > 0 && targets.Count > maxTargetsPerCycle)
+        var targets = new List<PriorityDomainRefreshTarget>(Math.Min(
+            maxTargetsPerCycle > 0 ? maxTargetsPerCycle : cachedTargets.Count + missingTargets.Count,
+            cachedTargets.Count + missingTargets.Count));
+
+        foreach (PriorityDomainRefreshTarget cached in cachedTargets)
         {
-            targets.RemoveRange(maxTargetsPerCycle, targets.Count - maxTargetsPerCycle);
+            targets.Add(cached);
+            if (maxTargetsPerCycle > 0 && targets.Count >= maxTargetsPerCycle)
+            {
+                return targets;
+            }
+        }
+
+        foreach (PriorityDomainRefreshTarget missing in missingTargets)
+        {
+            targets.Add(missing);
+            if (maxTargetsPerCycle > 0 && targets.Count >= maxTargetsPerCycle)
+            {
+                return targets;
+            }
         }
 
         return targets;
@@ -1135,16 +1209,27 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     }
 
     /// <summary>
-    /// Stores the latest refresh attempt timestamp and entry expiration generation for cooldown enforcement.
+    /// Stores the latest refresh attempt timestamp, outcome streak, and entry expiration generation for cooldown enforcement.
     /// </summary>
     /// <param name="target">Refreshed priority domain target.</param>
     /// <param name="nowTicks">Current monotonic millisecond tick count.</param>
-    public void MarkPriorityRefreshAttempt(PriorityDomainRefreshTarget target, long nowTicks)
+    /// <param name="succeeded"><see langword="true"/> when upstream resolution succeeded; <see langword="false"/> to trigger exponential failure backoff.</param>
+    public void MarkPriorityRefreshAttempt(PriorityDomainRefreshTarget target, long nowTicks, bool succeeded = true)
     {
         ArgumentNullException.ThrowIfNull(target);
 
         var key = new CacheKey(target.Domain, target.QType, target.QClass, target.DnssecOk);
-        _priorityRefreshHistory[key] = new RefreshCooldownState(target.ExpiresAtTicks, nowTicks);
+        if (succeeded)
+        {
+            _priorityRefreshHistory[key] = new RefreshCooldownState(target.ExpiresAtTicks, nowTicks, ConsecutiveMisses: 0);
+        }
+        else
+        {
+            _priorityRefreshHistory.AddOrUpdate(
+                key,
+                _ => new RefreshCooldownState(target.ExpiresAtTicks, nowTicks, ConsecutiveMisses: 1),
+                (_, prev) => new RefreshCooldownState(target.ExpiresAtTicks, nowTicks, Math.Min(prev.ConsecutiveMisses + 1, 16)));
+        }
     }
 
     /// <summary>
@@ -1212,12 +1297,16 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
         {
             if (_records.TryGetValue(cacheKey, out CachedRecordEntry? entry) &&
                 entry.Credibility == CredibilityRank.Authoritative &&
-                entry.Kind is CachedResultKind.Positive or CachedResultKind.NoData)
+                (entry.Kind == CachedResultKind.Positive ||
+                 (entry.Kind == CachedResultKind.NoData && IsCorePriorityObservedType(cacheKey.QType))))
             {
                 RegisterObservedQueryForDomain(norm, cacheKey.QType, cacheKey.QClass, cacheKey.DnssecOk, now, isPriority: true);
             }
         }
     }
+
+    private static bool IsCorePriorityObservedType(ushort qtype) =>
+        qtype is 1 or 2 or 5 or 6 or 12 or 15 or 16 or 28 or 33 or 64 or 65;
 
     /// <summary>
     /// Returns a sorted snapshot of all domain names currently promoted onto the Priority Domain List.
@@ -1839,11 +1928,12 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
     private sealed record ObservedQueryKey(ushort QType, ushort QClass, bool DnssecOk);
 
     /// <summary>
-    /// Tracks the last refresh attempt timestamp and refreshed cache generation expiration for a priority target.
+    /// Tracks the last refresh attempt timestamp, failure streak, and refreshed cache generation expiration for a priority target.
     /// </summary>
     /// <param name="RefreshedForExpiresAtTicks">Expiration tick value targeted during the most recent refresh attempt.</param>
     /// <param name="LastAttemptTicks">Monotonic millisecond tick when the last refresh attempt ran.</param>
-    private sealed record RefreshCooldownState(long RefreshedForExpiresAtTicks, long LastAttemptTicks);
+    /// <param name="ConsecutiveMisses">Consecutive failed refresh attempts for exponential backoff.</param>
+    private sealed record RefreshCooldownState(long RefreshedForExpiresAtTicks, long LastAttemptTicks, int ConsecutiveMisses);
 
     /// <summary>
     /// Thread-safe cache value storing records, credibility tier, DNSSEC status, effective TTL, expiration timestamp,

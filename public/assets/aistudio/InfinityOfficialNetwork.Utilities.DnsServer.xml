@@ -176,6 +176,14 @@
             <param name="zoneCut">Delegated zone cut name.</param>
             <param name="servers">Non-empty list of <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Caching.NsTarget"/> entries.</param>
         </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.RemoveDelegation(System.String)">
+            <summary>
+            Removes a cached delegation entry for <paramref name="zoneCut"/> so live iterative resolution can re-discover
+            nameservers from Root Hints when cached NS addresses become unreachable or stale.
+            </summary>
+            <param name="zoneCut">Delegated zone cut domain name.</param>
+            <returns><see langword="true"/> if an existing entry was removed; otherwise <see langword="false"/>.</returns>
+        </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.RecordDomainRequest(System.String,System.UInt16,System.UInt16,System.Boolean)">
             <summary>
             Increments the lifetime ticker for <paramref name="domainName"/>, records the observed query signature,
@@ -227,9 +235,9 @@
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.GetPriorityRefreshTargets">
             <summary>
-            Identifies all priority-listed domain query tuples whose TTL has expired or reached the configured
-            75%-elapsed / 10-minute-prior threshold (whichever occurs first, using strictly 75% elapsed when total TTL is
-            shorter than the configured lead time), deduplicating against already-refreshed generations and per-target cooldowns.
+            Identifies priority-listed domain query tuples whose TTL has expired or reached the configured
+            75%-elapsed / 10-minute-prior threshold, scanning every priority domain for expiring cached entries first
+            and advancing a persistent round-robin cursor for missing/unpopulated entries with exponential backoff on misses.
             </summary>
             <returns>Ordered list of targets ready for proactive background refresh.</returns>
         </member>
@@ -241,12 +249,13 @@
             <paramref name="maxLeadMs"/>), optionally adding deterministic early-only jitter so synchronized cohorts spread smoothly.
             </summary>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.MarkPriorityRefreshAttempt(InfinityOfficialNetwork.Utilities.DnsServer.Caching.PriorityDomainRefreshTarget,System.Int64)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.MarkPriorityRefreshAttempt(InfinityOfficialNetwork.Utilities.DnsServer.Caching.PriorityDomainRefreshTarget,System.Int64,System.Boolean)">
             <summary>
-            Stores the latest refresh attempt timestamp and entry expiration generation for cooldown enforcement.
+            Stores the latest refresh attempt timestamp, outcome streak, and entry expiration generation for cooldown enforcement.
             </summary>
             <param name="target">Refreshed priority domain target.</param>
             <param name="nowTicks">Current monotonic millisecond tick count.</param>
+            <param name="succeeded"><see langword="true"/> when upstream resolution succeeded; <see langword="false"/> to trigger exponential failure backoff.</param>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.PromoteToPriorityDomainList(System.String)">
             <summary>
@@ -529,23 +538,28 @@
         </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.RefreshCooldownState">
             <summary>
-            Tracks the last refresh attempt timestamp and refreshed cache generation expiration for a priority target.
+            Tracks the last refresh attempt timestamp, failure streak, and refreshed cache generation expiration for a priority target.
             </summary>
             <param name="RefreshedForExpiresAtTicks">Expiration tick value targeted during the most recent refresh attempt.</param>
             <param name="LastAttemptTicks">Monotonic millisecond tick when the last refresh attempt ran.</param>
+            <param name="ConsecutiveMisses">Consecutive failed refresh attempts for exponential backoff.</param>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.RefreshCooldownState.#ctor(System.Int64,System.Int64)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.RefreshCooldownState.#ctor(System.Int64,System.Int64,System.Int32)">
             <summary>
-            Tracks the last refresh attempt timestamp and refreshed cache generation expiration for a priority target.
+            Tracks the last refresh attempt timestamp, failure streak, and refreshed cache generation expiration for a priority target.
             </summary>
             <param name="RefreshedForExpiresAtTicks">Expiration tick value targeted during the most recent refresh attempt.</param>
             <param name="LastAttemptTicks">Monotonic millisecond tick when the last refresh attempt ran.</param>
+            <param name="ConsecutiveMisses">Consecutive failed refresh attempts for exponential backoff.</param>
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.RefreshCooldownState.RefreshedForExpiresAtTicks">
             <summary>Expiration tick value targeted during the most recent refresh attempt.</summary>
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.RefreshCooldownState.LastAttemptTicks">
             <summary>Monotonic millisecond tick when the last refresh attempt ran.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.RefreshCooldownState.ConsecutiveMisses">
+            <summary>Consecutive failed refresh attempts for exponential backoff.</summary>
         </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Caching.DnsRecordCache.CachedRecordEntry">
             <summary>
@@ -802,6 +816,14 @@
             <param name="zoneCut">Delegated zone cut name.</param>
             <param name="servers">Non-empty list of <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Caching.NsTarget"/> entries.</param>
         </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.IDnsRecordCache.RemoveDelegation(System.String)">
+            <summary>
+            Evicts a cached delegation entry for <paramref name="zoneCut"/> (for example when cached NS targets all fail
+            so a live query can re-discover updated delegation from Root Hints).
+            </summary>
+            <param name="zoneCut">Delegated zone cut name.</param>
+            <returns><see langword="true"/> if an existing entry was removed; otherwise <see langword="false"/>.</returns>
+        </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.IDnsRecordCache.RecordDomainRequest(System.String,System.UInt16,System.UInt16,System.Boolean)">
             <summary>
             Increments the lifetime request ticker for <paramref name="domainName"/> on an incoming client request,
@@ -837,13 +859,14 @@
             </summary>
             <returns>List of priority refresh targets eligible for background refresh.</returns>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.IDnsRecordCache.MarkPriorityRefreshAttempt(InfinityOfficialNetwork.Utilities.DnsServer.Caching.PriorityDomainRefreshTarget,System.Int64)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.IDnsRecordCache.MarkPriorityRefreshAttempt(InfinityOfficialNetwork.Utilities.DnsServer.Caching.PriorityDomainRefreshTarget,System.Int64,System.Boolean)">
             <summary>
-            Records the attempt timestamp and refreshed expiration generation for a priority domain target so repeated
-            scrubber sweeps do not redundantly re-query short-TTL or already-refreshed entries.
+            Records the attempt timestamp, outcome, and refreshed expiration generation for a priority domain target so repeated
+            scrubber sweeps back off exponentially on persistent failures and do not redundantly re-query short-TTL entries.
             </summary>
             <param name="target">The priority target that was refreshed.</param>
             <param name="nowTicks">Current <c>Environment.TickCount64</c> timestamp in milliseconds.</param>
+            <param name="succeeded"><see langword="true"/> if the upstream refresh resolved cleanly; <see langword="false"/> if it failed or timed out.</param>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Caching.IDnsRecordCache.PromoteToPriorityDomainList(System.String)">
             <summary>
@@ -1413,6 +1436,9 @@
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsServerOptions.Security">
             <summary>Anti-SSRF restrictions governing private and loopback IP addresses discovered in public referrals.</summary>
         </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsServerOptions.TrafficProtection">
+            <summary>Lightweight statistical anomaly modeling, malformed-packet dampening, and water-torture suppression.</summary>
+        </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsServerOptions.Logging">
             <summary>Per-request logging suppression toggle, periodic telemetry cadence, and verbose logging controls.</summary>
         </member>
@@ -1455,9 +1481,72 @@
             Validates a single configured upstream IP/IP:Port endpoint string and verifies it does not self-loop onto this server's listening ports.
             </summary>
         </member>
+        <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions">
+            <summary>
+            Configuration parameters governing lightweight statistical request modeling, malformed packet dampening,
+            client flood protection, water-torture random-subdomain detection, and priority-promotion gating under
+            <c>DnsServer:TrafficProtection</c>.
+            </summary>
+            <remarks>
+            <para>
+            <b>Purpose:</b> Protects upstream nameservers, resolver workers, and the priority domain list from spoofed floods,
+            malformed query storms, random-subdomain water-torture attacks, and endlessly failing domains while keeping
+            valid low-volume client traffic on a fast, zero-allocation pass-through path.
+            </para>
+            <para>
+            <b>Contract:</b> Bound optionally from <c>DnsServer:TrafficProtection</c> with production defaults enabled out of the box
+            and validated by <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsServerOptionsValidator"/> at startup.
+            </para>
+            </remarks>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.Enabled">
+            <summary>Master toggle enabling statistical request anomaly modeling and spam dampening.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.EwmaWindowSeconds">
+            <summary>Half-life window in seconds used to decay per-client, per-zone, and per-domain EWMA request metrics.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.ClientBurstQpsThreshold">
+            <summary>EWMA client queries-per-second threshold above which high-error/flooding clients are probabilistically dampened.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.ClientErrorRatioThreshold">
+            <summary>Minimum cumulative error ratio (<c>0.05..1.0</c>) required alongside <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.ClientBurstQpsThreshold"/> before dampening an abusive client.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.MaxMalformedPacketsPerClientWindow">
+            <summary>Maximum consecutive malformed packets from a single client before silently dropping subsequent malformed frames during cooldown.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.MalformedClientMuteDuration">
+            <summary>Duration a client remains muted after exceeding <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.MaxMalformedPacketsPerClientWindow"/>.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.WaterTortureSubdomainRateThreshold">
+            <summary>
+            EWMA distinct-subdomain velocity per parent zone threshold above which high-NXDOMAIN/high-failure bursts
+            are classified as random-subdomain water-torture spam and suppressed from priority promotion and further upstream blast.
+            </summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.WaterTortureFailureRatioThreshold">
+            <summary>Minimum NXDOMAIN/upstream-failure ratio (<c>0.05..1.0</c>) combined with subdomain burst velocity to flag water-torture zones.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.WaterTortureDampenDuration">
+            <summary>Duration a detected water-torture parent zone remains dampened and blocked from priority promotion.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.DomainFailureStreakThreshold">
+            <summary>Consecutive upstream resolution failures on a domain before imposing per-domain exponential backoff dampening.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.DomainFailureBaseCooldown">
+            <summary>Initial dampening cooldown applied once a domain reaches <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.DomainFailureStreakThreshold"/>.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.DomainFailureMaxCooldown">
+            <summary>Maximum dampening cooldown cap applied to chronically failing domains.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.MaxTrackedClients">
+            <summary>Maximum tracked client IP statistical states retained simultaneously in memory.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions.MaxTrackedZonesAndDomains">
+            <summary>Maximum tracked parent-zone / failing-domain statistical states retained simultaneously in memory.</summary>
+        </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamOptions">
             <summary>
-            Configuration options governing upstream DNS transport selection (UDP-first with parallel TCP fallback),
+            Configuration options governing upstream DNS transport selection (strict UDP-first with TCP on truncation or UDP failure),
             socket timeouts, aggressive failure retries, exponential health backoff, TCP rejection cooldowns,
             and adaptive TCP keep-alive intervals under <c>DnsServer:Upstream</c>.
             </summary>
@@ -1474,13 +1563,12 @@
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamOptions.EnableUdp">
             <summary>
             Enables upstream UDP transport before falling back to persistent TCP.
-            When <see langword="true"/>, queries upstreams over UDP first and triggers parallel pooled TCP fallback after
-            <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamOptions.UdpFallbackDelay"/> (or immediately on <c>TC=1</c>/UDP failure). Late UDP responses are used
-            immediately while leaving any started TCP connection opening in the pool.
+            When <see langword="true"/>, queries upstreams strictly over UDP first without opening speculative parallel TCP sockets,
+            falling back to pooled TCP only when <c>TC=1</c> truncation occurs or UDP fails/times out (or on direct TCP retry rounds).
             </summary>
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamOptions.UdpFallbackDelay">
-            <summary>Delay before launching a parallel pooled TCP fallback attempt when an upstream UDP query is still pending.</summary>
+            <summary>Legacy UDP fallback delay option retained for backwards-compatible configuration binding (unused when strict UDP-first awaits full <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamOptions.QueryTimeout"/>).</summary>
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamOptions.ConnectTimeout">
             <summary>Maximum TCP connect timeout per upstream socket open attempt.</summary>
@@ -1495,7 +1583,7 @@
             <summary>Per-upstream request-level throttling, even minute pacing, concurrency reservations, and live-client preemption policies.</summary>
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamOptions.KeepAlive">
-            <summary>Adaptive TCP idle retention, RFC 8490 DSO probing, and dummy DNS keep-alive query policies.</summary>
+            <summary>Adaptive TCP idle retention and RFC 8490 DSO keep-alive policies.</summary>
         </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamThrottleOptions">
             <summary>
@@ -1613,25 +1701,13 @@
             <summary>Multiplicative shrink factor (<c>0.2..0.95</c>) applied to idle/keep-alive durations upon premature TCP drops or consecutive TCP timeouts.</summary>
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamKeepAliveOptions.EnableDsoProbe">
-            <summary>Enables RFC 8490 DNS Stateful Operations (DSO) KeepAlive probes on idle upstream TCP connections.</summary>
+            <summary>
+            Enables RFC 8490 DNS Stateful Operations (DSO) KeepAlive probing on active upstream TCP connections
+            only when more than 1 non-probe query is simultaneously outstanding.
+            </summary>
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamKeepAliveOptions.DsoUnsupportedCacheTtl">
             <summary>Duration for which a remote peer known not to support RFC 8490 DSO skips repeat DSO probes (default <c>30m</c>).</summary>
-        </member>
-        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamKeepAliveOptions.EnableDummyQuery">
-            <summary>
-            Enables sending a lightweight standard DNS-over-TCP dummy query (<c>RD=0</c>) on idle cached upstream TCP connections
-            when RFC 8490 DSO is disabled or unsupported by the remote server, resetting upstream idle timers.
-            </summary>
-        </member>
-        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamKeepAliveOptions.DummyQueryInterval">
-            <summary>Baseline frequency at which idle cached upstream TCP connections send dummy keep-alive DNS queries.</summary>
-        </member>
-        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamKeepAliveOptions.DummyQueryName">
-            <summary>Target domain name queried by dummy keep-alive probes (default root <c>"."</c>).</summary>
-        </member>
-        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamKeepAliveOptions.DummyQueryType">
-            <summary>DNS RR type mnemonic queried by dummy keep-alive probes (default <c>"NS"</c>).</summary>
         </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.DnssecCanonicalizer">
             <summary>
@@ -2554,12 +2630,12 @@
             and executes them via a fixed worker pool with smooth 60-second leaky-bucket pacing and live-client yielding.
             </summary>
             <param name="stoppingToken">Host shutdown cancellation token.</param>
-            <returns>A task completing when the current batch of priority refreshes settles.</returns>
+            <returns><see langword="true"/> when the cycle hit <c>MaxPriorityRefreshTargetsPerCycle</c> and more overdue targets may remain.</returns>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsCacheScrubberService.RefreshSingleTargetAsync(InfinityOfficialNetwork.Utilities.DnsServer.Caching.PriorityDomainRefreshTarget,System.Threading.CancellationToken)">
             <summary>
             Executes an individual priority-domain record refresh under a dedicated nested <c>Internal</c> log scope
-            and updates refresh cooldown bookkeeping so short-TTL entries do not spin continuously.
+            and updates refresh cooldown bookkeeping with success or failure streak so dead domains back off exponentially.
             </summary>
             <param name="target">Priority target descriptor to refresh.</param>
             <param name="stoppingToken">Host shutdown cancellation token.</param>
@@ -2774,12 +2850,13 @@
             </para>
             </remarks>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost.#ctor(Microsoft.Extensions.Options.IOptions{InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsServerOptions},InfinityOfficialNetwork.Utilities.DnsServer.Resolution.IDnsRecursiveResolver,Microsoft.Extensions.Hosting.IHostApplicationLifetime,InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerRuntimeControl,Microsoft.Extensions.Logging.ILogger{InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost})">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost.#ctor(Microsoft.Extensions.Options.IOptions{InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsServerOptions},InfinityOfficialNetwork.Utilities.DnsServer.Resolution.IDnsRecursiveResolver,InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsTrafficAnomalyModeler,Microsoft.Extensions.Hosting.IHostApplicationLifetime,InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerRuntimeControl,Microsoft.Extensions.Logging.ILogger{InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost})">
             <summary>
-            Initializes a new <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost"/> with configured listener options, resolver service, lifetime control, and structured logger.
+            Initializes a new <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost"/> with configured listener options, resolver service, anomaly modeler, lifetime control, and structured logger.
             </summary>
             <param name="options">Validated DNS server configuration options.</param>
             <param name="resolver">Recursive/upstream resolver handling client DNS questions.</param>
+            <param name="anomalyModeler">Statistical EWMA traffic anomaly modeler gating malformed packet floods.</param>
             <param name="lifetime">Host application lifetime used for clean test-timeout and <c>0.0.0.0</c> sentinel shutdowns.</param>
             <param name="runtimeControl">Startup runtime control describing test mode, timeout, log file, and request logging toggle.</param>
             <param name="logger">Structured logger for listener lifecycle and per-request telemetry.</param>
@@ -3055,7 +3132,7 @@
             <para><b>Level:</b> Information</para>
             </summary>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost.Log_TimedOutWaitingHandlers(System.Exception,System.Int32)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost.Log_TimedOutWaitingHandlers(System.Int32)">
             <summary>
             <para><b>Message:</b> Timed out or canceled waiting for {Remaining} handlers during shutdown.</para>
             <para><b>Level:</b> Warning</para>
@@ -3193,7 +3270,7 @@
             <para><b>Level:</b> Debug</para>
             </summary>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost.Log_WaitingForPipelinedQueriesInterrupted(System.Exception)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Hosting.DnsServerHost.Log_WaitingForPipelinedQueriesInterrupted">
             <summary>
             <para><b>Message:</b> Waiting for remaining pipelined TCP queries interrupted.</para>
             <para><b>Level:</b> Debug</para>
@@ -4886,9 +4963,9 @@
             <param name="args">Command-line arguments passed to the executable.</param>
             <returns>Process exit code (<c>0</c> for normal shutdown, <c>1</c> on configuration or fatal startup error).</returns>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Program.Log_ServerStarting(Microsoft.Extensions.Logging.ILogger,System.String,System.Int32,System.String,System.Int32,InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsResolutionMode,System.String,System.Int32,System.Boolean,System.String,System.Int32,System.Boolean,System.Boolean,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.UInt32,System.Int32,System.UInt32,System.Boolean,System.Boolean,System.Int32,System.String,System.String,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.String,System.String,System.String)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Program.Log_ServerStarting(Microsoft.Extensions.Logging.ILogger,System.String,System.Int32,System.String,System.Int32,InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsResolutionMode,System.String,System.Int32,System.Boolean,System.String,System.Int32,System.Boolean,System.Boolean,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.UInt32,System.Int32,System.UInt32,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.String,System.String,System.String)">
             <summary>
-            <para><b>Message:</b> Starting DnsServer on UDP {UdpBindHost}:{UdpPort} and TCP {TcpBindHost}:{TcpPort} (ResolutionMode={ResolutionMode}, Upstream={Upstream}, RoutingRules={RoutingRules}, EnableIPv6={EnableIPv6}, UpstreamTransport={UpstreamTransport}, MaxRetries={MaxRetries}, Dnssec={DnssecValidation}, MaximizeNamespace={MaximizeNamespace}, PriorityThreshold={PriorityThreshold}, PriorityRefetch={PriorityRefetchPct}%/{PriorityRefetchLead}s, ScrapeRpmPerUpstream={ScrapeRpm}, ScrubberInterval={ScrubberInterval}s, CacheStatsInterval={CacheStatsInterval}s, MinTtl={MinTtl}s, MaxCacheEntries={MaxCacheEntries}, FallbackNegTtl={FallbackNegTtl}s, KeepAliveDso={DsoKeepAlive}, DummyKeepAlive={DummyKeepAlive}/{DummyIntervalMs}ms [{DummyQName} {DummyQType}], Verbose={Verbose}, RequestLogging={RequestLogging}, MinimalResponses={MinimalResponses}, SpecialUseLocalDomains={SpecialUse}, AllowPrivateNs={AllowPrivate}, AllowLoopbackNs={AllowLoopback}, TestMode={TestMode}, TestTimeout={TestTimeout}, LogFile={LogFile}, BuildMode={BuildMode})</para>
+            <para><b>Message:</b> Starting DnsServer on UDP {UdpBindHost}:{UdpPort} and TCP {TcpBindHost}:{TcpPort} (ResolutionMode={ResolutionMode}, Upstream={Upstream}, RoutingRules={RoutingRules}, EnableIPv6={EnableIPv6}, UpstreamTransport={UpstreamTransport}, MaxRetries={MaxRetries}, Dnssec={DnssecValidation}, MaximizeNamespace={MaximizeNamespace}, PriorityThreshold={PriorityThreshold}, PriorityRefetch={PriorityRefetchPct}%/{PriorityRefetchLead}s, ScrapeRpmPerUpstream={ScrapeRpm}, ScrubberInterval={ScrubberInterval}s, CacheStatsInterval={CacheStatsInterval}s, MinTtl={MinTtl}s, MaxCacheEntries={MaxCacheEntries}, FallbackNegTtl={FallbackNegTtl}s, KeepAliveDso={DsoKeepAlive}, TrafficProtection={TrafficProtectionEnabled}, Verbose={Verbose}, RequestLogging={RequestLogging}, MinimalResponses={MinimalResponses}, SpecialUseLocalDomains={SpecialUse}, AllowPrivateNs={AllowPrivate}, AllowLoopbackNs={AllowLoopback}, TestMode={TestMode}, TestTimeout={TestTimeout}, LogFile={LogFile}, BuildMode={BuildMode})</para>
             <para><b>Level:</b> Information</para>
             </summary>
         </member>
@@ -5524,16 +5601,17 @@
             </para>
             </remarks>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.#ctor(InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamTransportExecutor,InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager,InfinityOfficialNetwork.Utilities.DnsServer.Caching.IDnsRecordCache,InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.IDnssecValidator,InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRoutingMatcher,Microsoft.Extensions.Options.IOptions{InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsServerOptions},Microsoft.Extensions.Logging.ILogger{InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver})">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.#ctor(InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamTransportExecutor,InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager,InfinityOfficialNetwork.Utilities.DnsServer.Caching.IDnsRecordCache,InfinityOfficialNetwork.Utilities.DnsServer.Dnssec.IDnssecValidator,InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRoutingMatcher,InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsTrafficAnomalyModeler,Microsoft.Extensions.Options.IOptions{InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsServerOptions},Microsoft.Extensions.Logging.ILogger{InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver})">
             <summary>
             Initializes a new <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver"/> bound to the transport executor, health manager,
-            record cache, DNSSEC validator, and routing matcher.
+            record cache, DNSSEC validator, routing matcher, and statistical traffic anomaly modeler.
             </summary>
             <param name="transportExecutor">Simultaneous multi-server + aggressive retry upstream executor.</param>
             <param name="healthManager">Shared upstream endpoint health, exponential backoff, and stats manager.</param>
             <param name="cache">DNS RRSet, negative, delegation, and priority-tracking cache.</param>
             <param name="dnssecValidator">Cryptographic DNSSEC validator anchored at IANA Root KSKs.</param>
             <param name="routingMatcher">Compiled conditional domain and reverse-DNS routing rule matcher.</param>
+            <param name="anomalyModeler">Statistical EWMA client/zone/domain anomaly modeler protecting resolution paths.</param>
             <param name="options">Configured server options.</param>
             <param name="logger">Structured logger for resolution, routing, DNSSEC, scraping, and cache diagnostics.</param>
         </member>
@@ -5552,24 +5630,25 @@
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.ScrubTransientState">
             <summary>
             Removes expired entries from the temporary unreachable-zone negative backoff map
-            and prunes stale inactive upstream health tracking entries.
+            and prunes stale inactive upstream health and traffic-anomaly tracking entries.
             </summary>
             <returns>Number of transient state entries evicted.</returns>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.ResolveNonRecursiveFromCacheOrReferral(InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsQuerySpec,System.Boolean)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.ResolveNonRecursiveFromCacheOrReferral(InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsQuerySpec,System.Boolean,System.Net.IPAddress)">
             <summary>
             Handles a non-recursive (<c>RD=0</c>) request purely from local special-use zones, live cache entries
             (including cached namespace enrichment), or the closest cached delegation referral, never opening upstream connections.
             </summary>
             <param name="spec">Normalized DNS question specification.</param>
             <param name="dnssecOk">Whether cached DNSSEC records should be exposed in the response (<c>DO=1</c>).</param>
+            <param name="clientAddress">Optional remote client IP address for statistical traffic tracking.</param>
             <returns>Constructed <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsMessage"/> response.</returns>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.ResolveAsync(InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsQuerySpec,System.Boolean,System.Boolean,System.TimeSpan,System.TimeSpan,System.Threading.CancellationToken,System.Boolean)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.ResolveAsync(InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsQuerySpec,System.Boolean,System.Boolean,System.TimeSpan,System.TimeSpan,System.Threading.CancellationToken,System.Boolean,System.Net.IPAddress)">
             <summary>
             Resolves a client DNS query asynchronously within <paramref name="totalBudget"/>, tracking lifetime domain request
             tickers (promoting frequent domains onto the Priority Domain List and scheduling background zone scraping),
-            validating DNSSEC chains, chasing CNAME/DNAME aliases, and enriching replies from cached namespace records.
+            applying statistical anomaly dampening, validating DNSSEC chains, chasing CNAME/DNAME aliases, and enriching replies from cached namespace records.
             </summary>
             <param name="spec">Query question specification.</param>
             <param name="useEdns">Whether to advertise EDNS0 upstream.</param>
@@ -5578,6 +5657,7 @@
             <param name="totalBudget">Overall resolution wall-clock budget.</param>
             <param name="cancellationToken">Server/client cancellation token.</param>
             <param name="checkingDisabled">Whether client set <c>CD=1</c> disabling <c>Bogus</c> rejection.</param>
+            <param name="clientAddress">Optional remote client IP address for statistical anomaly modeling and dampening.</param>
             <returns>Complete <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Models.RecursiveResolutionResult"/> with attribution metrics.</returns>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.RefreshCachedRecordAsync(System.String,System.UInt16,System.UInt16,System.Boolean,System.Threading.CancellationToken)">
@@ -5590,7 +5670,7 @@
             <param name="qclass">16-bit DNS class code.</param>
             <param name="dnssecOk">Effective DNSSEC partition flag.</param>
             <param name="cancellationToken">Scrubber shutdown cancellation token.</param>
-            <returns>A task representing completion of the proactive refresh.</returns>
+            <returns><see langword="true"/> if upstream resolution succeeded cleanly; <see langword="false"/> on failure or timeout.</returns>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver.ScrapeDomainAllTypesAsync(System.String,System.UInt16,System.Boolean,System.Threading.CancellationToken)">
             <summary>
@@ -6119,6 +6199,120 @@
             <param name="dnssecStatus">DNSSEC trust classification carried into the built message.</param>
             <returns>Assembled <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsMessage"/>.</returns>
         </member>
+        <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionAction">
+            <summary>
+            Categorizes the admission action produced by <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsTrafficAnomalyModeler"/> for an inbound DNS query.
+            </summary>
+        </member>
+        <member name="F:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionAction.Allow">
+            <summary>Healthy/valid query admitted normally including cache priority tracking.</summary>
+        </member>
+        <member name="F:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionAction.AllowNoPriorityPromotion">
+            <summary>Admitted to serve or resolve, but suppressed from promoting domains into the priority refresh list.</summary>
+        </member>
+        <member name="F:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionAction.DampenReject">
+            <summary>Query belongs to a dampened anomaly/flood/chronic-failure signature and should be rejected quickly with <c>SERVFAIL</c>/<c>REFUSED</c>.</summary>
+        </member>
+        <member name="F:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionAction.DropMalformedFlood">
+            <summary>Inbound packet is part of a malformed packet flood and may be dropped silently without extra work.</summary>
+        </member>
+        <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionDecision">
+            <summary>
+            Result of evaluating an inbound client packet or parsed DNS question against lightweight statistical anomaly models.
+            </summary>
+            <param name="Action">Admission or dampening action to apply.</param>
+            <param name="Reason">Concise statistical reason code when <paramref name="Action"/> is not <see cref="F:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionAction.Allow"/>.</param>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionDecision.#ctor(InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionAction,System.String)">
+            <summary>
+            Result of evaluating an inbound client packet or parsed DNS question against lightweight statistical anomaly models.
+            </summary>
+            <param name="Action">Admission or dampening action to apply.</param>
+            <param name="Reason">Concise statistical reason code when <paramref name="Action"/> is not <see cref="F:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionAction.Allow"/>.</param>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionDecision.Action">
+            <summary>Admission or dampening action to apply.</summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionDecision.Reason">
+            <summary>Concise statistical reason code when <paramref name="Action"/> is not <see cref="F:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionAction.Allow"/>.</summary>
+        </member>
+        <member name="F:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionDecision.Allowed">
+            <summary>Cached fast-path decision for valid queries.</summary>
+        </member>
+        <member name="F:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionDecision.SuppressPromotion">
+            <summary>Cached fast-path decision for valid queries whose domains must not promote to the priority list.</summary>
+        </member>
+        <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsTrafficAnomalyModeler">
+            <summary>
+            Lightweight, bounded-memory statistical request anomaly modeler using exponentially weighted moving averages (EWMA)
+            to detect malformed packet floods, high-error client bursts, random-subdomain water-torture storms, and chronically
+            failing domains while keeping valid queries on an O(1) lock-free/micro-lock fast path.
+            </summary>
+            <remarks>
+            <para>
+            <b>Purpose:</b> Prevents abusive query floods, spoofed malformed streams, and unresolvable water-torture bursts from
+            exhausting upstream sockets, inflating failure counts, or polluting <c>PriorityDomains</c>.
+            </para>
+            <para>
+            <b>Contract:</b> Thread-safe and non-throwing across all listener and resolver paths; uses fixed-capacity maps scrubbed
+            periodically by <see cref="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsTrafficAnomalyModeler.ScrubStaleEntries"/> and respects <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsTrafficProtectionOptions"/>.
+            </para>
+            </remarks>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsTrafficAnomalyModeler.#ctor(Microsoft.Extensions.Options.IOptions{InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsServerOptions},Microsoft.Extensions.Logging.ILogger{InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsTrafficAnomalyModeler})">
+            <summary>
+            Initializes a new <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsTrafficAnomalyModeler"/> instance.
+            </summary>
+            <param name="options">Server configuration containing statistical traffic protection thresholds.</param>
+            <param name="logger">Structured logger for rare anomaly dampening transitions.</param>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsTrafficAnomalyModeler.EvaluateMalformedPacket(System.Net.IPAddress)">
+            <summary>
+            Evaluates whether a malformed packet from <paramref name="clientAddress"/> should still receive a <c>FORMERR</c>
+            response or be silently dropped because the sender exceeded the malformed burst ceiling.
+            </summary>
+            <param name="clientAddress">Normalized remote client IP address.</param>
+            <returns><see cref="F:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionAction.DropMalformedFlood"/> if muted; otherwise <see cref="F:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.TrafficAdmissionAction.Allow"/>.</returns>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsTrafficAnomalyModeler.EvaluateQuery(System.Net.IPAddress,System.String,System.UInt16,System.Boolean)">
+            <summary>
+            Evaluates an incoming valid wire DNS question before recursive resolution, blocking active water-torture zones,
+            high-error abusive clients, and chronically failing domains on cooldown while allowing healthy traffic at near-zero cost.
+            </summary>
+            <param name="clientAddress">Remote client IP address.</param>
+            <param name="qName">Normalized query FQDN.</param>
+            <param name="qType">Queried DNS RR type.</param>
+            <param name="isCacheHit">Whether a valid unexpired entry already exists in local cache (bypassing upstream risk).</param>
+            <returns>Admission decision indicating whether to serve normally, suppress priority promotion, or dampen.</returns>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsTrafficAnomalyModeler.RecordOutcome(System.Net.IPAddress,System.String,System.UInt32,System.Boolean)">
+            <summary>
+            Updates statistical error/success EWMA counters after a query completes so future decisions stay adaptive
+            with zero background synchronization overhead.
+            </summary>
+            <param name="clientAddress">Remote client IP address.</param>
+            <param name="qName">Normalized query domain name.</param>
+            <param name="rcode">Final DNS response code (RFC 1035 / EDNS 12-bit integer).</param>
+            <param name="wasCacheHit">True when served directly from cache.</param>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsTrafficAnomalyModeler.ScrubStaleEntries">
+            <summary>
+            Prunes idle client, zone, and failing-domain statistical trackers to maintain strict memory ceilings.
+            </summary>
+            <returns>Total removed entries across client, zone, and domain trackers.</returns>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsTrafficAnomalyModeler.Log_ClientMalformedMuted(Microsoft.Extensions.Logging.ILogger,System.Net.IPAddress,System.Int64)">
+            <summary>
+            <para><b>Message:</b> Statistical traffic modeler muted malformed packet flood from client {ClientIp} for {MuteMs}ms.</para>
+            <para><b>Level:</b> Warning</para>
+            </summary>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsTrafficAnomalyModeler.Log_WaterTortureZoneDampened(Microsoft.Extensions.Logging.ILogger,System.String,System.Int64)">
+            <summary>
+            <para><b>Message:</b> Statistical traffic modeler dampened suspected water-torture subdomain flood under zone {Zone} for {DampenMs}ms.</para>
+            <para><b>Level:</b> Warning</para>
+            </summary>
+        </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsScrapeOutcome">
             <summary>
             Categorizes the completion outcome of a non-recursive background domain scrape for failure-streak requeue and deferral logic.
@@ -6142,7 +6336,7 @@
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.IDnsRecursiveResolver">
             <summary>
             Abstraction for resolving DNS queries either locally (<c>RD=0</c> cache/referral or RFC 6761/7686 special-use),
-            recursively (<c>RD=1</c>) via upstream UDP-first (500ms fallback to persistent TCP) or TCP-only connections with DNSSEC validation and namespace harvesting,
+            recursively (<c>RD=1</c>) via upstream UDP-first with on-demand pooled TCP fallback or TCP-only connections with DNSSEC validation and namespace harvesting,
             or proactively refreshing expiring priority domain records in the background.
             </summary>
             <remarks>
@@ -6152,16 +6346,17 @@
             </para>
             </remarks>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.IDnsRecursiveResolver.ResolveNonRecursiveFromCacheOrReferral(InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsQuerySpec,System.Boolean)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.IDnsRecursiveResolver.ResolveNonRecursiveFromCacheOrReferral(InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsQuerySpec,System.Boolean,System.Net.IPAddress)">
             <summary>
             Satisfies a non-recursive (<c>RD=0</c>) query using local special-use rules, live cache entries,
             or the closest cached delegation referral without initiating upstream network traffic.
             </summary>
             <param name="spec">Target DNS question (<c>QNAME</c>, <c>QTYPE</c>, <c>QCLASS</c>).</param>
             <param name="dnssecOk">Whether DNSSEC records (<c>DO=1</c>) are requested from cache.</param>
+            <param name="clientAddress">Optional remote client IP address for statistical traffic tracking.</param>
             <returns>A synthetic <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsMessage"/> holding cached answers, negative SOA, or NS referral.</returns>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.IDnsRecursiveResolver.ResolveAsync(InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsQuerySpec,System.Boolean,System.Boolean,System.TimeSpan,System.TimeSpan,System.Threading.CancellationToken,System.Boolean)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.IDnsRecursiveResolver.ResolveAsync(InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsQuerySpec,System.Boolean,System.Boolean,System.TimeSpan,System.TimeSpan,System.Threading.CancellationToken,System.Boolean,System.Net.IPAddress)">
             <summary>
             Resolves a client DNS query asynchronously within <paramref name="totalBudget"/>, using cache,
             SingleFlight deduplication, simultaneous upstream querying, DNSSEC chain validation, namespace harvesting, and CNAME/DNAME chasing.
@@ -6173,6 +6368,7 @@
             <param name="totalBudget">Overall end-to-end resolution budget before cleanly returning <c>SERVFAIL</c>.</param>
             <param name="cancellationToken">Server shutdown or client disconnect cancellation token.</param>
             <param name="checkingDisabled">Whether the client requested Checking Disabled (<c>CD=1</c>) bypassing <c>Bogus</c> failure.</param>
+            <param name="clientAddress">Optional remote client IP address for statistical anomaly modeling and dampening.</param>
             <returns>A <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Models.RecursiveResolutionResult"/> containing the resolved message and attribution metrics.</returns>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.IDnsRecursiveResolver.RefreshCachedRecordAsync(System.String,System.UInt16,System.UInt16,System.Boolean,System.Threading.CancellationToken)">
@@ -6185,7 +6381,7 @@
             <param name="qclass">16-bit DNS class code.</param>
             <param name="dnssecOk">Effective DNSSEC partition flag.</param>
             <param name="cancellationToken">Background scrubber shutdown cancellation token.</param>
-            <returns>A task representing completion of the background refresh.</returns>
+            <returns><see langword="true"/> if upstream refresh resolved cleanly; <see langword="false"/> if it failed or timed out.</returns>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.IDnsRecursiveResolver.ScrapeDomainAllTypesAsync(System.String,System.UInt16,System.Boolean,System.Threading.CancellationToken)">
             <summary>
@@ -6414,11 +6610,11 @@
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.GetAdaptiveTcpTimings(System.Net.IPEndPoint)">
             <summary>
-            Returns the current adaptive TCP idle eviction timeout and keep-alive probe intervals (in milliseconds)
+            Returns the current adaptive TCP idle eviction timeout and keep-alive probe interval (in milliseconds)
             learned for <paramref name="endPoint"/> from observed premature drops and timeouts.
             </summary>
             <param name="endPoint">Target remote upstream endpoint.</param>
-            <returns>Tuple of adaptive <c>IdleTimeoutMs</c>, <c>KeepAliveIntervalMs</c>, and <c>DummyIntervalMs</c>.</returns>
+            <returns>Tuple of adaptive <c>IdleTimeoutMs</c> and <c>KeepAliveIntervalMs</c>.</returns>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.RecordTcpTransportConnectedOrReused(System.Net.IPEndPoint,System.Boolean,System.Int64)">
             <summary>
@@ -6581,19 +6777,19 @@
         </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamTransportExecutor">
             <summary>
-            Executes multi-server simultaneous DNS races with aggressive multi-round exponential retries,
-            UDP-first transport with configurable fallback delay into persistent pooled TCP (<see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Transport.IDnsTcpConnectionPool"/>),
-            TCP-rejection skipping for impatient endpoints, and non-throwing fault propagation into <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager"/>.
+            Executes simultaneous DNS races for live uncached queries and strict single-server sequential queries for
+            background refreshes/scrapes, with multi-round exponential retries, protocol/transport fallback diversity
+            (UDP-first -> on-demand pooled TCP when needed, optional EDNS fallback), and non-throwing health accounting.
             </summary>
             <remarks>
             <para>
-            <b>Purpose:</b> Decouples low-level upstream transport dispatch, UDP/TCP racing, background scrape rate-limiting,
+            <b>Purpose:</b> Decouples low-level upstream transport dispatch, live-vs-background server scheduling,
             and multi-round retry policies cleanly from recursive state machine orchestration in <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.DnsRecursiveResolver"/>.
             </para>
             <para>
             <b>Contract:</b> Never throws operational exceptions on upstream timeouts, rejections, EOF drops, truncated datagrams,
-            or server error RCODEs. Preserves ambient <c>ScopeType=Request</c> or <c>ScopeType=Internal</c> contexts across awaited hops
-            and keeps started background pooled TCP opens alive whenever a late UDP response wins first.
+            or server error RCODEs. Preserves ambient <c>ScopeType=Request</c> or <c>ScopeType=Internal</c> contexts across awaited hops.
+            When UDP is enabled, queries stay strictly UDP-only unless TCP is required (<c>TC=1</c> truncation or retry fallback after UDP failure).
             </para>
             </remarks>
         </member>
@@ -6608,22 +6804,28 @@
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamTransportExecutor.ExecuteRaceWithRetriesAsync(System.Collections.Generic.IReadOnlyList{System.Net.IPEndPoint},System.String,InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsQuerySpec,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.TimeSpan,System.Boolean,System.Func{InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsQueryResult,System.Net.IPEndPoint,System.Boolean,System.ValueTuple{System.Boolean,System.String}},System.Threading.CancellationToken)">
             <summary>
-            Races all <paramref name="candidates"/> simultaneously across up to <c>1 + Upstream.Retry.MaxRetries</c> rounds
-            with jittered exponential inter-round backoff, UDP-first with fallback delay to pooled TCP, and per-endpoint
-            health accounting until a strictly valid (or final soft-fallback) response completes.
+            Dispatches upstream DNS resolution across up to <c>1 + Upstream.Retry.MaxRetries</c> rounds:
+            races <paramref name="candidates"/> in parallel for live uncached client requests, and queries one server
+            at a time sequentially for background refreshes and priority scrapes, diversifying retries across EDNS and TCP fallback.
             </summary>
             <param name="candidates">Candidate upstream IP endpoints for the current delegation zone, route, or forwarder pool.</param>
             <param name="zoneCutLabel">Diagnostic zone/pool identifier for logs.</param>
             <param name="wireSpec">DNS question specification transmitted upstream.</param>
             <param name="recursionDesired"><c>RD</c> header flag.</param>
-            <param name="useEdns">Whether to advertise EDNS0.</param>
-            <param name="dnssecOk">Whether to set <c>DO=1</c>.</param>
+            <param name="useEdns">Whether to advertise EDNS0 initially.</param>
+            <param name="dnssecOk">Whether to set <c>DO=1</c> when EDNS0 is enabled.</param>
             <param name="checkingDisabled">Whether to set <c>CD=1</c>.</param>
             <param name="perExchangeTimeout">Timeout ceiling per transport exchange.</param>
             <param name="isScrapeRequest"><see langword="true"/> only for background domain scrapes gated by <c>Cache.MaxScrapeRequestsPerUpstreamPerMinute</c>.</param>
             <param name="validateResponse">Domain/mode-specific acceptability predicate evaluating strict and last-resort soft validity.</param>
             <param name="cancellationToken">Budget or host shutdown cancellation token.</param>
             <returns>Accepted <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsMessage"/> (or <see langword="null"/> if exhausted/canceled), responder IP, total transmitted upstream attempts, and last error text.</returns>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamTransportExecutor.ExecuteSequentialRoundAsync(System.Collections.Generic.List{System.Net.IPEndPoint},System.String,InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsQuerySpec,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.TimeSpan,InfinityOfficialNetwork.Utilities.DnsServer.Models.UpstreamRequestPriority,System.Boolean,System.Boolean,System.Boolean,System.Func{InfinityOfficialNetwork.Utilities.DnsServer.Models.DnsQueryResult,System.Net.IPEndPoint,System.Boolean,System.ValueTuple{System.Boolean,System.String}},System.Threading.CancellationToken)">
+            <summary>
+            Queries candidate upstream servers strictly one-by-one sequentially for background refreshes and priority scrapes,
+            stopping immediately on the first strict success and avoiding parallel multi-server fanout.
+            </summary>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamTransportExecutor.Log_QueryingEndpoint(System.Net.IPEndPoint,System.String,System.String,System.String,System.Boolean,System.Boolean,System.Boolean,System.Boolean)">
             <summary>
@@ -6652,12 +6854,6 @@
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamTransportExecutor.Log_SkippingTcpFallbackForRejectedPeer(System.Net.IPEndPoint,System.String,System.String)">
             <summary>
             <para><b>Message:</b> Skipping proactive TCP fallback to {UpstreamEndPoint} for &apos;{QName}&apos; ({Reason}).</para>
-            <para><b>Level:</b> Debug</para>
-            </summary>
-        </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamTransportExecutor.Log_UpstreamUdpWonAfterTcpStarted(System.Net.IPEndPoint,System.String)">
-            <summary>
-            <para><b>Message:</b> Upstream UDP response from {UpstreamEndPoint} for &apos;{QName}&apos; arrived after parallel TCP open started; returning UDP immediately while TCP finishes opening.</para>
             <para><b>Level:</b> Debug</para>
             </summary>
         </member>
@@ -6750,7 +6946,7 @@
             <summary>
             Initializes a new <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Transport.DnsTcpConnectionPool"/> ready to multiplex upstream DNS-over-TCP exchanges.
             </summary>
-            <param name="options">Configured server options governing upstream timeouts, keep-alive probes, and dummy query frequency.</param>
+            <param name="options">Configured server options governing upstream timeouts and DSO keep-alive policy.</param>
             <param name="healthManager">Shared health manager receiving TCP connect refusal and adaptive keep-alive drop signals.</param>
             <param name="logger">Pool-level structured logger.</param>
             <param name="loggerFactory">Factory used to create typed loggers for dedicated <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker"/> instances.</param>
@@ -6921,8 +7117,9 @@
             <param name="WasReusedConnection">Indicates whether this exchange reused an already-open pooled TCP socket.</param>
             <param name="SocketAgeMs">Elapsed lifetime of the underlying TCP socket in milliseconds when closed or dropped.</param>
             <param name="ErrorMessage">Concise diagnostic detail when <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeResult.Status"/> is non-success.</param>
+            <param name="IsCleanPeerClose">Indicates that the remote server closed the TCP stream cleanly (EOF) or while idle and must not be penalized as a failure.</param>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeResult.#ctor(InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeStatus,System.Byte[],System.Nullable{System.Net.Sockets.SocketError},System.Boolean,System.Int64,System.String)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeResult.#ctor(InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeStatus,System.Byte[],System.Nullable{System.Net.Sockets.SocketError},System.Boolean,System.Int64,System.String,System.Boolean)">
             <summary>
             Non-throwing completion result resolved onto <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpQueryWorkItem.Completion"/> carrying raw payload bytes,
             structured transport status, socket error details, reused-connection state, and socket lifetime age.
@@ -6933,6 +7130,7 @@
             <param name="WasReusedConnection">Indicates whether this exchange reused an already-open pooled TCP socket.</param>
             <param name="SocketAgeMs">Elapsed lifetime of the underlying TCP socket in milliseconds when closed or dropped.</param>
             <param name="ErrorMessage">Concise diagnostic detail when <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeResult.Status"/> is non-success.</param>
+            <param name="IsCleanPeerClose">Indicates that the remote server closed the TCP stream cleanly (EOF) or while idle and must not be penalized as a failure.</param>
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeResult.Status">
             <summary>Outcome classification for retry, TCP rejection detection, and adaptive keep-alive shrinking.</summary>
@@ -6952,6 +7150,9 @@
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeResult.ErrorMessage">
             <summary>Concise diagnostic detail when <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeResult.Status"/> is non-success.</summary>
         </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeResult.IsCleanPeerClose">
+            <summary>Indicates that the remote server closed the TCP stream cleanly (EOF) or while idle and must not be penalized as a failure.</summary>
+        </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeResult.IsSuccess">
             <summary>Gets <see langword="true"/> when <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeResult.Status"/> is <see cref="F:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeStatus.Success"/> and <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeResult.Payload"/> is non-null.</summary>
         </member>
@@ -6962,13 +7163,14 @@
             <param name="socketAgeMs">Current socket lifetime in milliseconds.</param>
             <returns>Successful <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeResult"/>.</returns>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeResult.Failed(InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeStatus,System.String,System.Nullable{System.Net.Sockets.SocketError},System.Boolean,System.Int64)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeResult.Failed(InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeStatus,System.String,System.Nullable{System.Net.Sockets.SocketError},System.Boolean,System.Int64,System.Boolean)">
             <summary>Constructs a typed failed worker exchange result without throwing exceptions.</summary>
             <param name="status">Structured failure classification.</param>
             <param name="errorMessage">Diagnostic error detail.</param>
             <param name="socketErrorCode">Optional OS socket error code.</param>
             <param name="wasReusedConnection">Whether the failure occurred on a reused socket.</param>
             <param name="socketAgeMs">Observed socket lifetime prior to failure.</param>
+            <param name="isCleanPeerClose">Whether the disconnect was a graceful/idle close from the peer.</param>
             <returns>Failed <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpWorkerExchangeResult"/>.</returns>
         </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpQueryWorkItem">
@@ -7010,7 +7212,7 @@
             <summary>Indicates whether this query was dispatched over an already-open pooled TCP socket.</summary>
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpQueryWorkItem.IsInternalProbe">
-            <summary><see langword="true"/> for internal RFC 8490 DSO or dummy DNS keep-alive probes; <see langword="false"/> for client queries.</summary>
+            <summary><see langword="true"/> for internal RFC 8490 DSO keep-alive probes; <see langword="false"/> for client queries.</summary>
         </member>
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpQueryWorkItem.IsLivePriority">
             <summary><see langword="true"/> for live client queries prioritized ahead of background refresh/scrape items.</summary>
@@ -7080,7 +7282,7 @@
             <param name="initialDsoUnsupported"><see langword="true"/> if pool cache already marked <paramref name="endPoint"/> DSO-unsupported.</param>
             <param name="markEndpointDsoUnsupported">Callback persisting DSO-unsupported status into the pool endpoint cache.</param>
             <param name="healthManager">Shared upstream health manager supplying learned adaptive keep-alive timings.</param>
-            <param name="options">Server configuration options providing timeouts and keep-alive/dummy query settings.</param>
+            <param name="options">Server configuration options providing timeouts and keep-alive settings.</param>
             <param name="logger">Structured logger for this worker.</param>
             <param name="poolShutdownToken">Pool-wide shutdown cancellation token.</param>
         </member>
@@ -7129,16 +7331,17 @@
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.GetEffectiveIdleTimeoutMs(InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.DsoSupportState)">
             <summary>
-            Computes the effective local idle eviction timeout in milliseconds: keeps cached connections alive
-            for the learned idle timeout while active probes are running, or caps by server timeout when probing is disabled.
+            Computes the effective local idle eviction timeout in milliseconds: allows connections with &lt;= 1 outstanding
+            query to respect server timeouts and close cleanly, while maintaining active DSO connections when &gt; 1 real
+            queries are simultaneously in flight.
             </summary>
             <param name="dsoState">Current DSO capability state for this endpoint.</param>
             <returns>Idle timeout threshold in milliseconds.</returns>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.GetKeepAliveProbeModeAndInterval(InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.DsoSupportState)">
             <summary>
-            Selects the active keep-alive probing strategy (RFC 8490 DSO vs Dummy DNS Query) and computes
-            the cadence clamped safely below any advertised server idle timeout or shrunk adaptive idle limit.
+            Enables RFC 8490 DSO KeepAlive probing strictly when enabled, not marked unsupported, and more than
+            1 real (non-probe) query is currently outstanding on this socket.
             </summary>
             <param name="dsoState">Current endpoint DSO state.</param>
             <returns>Selected <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.KeepAliveProbeMode"/> and interval in milliseconds.</returns>
@@ -7163,20 +7366,13 @@
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.SendKeepAliveProbeAsync(System.Net.Sockets.NetworkStream,InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.KeepAliveProbeMode,InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.DsoSupportState,System.Threading.CancellationToken)">
             <summary>
-            Executes an idle application-layer keep-alive probe over the cached TCP socket—either an RFC 8490 DSO KeepAlive
-            TLV frame or a lightweight standard DNS-over-TCP dummy query (<c>RD=0</c>).
+            Executes an RFC 8490 DSO KeepAlive probe over the cached TCP socket when multiple real queries are outstanding.
             </summary>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.SendDsoKeepAliveProbeAsync(System.Net.Sockets.NetworkStream,InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.DsoSupportState,System.Threading.CancellationToken)">
             <summary>
             Sends an RFC 8490 DNS Stateful Operations (DSO, <c>Opcode=6</c>) KeepAlive TLV frame, persisting
             DSO-unsupported status into the pool cache if the remote rejects or drops DSO.
-            </summary>
-        </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.SendDummyQueryKeepAliveAsync(System.Net.Sockets.NetworkStream,System.Threading.CancellationToken)">
-            <summary>
-            Sends a lightweight configured dummy DNS-over-TCP query (<c>RD=0</c>) on an idle cached TCP connection
-            to reset upstream DNS inactivity timers, negotiate RFC 7828 keepalive parameters, and detect half-open sockets.
             </summary>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.ReadResponseFramesLoopAsync(System.Net.Sockets.NetworkStream,System.Threading.CancellationTokenSource)">
@@ -7308,36 +7504,6 @@
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.Log_DsoProbeTimedOut(System.Net.IPEndPoint)">
             <summary>
             <para><b>Message:</b> DSO KeepAlive probe to {EndPoint} timed out; caching DSO-unsupported status.</para>
-            <para><b>Level:</b> Debug</para>
-            </summary>
-        </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.Log_SendingDummyProbe(System.String,System.String,System.String,System.Boolean,System.Net.IPEndPoint)">
-            <summary>
-            <para><b>Message:</b> Sending dummy keep-alive DNS query (TxId={TxId}, Name={QName}, Type={QType}, RD=false, EDNS={Edns}) to idle upstream {EndPoint}.</para>
-            <para><b>Level:</b> Debug</para>
-            </summary>
-        </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.Log_DisablingDummyEdns(System.Net.IPEndPoint,System.String)">
-            <summary>
-            <para><b>Message:</b> Disabling EDNS0 on future dummy keep-alive queries for {EndPoint} after RCode={RCode}.</para>
-            <para><b>Level:</b> Debug</para>
-            </summary>
-        </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.Log_DummyRfc7828Close(System.Net.IPEndPoint)">
-            <summary>
-            <para><b>Message:</b> Upstream {EndPoint} signaled RFC 7828 keepalive timeout=0 on dummy keep-alive reply; draining worker.</para>
-            <para><b>Level:</b> Debug</para>
-            </summary>
-        </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.Log_DummyProbeReply(System.Net.IPEndPoint,System.String,System.String,System.Int32,System.Int64,System.Int64)">
-            <summary>
-            <para><b>Message:</b> Dummy keep-alive DNS reply from {EndPoint} (TxId={TxId}): RCode={RCode}, ResponseBytes={Bytes}, ServerIdleMs={ServerIdleMs}, ElapsedMs={ElapsedMs}.</para>
-            <para><b>Level:</b> Debug</para>
-            </summary>
-        </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Transport.TcpServerWorker.Log_DummyProbeFailed(System.Net.IPEndPoint,System.String,System.String)">
-            <summary>
-            <para><b>Message:</b> Dummy keep-alive DNS query failed/timed out on cached TCP socket to {EndPoint} (TxId={TxId}): {Reason}</para>
             <para><b>Level:</b> Debug</para>
             </summary>
         </member>

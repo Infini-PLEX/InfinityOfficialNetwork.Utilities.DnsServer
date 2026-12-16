@@ -107,6 +107,14 @@ internal interface IDnsRecordCache
     void StoreDelegation(string zoneCut, IReadOnlyList<NsTarget> servers);
 
     /// <summary>
+    /// Evicts a cached delegation entry for <paramref name="zoneCut"/> (for example when cached NS targets all fail
+    /// so a live query can re-discover updated delegation from Root Hints).
+    /// </summary>
+    /// <param name="zoneCut">Delegated zone cut name.</param>
+    /// <returns><see langword="true"/> if an existing entry was removed; otherwise <see langword="false"/>.</returns>
+    bool RemoveDelegation(string zoneCut);
+
+    /// <summary>
     /// Increments the lifetime request ticker for <paramref name="domainName"/> on an incoming client request,
     /// records the observed query signature, and promotes the domain onto the Priority Domain List once the lifetime
     /// count meets or exceeds <c>Cache.PriorityDomainRequestThreshold</c>.
@@ -142,12 +150,13 @@ internal interface IDnsRecordCache
     IReadOnlyList<PriorityDomainRefreshTarget> GetPriorityRefreshTargets();
 
     /// <summary>
-    /// Records the attempt timestamp and refreshed expiration generation for a priority domain target so repeated
-    /// scrubber sweeps do not redundantly re-query short-TTL or already-refreshed entries.
+    /// Records the attempt timestamp, outcome, and refreshed expiration generation for a priority domain target so repeated
+    /// scrubber sweeps back off exponentially on persistent failures and do not redundantly re-query short-TTL entries.
     /// </summary>
     /// <param name="target">The priority target that was refreshed.</param>
     /// <param name="nowTicks">Current <c>Environment.TickCount64</c> timestamp in milliseconds.</param>
-    void MarkPriorityRefreshAttempt(PriorityDomainRefreshTarget target, long nowTicks);
+    /// <param name="succeeded"><see langword="true"/> if the upstream refresh resolved cleanly; <see langword="false"/> if it failed or timed out.</param>
+    void MarkPriorityRefreshAttempt(PriorityDomainRefreshTarget target, long nowTicks, bool succeeded = true);
 
     /// <summary>
     /// Explicitly registers <paramref name="domainName"/> on the Priority Domain List (e.g. loaded from disk at startup).

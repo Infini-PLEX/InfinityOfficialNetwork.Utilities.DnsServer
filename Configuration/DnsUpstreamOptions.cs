@@ -3,7 +3,7 @@
 namespace InfinityOfficialNetwork.Utilities.DnsServer.Configuration;
 
 /// <summary>
-/// Configuration options governing upstream DNS transport selection (UDP-first with parallel TCP fallback),
+/// Configuration options governing upstream DNS transport selection (strict UDP-first with TCP on truncation or UDP failure),
 /// socket timeouts, aggressive failure retries, exponential health backoff, TCP rejection cooldowns,
 /// and adaptive TCP keep-alive intervals under <c>DnsServer:Upstream</c>.
 /// </summary>
@@ -20,13 +20,12 @@ internal sealed class DnsUpstreamOptions
 {
     /// <summary>
     /// Enables upstream UDP transport before falling back to persistent TCP.
-    /// When <see langword="true"/>, queries upstreams over UDP first and triggers parallel pooled TCP fallback after
-    /// <see cref="UdpFallbackDelay"/> (or immediately on <c>TC=1</c>/UDP failure). Late UDP responses are used
-    /// immediately while leaving any started TCP connection opening in the pool.
+    /// When <see langword="true"/>, queries upstreams strictly over UDP first without opening speculative parallel TCP sockets,
+    /// falling back to pooled TCP only when <c>TC=1</c> truncation occurs or UDP fails/times out (or on direct TCP retry rounds).
     /// </summary>
     public bool EnableUdp { get; set; } = true;
 
-    /// <summary>Delay before launching a parallel pooled TCP fallback attempt when an upstream UDP query is still pending.</summary>
+    /// <summary>Legacy UDP fallback delay option retained for backwards-compatible configuration binding (unused when strict UDP-first awaits full <see cref="QueryTimeout"/>).</summary>
     public TimeSpan UdpFallbackDelay { get; set; } = TimeSpan.FromMilliseconds(500);
 
     /// <summary>Maximum TCP connect timeout per upstream socket open attempt.</summary>
@@ -41,7 +40,7 @@ internal sealed class DnsUpstreamOptions
     /// <summary>Per-upstream request-level throttling, even minute pacing, concurrency reservations, and live-client preemption policies.</summary>
     public DnsUpstreamThrottleOptions Throttle { get; set; } = new();
 
-    /// <summary>Adaptive TCP idle retention, RFC 8490 DSO probing, and dummy DNS keep-alive query policies.</summary>
+    /// <summary>Adaptive TCP idle retention and RFC 8490 DSO keep-alive policies.</summary>
     public DnsUpstreamKeepAliveOptions KeepAlive { get; set; } = new();
 }
 
@@ -162,24 +161,12 @@ internal sealed class DnsUpstreamKeepAliveOptions
     /// <summary>Multiplicative shrink factor (<c>0.2..0.95</c>) applied to idle/keep-alive durations upon premature TCP drops or consecutive TCP timeouts.</summary>
     public double AdaptiveShrinkFactor { get; set; } = 0.6;
 
-    /// <summary>Enables RFC 8490 DNS Stateful Operations (DSO) KeepAlive probes on idle upstream TCP connections.</summary>
+    /// <summary>
+    /// Enables RFC 8490 DNS Stateful Operations (DSO) KeepAlive probing on active upstream TCP connections
+    /// only when more than 1 non-probe query is simultaneously outstanding.
+    /// </summary>
     public bool EnableDsoProbe { get; set; } = true;
 
     /// <summary>Duration for which a remote peer known not to support RFC 8490 DSO skips repeat DSO probes (default <c>30m</c>).</summary>
     public TimeSpan DsoUnsupportedCacheTtl { get; set; } = TimeSpan.FromMinutes(30);
-
-    /// <summary>
-    /// Enables sending a lightweight standard DNS-over-TCP dummy query (<c>RD=0</c>) on idle cached upstream TCP connections
-    /// when RFC 8490 DSO is disabled or unsupported by the remote server, resetting upstream idle timers.
-    /// </summary>
-    public bool EnableDummyQuery { get; set; } = true;
-
-    /// <summary>Baseline frequency at which idle cached upstream TCP connections send dummy keep-alive DNS queries.</summary>
-    public TimeSpan DummyQueryInterval { get; set; } = TimeSpan.FromSeconds(20);
-
-    /// <summary>Target domain name queried by dummy keep-alive probes (default root <c>"."</c>).</summary>
-    public string DummyQueryName { get; set; } = ".";
-
-    /// <summary>DNS RR type mnemonic queried by dummy keep-alive probes (default <c>"NS"</c>).</summary>
-    public string DummyQueryType { get; set; } = "NS";
 }

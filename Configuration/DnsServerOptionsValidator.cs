@@ -47,6 +47,7 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         DnssecOptions dnssec = options.Dnssec ?? new DnssecOptions();
         DnsCacheOptions cache = options.Cache ?? new DnsCacheOptions();
         DnsRoutingOptions routing = options.Routing ?? new DnsRoutingOptions();
+        DnsTrafficProtectionOptions trafficProtection = options.TrafficProtection ?? new DnsTrafficProtectionOptions();
         DnsLoggingOptions logging = options.Logging ?? new DnsLoggingOptions();
 
         if (options.Listener is null) failures.Add("DnsServer.Listener section cannot be null.");
@@ -55,6 +56,7 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         if (options.Dnssec is null) failures.Add("DnsServer.Dnssec section cannot be null.");
         if (options.Cache is null) failures.Add("DnsServer.Cache section cannot be null.");
         if (options.Routing is null) failures.Add("DnsServer.Routing section cannot be null.");
+        if (options.TrafficProtection is null) failures.Add("DnsServer.TrafficProtection section cannot be null.");
         if (options.Logging is null) failures.Add("DnsServer.Logging section cannot be null.");
 
         if (listener.EnableIPv6.HasValue) options.EnableIPv6 = listener.EnableIPv6.Value;
@@ -247,27 +249,6 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         if (keepAlive.DsoUnsupportedCacheTtl < TimeSpan.Zero || keepAlive.DsoUnsupportedCacheTtl > MaxSupportedTimerDuration)
             failures.Add("Upstream.KeepAlive.DsoUnsupportedCacheTtl must be between 0 and 30 days.");
 
-        if (keepAlive.DummyQueryInterval <= TimeSpan.Zero || keepAlive.DummyQueryInterval > MaxSupportedTimerDuration)
-            failures.Add("Upstream.KeepAlive.DummyQueryInterval must be positive and <= 30 days.");
-
-        if (keepAlive.EnableDummyQuery)
-        {
-            if (string.IsNullOrWhiteSpace(keepAlive.DummyQueryName))
-            {
-                failures.Add("Upstream.KeepAlive.DummyQueryName cannot be empty when EnableDummyQuery is true (use '.' for root).");
-            }
-            else if (!DnsNameUtil.TryParseWireLabels(keepAlive.DummyQueryName, out _, out string? nameError))
-            {
-                failures.Add($"Upstream.KeepAlive.DummyQueryName '{keepAlive.DummyQueryName}' is invalid: {nameError}");
-            }
-
-            if (!DnsTypes.TryParseRecordType(keepAlive.DummyQueryType, out ushort keepAliveType) ||
-                keepAliveType is 0 or 41 or 249 or 250 or 251 or 252)
-            {
-                failures.Add($"Upstream.KeepAlive.DummyQueryType '{keepAlive.DummyQueryType}' must be a valid non-meta query RR type (e.g., 'NS', 'A', 'SOA').");
-            }
-        }
-
         // Validate DNSSEC parameters.
         if (dnssec.ClockSkewSeconds is < 0 or > 86400)
             failures.Add("Dnssec.ClockSkewSeconds must be between 0 and 86400.");
@@ -450,6 +431,46 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
                 }
             }
         }
+
+        // Validate statistical traffic protection and anomaly modeling thresholds.
+        if (trafficProtection.EwmaWindowSeconds is < 1.0 or > 86400.0)
+            failures.Add("TrafficProtection.EwmaWindowSeconds must be between 1 and 86400.");
+
+        if (trafficProtection.ClientBurstQpsThreshold is < 1.0 or > 1_000_000.0)
+            failures.Add("TrafficProtection.ClientBurstQpsThreshold must be between 1 and 1000000.");
+
+        if (trafficProtection.ClientErrorRatioThreshold is < 0.05 or > 1.0)
+            failures.Add("TrafficProtection.ClientErrorRatioThreshold must be between 0.05 and 1.0.");
+
+        if (trafficProtection.MaxMalformedPacketsPerClientWindow < 1)
+            failures.Add("TrafficProtection.MaxMalformedPacketsPerClientWindow must be >= 1.");
+
+        if (trafficProtection.MalformedClientMuteDuration < TimeSpan.Zero || trafficProtection.MalformedClientMuteDuration > MaxSupportedTimerDuration)
+            failures.Add("TrafficProtection.MalformedClientMuteDuration must be between 0 and 30 days.");
+
+        if (trafficProtection.WaterTortureSubdomainRateThreshold is < 1.0 or > 1_000_000.0)
+            failures.Add("TrafficProtection.WaterTortureSubdomainRateThreshold must be between 1 and 1000000.");
+
+        if (trafficProtection.WaterTortureFailureRatioThreshold is < 0.05 or > 1.0)
+            failures.Add("TrafficProtection.WaterTortureFailureRatioThreshold must be between 0.05 and 1.0.");
+
+        if (trafficProtection.WaterTortureDampenDuration < TimeSpan.Zero || trafficProtection.WaterTortureDampenDuration > MaxSupportedTimerDuration)
+            failures.Add("TrafficProtection.WaterTortureDampenDuration must be between 0 and 30 days.");
+
+        if (trafficProtection.DomainFailureStreakThreshold < 1)
+            failures.Add("TrafficProtection.DomainFailureStreakThreshold must be >= 1.");
+
+        if (trafficProtection.DomainFailureBaseCooldown < TimeSpan.Zero || trafficProtection.DomainFailureBaseCooldown > MaxSupportedTimerDuration)
+            failures.Add("TrafficProtection.DomainFailureBaseCooldown must be between 0 and 30 days.");
+
+        if (trafficProtection.DomainFailureMaxCooldown < trafficProtection.DomainFailureBaseCooldown || trafficProtection.DomainFailureMaxCooldown > MaxSupportedTimerDuration)
+            failures.Add("TrafficProtection.DomainFailureMaxCooldown must be >= DomainFailureBaseCooldown and <= 30 days.");
+
+        if (trafficProtection.MaxTrackedClients < 128)
+            failures.Add("TrafficProtection.MaxTrackedClients must be >= 128.");
+
+        if (trafficProtection.MaxTrackedZonesAndDomains < 256)
+            failures.Add("TrafficProtection.MaxTrackedZonesAndDomains must be >= 256.");
 
         // Validate logging and telemetry cadence.
         if (logging.TelemetryIntervalSeconds is < 0 or > 2_592_000)

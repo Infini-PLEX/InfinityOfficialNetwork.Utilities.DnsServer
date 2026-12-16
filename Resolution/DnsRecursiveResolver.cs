@@ -46,6 +46,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     private readonly IDnsRecordCache _cache;
     private readonly IDnssecValidator _dnssecValidator;
     private readonly DnsRoutingMatcher _routingMatcher;
+    private readonly DnsTrafficAnomalyModeler _anomalyModeler;
     private readonly DnsServerOptions _options;
     private readonly IPAddress _selfBindIp;
     private readonly IReadOnlyList<IPEndPoint> _predefinedUpstreamEndPoints;
@@ -57,13 +58,14 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
     /// <summary>
     /// Initializes a new <see cref="DnsRecursiveResolver"/> bound to the transport executor, health manager,
-    /// record cache, DNSSEC validator, and routing matcher.
+    /// record cache, DNSSEC validator, routing matcher, and statistical traffic anomaly modeler.
     /// </summary>
     /// <param name="transportExecutor">Simultaneous multi-server + aggressive retry upstream executor.</param>
     /// <param name="healthManager">Shared upstream endpoint health, exponential backoff, and stats manager.</param>
     /// <param name="cache">DNS RRSet, negative, delegation, and priority-tracking cache.</param>
     /// <param name="dnssecValidator">Cryptographic DNSSEC validator anchored at IANA Root KSKs.</param>
     /// <param name="routingMatcher">Compiled conditional domain and reverse-DNS routing rule matcher.</param>
+    /// <param name="anomalyModeler">Statistical EWMA client/zone/domain anomaly modeler protecting resolution paths.</param>
     /// <param name="options">Configured server options.</param>
     /// <param name="logger">Structured logger for resolution, routing, DNSSEC, scraping, and cache diagnostics.</param>
     public DnsRecursiveResolver(
@@ -72,6 +74,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         IDnsRecordCache cache,
         IDnssecValidator dnssecValidator,
         DnsRoutingMatcher routingMatcher,
+        DnsTrafficAnomalyModeler anomalyModeler,
         IOptions<DnsServerOptions> options,
         ILogger<DnsRecursiveResolver> logger)
     {
@@ -80,6 +83,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         _cache = cache ?? throw new ArgumentNullException(nameof(cache));
         _dnssecValidator = dnssecValidator ?? throw new ArgumentNullException(nameof(dnssecValidator));
         _routingMatcher = routingMatcher ?? throw new ArgumentNullException(nameof(routingMatcher));
+        _anomalyModeler = anomalyModeler ?? throw new ArgumentNullException(nameof(anomalyModeler));
         _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _selfBindIp = IPAddress.TryParse(_options.Listener.BindHost, out IPAddress? parsed)
@@ -120,7 +124,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
     /// <summary>
     /// Removes expired entries from the temporary unreachable-zone negative backoff map
-    /// and prunes stale inactive upstream health tracking entries.
+    /// and prunes stale inactive upstream health and traffic-anomaly tracking entries.
     /// </summary>
     /// <returns>Number of transient state entries evicted.</returns>
     public int ScrubTransientState()
@@ -140,6 +144,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
         int maxEndpointEntries = Math.Max(10_000, _options.Resolution.MaxUnreachableZoneCacheEntries * 2);
         removed += _healthManager.ScrubStaleEntries(maxEntries: maxEndpointEntries);
+        removed += _anomalyModeler.ScrubStaleEntries();
         return removed;
     }
 
@@ -149,8 +154,9 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     /// </summary>
     /// <param name="spec">Normalized DNS question specification.</param>
     /// <param name="dnssecOk">Whether cached DNSSEC records should be exposed in the response (<c>DO=1</c>).</param>
+    /// <param name="clientAddress">Optional remote client IP address for statistical traffic tracking.</param>
     /// <returns>Constructed <see cref="DnsMessage"/> response.</returns>
-    public DnsMessage ResolveNonRecursiveFromCacheOrReferral(DnsQuerySpec spec, bool dnssecOk = false)
+    public DnsMessage ResolveNonRecursiveFromCacheOrReferral(DnsQuerySpec spec, bool dnssecOk = false, IPAddress? clientAddress = null)
     {
         ArgumentNullException.ThrowIfNull(spec);
 
@@ -158,36 +164,52 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         bool effectiveDnssecOk = _options.Dnssec.Enabled;
         bool clientDnssecOk = _options.Dnssec.Enabled && dnssecOk;
 
-        // Track top-level domain request in lifetime ticker for priority promotion.
-        _cache.RecordDomainRequest(normalized, spec.QType, spec.QClass, effectiveDnssecOk);
+        TrafficAdmissionDecision admission = clientAddress is not null
+            ? _anomalyModeler.EvaluateQuery(clientAddress, normalized, spec.QType, isCacheHit: true)
+            : TrafficAdmissionDecision.Allowed;
+
+        // Track top-level domain request in lifetime ticker for priority promotion unless suppressed by anomaly modeling.
+        if (admission.Action != TrafficAdmissionAction.AllowNoPriorityPromotion)
+        {
+            _cache.RecordDomainRequest(normalized, spec.QType, spec.QClass, effectiveDnssecOk);
+        }
+
+        DnsMessage FinishRd0(DnsMessage msg)
+        {
+            if (clientAddress is not null)
+            {
+                _anomalyModeler.RecordOutcome(clientAddress, normalized, msg.EffectiveResponseCode, wasCacheHit: true);
+            }
+            return msg;
+        }
 
         // Serve RFC 6761/7686 special-use local domains first when enabled.
         if (_options.Resolution.EnableSpecialUseLocalDomains &&
             DnsSpecialUseHandler.TryResolveSpecialUseDomain(spec, normalized, _options.EnableIPv6, _options.Dnssec.Enabled, out DnsMessage? specialMsg))
         {
             Log_Rd0SpecialUse(normalized, DnsTypes.FormatRecordType(spec.QType));
-            return specialMsg!;
+            return FinishRd0(specialMsg!);
         }
 
         // Return immediate NOERROR NODATA for AAAA (28) queries when IPv6 is globally disabled.
         if (!_options.EnableIPv6 && spec.QType == 28)
         {
-            return DnsSpecialUseHandler.BuildSyntheticMessage(
+            return FinishRd0(DnsSpecialUseHandler.BuildSyntheticMessage(
                 spec,
                 Array.Empty<DnsResourceRecord>(),
                 Array.Empty<DnsResourceRecord>(),
                 rcode: 0,
-                dnssecStatus: _options.Dnssec.Enabled ? DnssecStatus.Insecure : DnssecStatus.Indeterminate);
+                dnssecStatus: _options.Dnssec.Enabled ? DnssecStatus.Insecure : DnssecStatus.Indeterminate));
         }
 
         // Fast-path ANY queries hitting a cached domain-wide NXDOMAIN.
         if (spec.QType == 255 && _cache.TryGetNxDomain(normalized, spec.QClass, effectiveDnssecOk, out CachedRecordResult? anyNx))
         {
             Log_Rd0NxDomainHit(normalized, anyNx!.DnssecStatus);
-            return FilterMessageToClientDo(
+            return FinishRd0(FilterMessageToClientDo(
                 DnsSpecialUseHandler.BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), anyNx.AuthorityRecords, 3, dnssecStatus: anyNx.DnssecStatus),
                 spec.QType,
-                clientDnssecOk);
+                clientDnssecOk));
         }
 
         // Check exact positive or negative cache entries for non-ANY queries.
@@ -202,27 +224,27 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                     spec.QType,
                     clientDnssecOk);
 
-                return _options.Cache.MaximizeNamespaceResponses
+                return FinishRd0(_options.Cache.MaximizeNamespaceResponses
                     ? EnrichMessageWithNamespaceRecords(normalized, spec, baseMsg, clientDnssecOk)
-                    : baseMsg;
+                    : baseMsg);
             }
 
             if (cached.Kind == CachedResultKind.NxDomain)
             {
                 Log_Rd0NxDomainHit(normalized, cached.DnssecStatus);
-                return FilterMessageToClientDo(
+                return FinishRd0(FilterMessageToClientDo(
                     DnsSpecialUseHandler.BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), cached.AuthorityRecords, 3, dnssecStatus: cached.DnssecStatus),
                     spec.QType,
-                    clientDnssecOk);
+                    clientDnssecOk));
             }
 
             if (cached.Kind == CachedResultKind.NoData)
             {
                 Log_Rd0NoDataHit(normalized, DnsTypes.FormatRecordType(spec.QType), cached.DnssecStatus);
-                return FilterMessageToClientDo(
+                return FinishRd0(FilterMessageToClientDo(
                     DnsSpecialUseHandler.BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), cached.AuthorityRecords, 0, dnssecStatus: cached.DnssecStatus),
                     spec.QType,
-                    clientDnssecOk);
+                    clientDnssecOk));
             }
         }
 
@@ -274,13 +296,13 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
         Log_Rd0Referral(normalized, zoneCut, authorityNs.Count, additionals.Count);
 
-        return DnsSpecialUseHandler.BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), authorityNs, rcode: 0, additionals);
+        return FinishRd0(DnsSpecialUseHandler.BuildSyntheticMessage(spec, Array.Empty<DnsResourceRecord>(), authorityNs, rcode: 0, additionals));
     }
 
     /// <summary>
     /// Resolves a client DNS query asynchronously within <paramref name="totalBudget"/>, tracking lifetime domain request
     /// tickers (promoting frequent domains onto the Priority Domain List and scheduling background zone scraping),
-    /// validating DNSSEC chains, chasing CNAME/DNAME aliases, and enriching replies from cached namespace records.
+    /// applying statistical anomaly dampening, validating DNSSEC chains, chasing CNAME/DNAME aliases, and enriching replies from cached namespace records.
     /// </summary>
     /// <param name="spec">Query question specification.</param>
     /// <param name="useEdns">Whether to advertise EDNS0 upstream.</param>
@@ -289,6 +311,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <param name="totalBudget">Overall resolution wall-clock budget.</param>
     /// <param name="cancellationToken">Server/client cancellation token.</param>
     /// <param name="checkingDisabled">Whether client set <c>CD=1</c> disabling <c>Bogus</c> rejection.</param>
+    /// <param name="clientAddress">Optional remote client IP address for statistical anomaly modeling and dampening.</param>
     /// <returns>Complete <see cref="RecursiveResolutionResult"/> with attribution metrics.</returns>
     public async Task<RecursiveResolutionResult> ResolveAsync(
         DnsQuerySpec spec,
@@ -297,7 +320,8 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         TimeSpan perExchangeTimeout,
         TimeSpan totalBudget,
         CancellationToken cancellationToken,
-        bool checkingDisabled = false)
+        bool checkingDisabled = false,
+        IPAddress? clientAddress = null)
     {
         ArgumentNullException.ThrowIfNull(spec);
 
@@ -320,6 +344,34 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 Array.Empty<string>());
         }
 
+        string normalized = DnsNameUtil.NormalizeFqdn(spec.DomainName);
+        bool effectiveDnssecOk = _options.Dnssec.Enabled;
+        bool effectiveClientDnssecOk = _options.Dnssec.Enabled && dnssecOk;
+
+        // Probe local special-use/cache status quickly before evaluating statistical dampening so valid cached traffic always serves fast.
+        bool isFastLocalHit =
+            (_options.Resolution.EnableSpecialUseLocalDomains &&
+             DnsSpecialUseHandler.TryResolveSpecialUseDomain(spec, normalized, _options.EnableIPv6, _options.Dnssec.Enabled, out _)) ||
+            (!_options.EnableIPv6 && spec.QType == 28) ||
+            (spec.QType == 255 && _cache.TryGetNxDomain(normalized, spec.QClass, effectiveDnssecOk, out _)) ||
+            (spec.QType != 255 && TryLookupCacheWithDname(normalized, spec.QType, spec.QClass, effectiveDnssecOk, out _));
+
+        TrafficAdmissionDecision admission = clientAddress is not null
+            ? _anomalyModeler.EvaluateQuery(clientAddress, normalized, spec.QType, isFastLocalHit)
+            : TrafficAdmissionDecision.Allowed;
+
+        if (admission.Action == TrafficAdmissionAction.DampenReject)
+        {
+            return new RecursiveResolutionResult(
+                BuildServfailMessage(spec),
+                FromCache: false,
+                Coalesced: false,
+                FinalResponder: null,
+                NetworkQueries: 0,
+                TimeSpan.Zero,
+                Array.Empty<string>());
+        }
+
         long resId = Interlocked.Increment(ref _nextResolutionSeq);
         using IDisposable scope = DnsRequestContextAccessor.Push(
             _logger,
@@ -333,16 +385,16 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
         var metrics = new ResolutionMetrics();
         long startTicks = Environment.TickCount64;
-        string normalized = DnsNameUtil.NormalizeFqdn(spec.DomainName);
-        bool effectiveDnssecOk = _options.Dnssec.Enabled;
-        bool effectiveClientDnssecOk = _options.Dnssec.Enabled && dnssecOk;
 
         // Register active client demand and LiveClient priority so background scrapes/refreshes yield and defer cleanly.
         using IDisposable priorityScope = UpstreamRequestContext.BeginScope(UpstreamRequestPriority.LiveClient);
         using IDisposable clientActivityScope = _healthManager.EnterClientActivityScope(normalized);
 
-        // Track every client-requested domain; priority threshold promotion automatically triggers background channel scraping.
-        _cache.RecordDomainRequest(normalized, spec.QType, spec.QClass, effectiveDnssecOk);
+        // Track non-suppressed client requests; priority promotion triggers background channel scraping when enabled.
+        if (admission.Action == TrafficAdmissionAction.Allow)
+        {
+            _cache.RecordDomainRequest(normalized, spec.QType, spec.QClass, effectiveDnssecOk);
+        }
 
         try
         {
@@ -351,6 +403,10 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 DnsSpecialUseHandler.TryResolveSpecialUseDomain(spec, normalized, _options.EnableIPv6, _options.Dnssec.Enabled, out DnsMessage? specialMsg))
             {
                 Log_SpecialUseResolved(normalized, DnsTypes.FormatRecordType(spec.QType));
+                if (clientAddress is not null)
+                {
+                    _anomalyModeler.RecordOutcome(clientAddress, normalized, specialMsg!.EffectiveResponseCode, wasCacheHit: true);
+                }
 
                 return new RecursiveResolutionResult(
                     specialMsg!,
@@ -371,6 +427,11 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                     Array.Empty<DnsResourceRecord>(),
                     rcode: 0,
                     dnssecStatus: _options.Dnssec.Enabled ? DnssecStatus.Insecure : DnssecStatus.Indeterminate);
+
+                if (clientAddress is not null)
+                {
+                    _anomalyModeler.RecordOutcome(clientAddress, normalized, 0, wasCacheHit: true);
+                }
 
                 return new RecursiveResolutionResult(
                     noIpv6Msg,
@@ -397,6 +458,11 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             if (budgetCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
                 Log_ResolutionTimedOut(Math.Round(totalBudget.TotalSeconds, 1), spec.DomainName, DnsTypes.FormatRecordType(spec.QType));
+                if (clientAddress is not null)
+                {
+                    _anomalyModeler.RecordOutcome(clientAddress, normalized, rcode: 2, wasCacheHit: false);
+                }
+
                 return new RecursiveResolutionResult(
                     BuildServfailMessage(spec),
                     FromCache: false,
@@ -416,6 +482,10 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
                     var question = new DnsQuestion(normalized, spec.QType, spec.QClass);
                     DnsMessage bogusError = DnsMessage.CreateError(question, rcode: 2, DnssecStatus.Bogus);
+                    if (clientAddress is not null)
+                    {
+                        _anomalyModeler.RecordOutcome(clientAddress, normalized, rcode: 2, wasCacheHit: false);
+                    }
 
                     return new RecursiveResolutionResult(
                         bogusError,
@@ -447,6 +517,11 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 message = ApplyMinimumRecordTtl(message);
             }
 
+            if (clientAddress is not null)
+            {
+                _anomalyModeler.RecordOutcome(clientAddress, normalized, message.EffectiveResponseCode, fromCache);
+            }
+
             return new RecursiveResolutionResult(
                 message,
                 FromCache: fromCache,
@@ -459,6 +534,11 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             Log_ResolutionTimedOut(Math.Round(totalBudget.TotalSeconds, 1), spec.DomainName, DnsTypes.FormatRecordType(spec.QType));
+            if (clientAddress is not null)
+            {
+                _anomalyModeler.RecordOutcome(clientAddress, normalized, rcode: 2, wasCacheHit: false);
+            }
+
             return new RecursiveResolutionResult(
                 BuildServfailMessage(spec),
                 FromCache: false,
@@ -479,8 +559,8 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     /// <param name="qclass">16-bit DNS class code.</param>
     /// <param name="dnssecOk">Effective DNSSEC partition flag.</param>
     /// <param name="cancellationToken">Scrubber shutdown cancellation token.</param>
-    /// <returns>A task representing completion of the proactive refresh.</returns>
-    public async Task RefreshCachedRecordAsync(
+    /// <returns><see langword="true"/> if upstream resolution succeeded cleanly; <see langword="false"/> on failure or timeout.</returns>
+    public async Task<bool> RefreshCachedRecordAsync(
         string domainName,
         ushort qtype,
         ushort qclass,
@@ -489,14 +569,14 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
     {
         if (!_options.EnableIPv6 && qtype == 28)
         {
-            return;
+            return true;
         }
 
         string normalized = DnsNameUtil.NormalizeFqdn(domainName);
         if (_options.Resolution.EnableSpecialUseLocalDomains &&
             DnsSpecialUseHandler.TryResolveSpecialUseDomain(new DnsQuerySpec(normalized, qtype, qclass), normalized, _options.EnableIPv6, _options.Dnssec.Enabled, out _))
         {
-            return;
+            return true;
         }
 
         long resId = Interlocked.Increment(ref _nextResolutionSeq);
@@ -566,10 +646,13 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 refreshed.NetworkQueries,
                 refreshed.LastResponder?.ToString() ?? "none",
                 refreshed.IsFailure);
+
+            return !refreshed.IsFailure && refreshed.Message.DnssecStatus != DnssecStatus.Bogus;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             Log_PriorityRefreshTimedOut(normalized, DnsTypes.FormatRecordType(qtype));
+            return false;
         }
     }
 
@@ -2099,6 +2182,10 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         (string zoneCut, List<NsTarget> zoneServers) = FindClosestDelegation(qname, qtype);
         Log_IterativeStarting(qname, DnsTypes.FormatRecordType(qtype), zoneCut, zoneServers.Count, nsDepth);
 
+        bool isBackgroundWork = isScrapeRequest || UpstreamRequestContext.Current != UpstreamRequestPriority.LiveClient;
+        bool startedFromCachedDelegation = !string.Equals(zoneCut, ".", StringComparison.Ordinal);
+        bool retriedFromRoot = false;
+
         int maxDelegationHops = Math.Max(1, _options.Resolution.MaxDelegationHops);
         int maxNsResolutionDepth = Math.Max(0, _options.Resolution.MaxNsResolutionDepth);
         int maxUnreachableZoneEntries = Math.Max(100, _options.Resolution.MaxUnreachableZoneCacheEntries);
@@ -2111,12 +2198,12 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 return BuildFailureStepResult(wireSpec, totalNetworkQueries, null, "Iterative lookup canceled.");
             }
 
-            if (isScrapeRequest &&
+            if (isBackgroundWork &&
                 unreachableZoneTtlMs > 0 &&
                 _unreachableZoneCache.TryGetValue(zoneCut, out long unreachableUntil) &&
                 Environment.TickCount64 < unreachableUntil)
             {
-                return BuildFailureStepResult(wireSpec, totalNetworkQueries, null, $"All nameservers for zone '{zoneCut}' recently failed (cached unreachable for scrapes).");
+                return BuildFailureStepResult(wireSpec, totalNetworkQueries, null, $"All nameservers for zone '{zoneCut}' recently failed (cached unreachable for background queries).");
             }
 
             (List<IPEndPoint> candidateEndPoints, bool hasUncachedNsNames) = await ResolveZoneEndPointsAsync(
@@ -2131,6 +2218,19 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
             if (candidateEndPoints.Count == 0)
             {
+                if (!isBackgroundWork &&
+                    startedFromCachedDelegation &&
+                    !retriedFromRoot &&
+                    !cancellationToken.IsCancellationRequested)
+                {
+                    _cache.RemoveDelegation(zoneCut);
+                    zoneCut = ".";
+                    zoneServers = RootHints.GetRootServers(_options.EnableIPv6);
+                    startedFromCachedDelegation = false;
+                    retriedFromRoot = true;
+                    continue;
+                }
+
                 Log_NoReachableZoneIps(zoneCut, qname);
                 return BuildFailureStepResult(wireSpec, totalNetworkQueries, null, $"No reachable nameserver IPs for zone '{zoneCut}'.");
             }
@@ -2186,9 +2286,22 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
 
             if (acceptedResponse is null || respondingServer is null)
             {
+                if (!isBackgroundWork &&
+                    startedFromCachedDelegation &&
+                    !retriedFromRoot &&
+                    !cancellationToken.IsCancellationRequested)
+                {
+                    _cache.RemoveDelegation(zoneCut);
+                    zoneCut = ".";
+                    zoneServers = RootHints.GetRootServers(_options.EnableIPv6);
+                    startedFromCachedDelegation = false;
+                    retriedFromRoot = true;
+                    continue;
+                }
+
                 string reason = lastErr ?? "no valid response";
                 Log_AllZoneServersFailed(zoneCut, qname, reason);
-                if (isScrapeRequest &&
+                if (isBackgroundWork &&
                     unreachableZoneTtlMs > 0 &&
                     !cancellationToken.IsCancellationRequested &&
                     !string.Equals(zoneCut, ".", StringComparison.Ordinal))
