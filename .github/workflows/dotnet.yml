@@ -1,26 +1,50 @@
-# This workflow will build a .NET project
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-net
-
-name: .NET
+name: .NET Build, Publish & Release
 
 on:
   push:
     branches: [ "main" ]
+    tags: [ 'v*' ] # Triggers a release automatically when you push a tag like v1.0.0
   pull_request:
     branches: [ "main" ]
 
 jobs:
-  build:
-
+  build-and-publish:
     runs-on: ubuntu-latest
 
     steps:
     - uses: actions/checkout@v4
+
     - name: Setup .NET
       uses: actions/setup-dotnet@v4
       with:
         dotnet-version: 10.0.x
+
     - name: Restore dependencies
       run: dotnet restore
+
     - name: Build
-      run: dotnet build --no-restore
+      run: dotnet build --no-restore -c Release
+
+    - name: Publish with Profile
+      run: dotnet publish -p:PublishProfile=LinuxX64Profile -c Release
+
+    # Note: Check your LinuxX64Profile.pubxml to see where it outputs files. 
+    # By default, publish output often goes to bin/Release/net10.0/publish/ (or similar).
+    # This packs it into a neat zip file for release.
+    - name: Zip Published Output
+      run: |
+        cd bin/Release/net10.0/publish # Adjust this path if your pubxml outputs somewhere else!
+        zip -r ../../../dns-server-linux-x64.zip .
+
+    - name: Upload Build Artifacts (Downloadable in GitHub UI)
+      uses: actions/upload-artifact@v4
+      with:
+        name: dns-server-linux-x64
+        path: dns-server-linux-x64.zip
+
+    - name: Publish Release to GitHub
+      uses: softprops/action-gh-release@v2
+      if: startsWith(github.ref, 'refs/tags/') # Only runs when you push a v* tag
+      with:
+        files: dns-server-linux-x64.zip
+        generate_release_notes: true # Gemini didn't write this, GitHub actually does it automatically
