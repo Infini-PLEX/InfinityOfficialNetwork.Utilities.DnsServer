@@ -228,6 +228,20 @@ internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOpti
         if (throttle.ClientTrafficQuietWindow < TimeSpan.Zero || throttle.ClientTrafficQuietWindow > MaxSupportedTimerDuration)
             failures.Add("Upstream.Throttle.ClientTrafficQuietWindow must be between 0 and 30 days.");
 
+        if (throttle.StatisticalEpochDuration < TimeSpan.FromSeconds(1) || throttle.StatisticalEpochDuration > TimeSpan.FromHours(1))
+            failures.Add("Upstream.Throttle.StatisticalEpochDuration must be between 1 second and 1 hour.");
+
+        if (throttle.StatisticalMinSamplesPerEpoch < 1 || throttle.StatisticalMinSamplesPerEpoch > 1000)
+            failures.Add("Upstream.Throttle.StatisticalMinSamplesPerEpoch must be between 1 and 1000.");
+
+        if (throttle.StatisticalMinAdaptiveRpm < 1)
+            failures.Add("Upstream.Throttle.StatisticalMinAdaptiveRpm must be >= 1.");
+
+        if (double.IsNaN(throttle.StatisticalFailurePenaltyExponent) ||
+            double.IsInfinity(throttle.StatisticalFailurePenaltyExponent) ||
+            throttle.StatisticalFailurePenaltyExponent is < 0.5 or > 5.0)
+            failures.Add("Upstream.Throttle.StatisticalFailurePenaltyExponent must be between 0.5 and 5.0.");
+
         DnsUpstreamKeepAliveOptions keepAlive = upstream.KeepAlive ?? new DnsUpstreamKeepAliveOptions();
         if (upstream.KeepAlive is null) failures.Add("DnsServer.Upstream.KeepAlive section cannot be null.");
 

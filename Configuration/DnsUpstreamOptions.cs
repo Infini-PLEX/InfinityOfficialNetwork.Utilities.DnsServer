@@ -103,6 +103,35 @@ internal sealed class DnsUpstreamThrottleOptions
 
     /// <summary>Enqueues live client TCP requests strictly ahead of queued background scrape/refresh items inside pooled TCP workers.</summary>
     public bool PrioritizeLiveRequestsInTcpPool { get; set; } = true;
+
+    /// <summary>
+    /// Enables per-upstream statistical goodput optimization across rate regimes and latency inflation tracking
+    /// to converge each upstream server on the spread request rate that maximizes successful completions per minute.
+    /// </summary>
+    public bool StatisticalRateModelingEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Time-unit observation epoch over which per-upstream send rate, success probability, goodput, and queueing latency
+    /// are statistically evaluated (default <c>10s</c>).
+    /// </summary>
+    public TimeSpan StatisticalEpochDuration { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Minimum completed upstream samples required before scoring and updating the rate-regime curve for an epoch (default <c>5</c>).
+    /// </summary>
+    public int StatisticalMinSamplesPerEpoch { get; set; } = 5;
+
+    /// <summary>
+    /// Minimum adaptive background request-per-minute floor permitted when statistical modeling throttles a severely
+    /// rate-limited or congested upstream server (default <c>6</c> RPM).
+    /// </summary>
+    public int StatisticalMinAdaptiveRpm { get; set; } = 6;
+
+    /// <summary>
+    /// Exponent weighting success probability inside statistical rate utility (<c>Goodput * SuccessProb^exponent</c>)
+    /// so servers with rate-limit cliffs back off to peak-goodput sustainable rates cleanly (default <c>1.5</c>).
+    /// </summary>
+    public double StatisticalFailurePenaltyExponent { get; set; } = 1.5;
 }
 
 /// <summary>

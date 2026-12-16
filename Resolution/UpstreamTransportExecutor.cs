@@ -143,10 +143,10 @@ internal sealed partial class UpstreamTransportExecutor
             }
 
             bool isFinalRound = round == maxRetries;
-            List<IPEndPoint> ranked = _healthManager.RankCandidates(candidates, preferUdp: _options.Upstream.EnableUdp);
-            if (round > 0 && ranked.Count > 1)
+            List<IPEndPoint> ranked = _healthManager.RankCandidates(candidates, preferUdp: _options.Upstream.EnableUdp, effectivePriority);
+            if (isLiveClient && round > 0 && ranked.Count > 1)
             {
-                // Rotate starting endpoint across retry rounds so retries explore fresh paths instead of repeating the same leader.
+                // Rotate starting endpoint across live retry rounds so retries explore fresh paths instead of repeating the same leader.
                 int offset = round % ranked.Count;
                 if (offset > 0)
                 {
@@ -281,6 +281,49 @@ internal sealed partial class UpstreamTransportExecutor
             }
 
             IPEndPoint ep = rankedCandidates[i];
+            if (i < rankedCandidates.Count - 1)
+            {
+                long checkNow = Environment.TickCount64;
+                long currentWaitMs = _healthManager.GetEstimatedBackgroundWaitMs(ep, priority, checkNow);
+                if (currentWaitMs > 0L)
+                {
+                    int bestIdx = i;
+                    long bestWaitMs = currentWaitMs;
+                    bool bestBlocked = _healthManager.IsBackedOff(ep, checkNow) ||
+                                       (!_options.Upstream.EnableUdp && _healthManager.IsTcpRejected(ep, checkNow)) ||
+                                       _healthManager.IsTcpDisabled(ep, checkNow);
+
+                    for (int j = i + 1; j < rankedCandidates.Count; j++)
+                    {
+                        IPEndPoint alt = rankedCandidates[j];
+                        bool altBlocked = _healthManager.IsBackedOff(alt, checkNow) ||
+                                          (!_options.Upstream.EnableUdp && _healthManager.IsTcpRejected(alt, checkNow)) ||
+                                          _healthManager.IsTcpDisabled(alt, checkNow);
+                        long altWaitMs = _healthManager.GetEstimatedBackgroundWaitMs(alt, priority, checkNow);
+
+                        bool betterHealth = bestBlocked && !altBlocked;
+                        bool sameHealthShorterWait = (bestBlocked == altBlocked) && altWaitMs < bestWaitMs;
+                        if (betterHealth || sameHealthShorterWait)
+                        {
+                            bestIdx = j;
+                            bestWaitMs = altWaitMs;
+                            bestBlocked = altBlocked;
+                            if (!bestBlocked && bestWaitMs == 0L)
+                            {
+                                break;
+                            }
+                        }
+                    }
+
+                    if (bestIdx != i)
+                    {
+                        (rankedCandidates[i], rankedCandidates[bestIdx]) = (rankedCandidates[bestIdx], rankedCandidates[i]);
+                        ep = rankedCandidates[i];
+                        _healthManager.MarkBackgroundCandidateSelected(ep);
+                    }
+                }
+            }
+
             EndpointAttemptOutcome outcome = await QueryOneEndpointAsync(
                 ep,
                 zoneCutLabel,
@@ -561,7 +604,8 @@ internal sealed partial class UpstreamTransportExecutor
             }
 
             string failReason = exchange.ErrorMessage ?? exchange.Status.ToString();
-            _healthManager.RecordEndpointFailure(ep, failReason, priority);
+            bool isTransportOverload = exchange.Status != TcpWorkerExchangeStatus.ProtocolError;
+            _healthManager.RecordEndpointFailure(ep, failReason, priority, isOverload: isTransportOverload);
             bool udpFailed = _options.Upstream.EnableUdp && !forceDirectTcp &&
                              exchange.Status is TcpWorkerExchangeStatus.TimedOut or TcpWorkerExchangeStatus.ConnectFailed or TcpWorkerExchangeStatus.ConnectRefused or TcpWorkerExchangeStatus.ConnectionBroken;
             return EndpointAttemptOutcome.Failed(ep, rttMs, failReason, sawEdnsRejection: false, isTerminalRefusal: false, sawUdpTimeoutOrFailure: udpFailed);
@@ -583,8 +627,9 @@ internal sealed partial class UpstreamTransportExecutor
         uint rcode = queryResult.Message.EffectiveResponseCode;
         bool sawEdnsReject = useEdns && rcode is 1 or 4 or 16;
         bool isTerminalRefusal = rcode is 4 or 5;
+        bool isOverloadRejection = rcode is 2 or 5;
         string rejectReason = validationErr ?? "Rejected invalid upstream DNS response";
-        _healthManager.RecordEndpointFailure(ep, rejectReason, priority);
+        _healthManager.RecordEndpointFailure(ep, rejectReason, priority, isOverload: isOverloadRejection);
         Log_UpstreamResponseRejected(ep, zoneCutLabel, wireSpec.DomainName, rejectReason);
         return EndpointAttemptOutcome.Failed(ep, rttMs, rejectReason, sawEdnsReject, isTerminalRefusal, sawUdpTimeoutOrFailure: false);
     }

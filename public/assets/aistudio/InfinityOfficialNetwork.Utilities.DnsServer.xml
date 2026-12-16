@@ -1645,6 +1645,35 @@
         <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamThrottleOptions.PrioritizeLiveRequestsInTcpPool">
             <summary>Enqueues live client TCP requests strictly ahead of queued background scrape/refresh items inside pooled TCP workers.</summary>
         </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamThrottleOptions.StatisticalRateModelingEnabled">
+            <summary>
+            Enables per-upstream statistical goodput optimization across rate regimes and latency inflation tracking
+            to converge each upstream server on the spread request rate that maximizes successful completions per minute.
+            </summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamThrottleOptions.StatisticalEpochDuration">
+            <summary>
+            Time-unit observation epoch over which per-upstream send rate, success probability, goodput, and queueing latency
+            are statistically evaluated (default <c>10s</c>).
+            </summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamThrottleOptions.StatisticalMinSamplesPerEpoch">
+            <summary>
+            Minimum completed upstream samples required before scoring and updating the rate-regime curve for an epoch (default <c>5</c>).
+            </summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamThrottleOptions.StatisticalMinAdaptiveRpm">
+            <summary>
+            Minimum adaptive background request-per-minute floor permitted when statistical modeling throttles a severely
+            rate-limited or congested upstream server (default <c>6</c> RPM).
+            </summary>
+        </member>
+        <member name="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamThrottleOptions.StatisticalFailurePenaltyExponent">
+            <summary>
+            Exponent weighting success probability inside statistical rate utility (<c>Goodput * SuccessProb^exponent</c>)
+            so servers with rate-limit cliffs back off to peak-goodput sustainable rates cleanly (default <c>1.5</c>).
+            </summary>
+        </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamRetryOptions">
             <summary>
             Nested retry and endpoint health backoff configuration under <c>DnsServer:Upstream:Retry</c>.
@@ -6493,6 +6522,71 @@
             <param name="ipv6">IPv6 address literal.</param>
             <returns>Initialized <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Caching.NsTarget"/> with dual-stack glue.</returns>
         </member>
+        <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamRateModel">
+            <summary>
+            Lightweight per-upstream statistical rate-regime and goodput optimizer tracking response probability,
+            queueing latency inflation against baseline RTT, and net goodput across logarithmically spaced RPM buckets
+            to converge each upstream server on the spread request rate that maximizes successful completions per minute.
+            </summary>
+            <remarks>
+            <para>
+            <b>Purpose:</b> Replaces blind static multipliers on congested or rate-limited nameservers with
+            multi-regime utility scoring (<c>Goodput * SuccessProb^gamma / QueueLatencyPenalty</c>), shock detection on
+            overload streaks, and UCB-style exploration back toward higher throughput when servers recover.
+            </para>
+            <para>
+            <b>Contract:</b> All methods execute in constant O(1) time without heap allocations after initialization and
+            must be invoked while holding the owning <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.EndpointHealthEntry.StateLock"/>.
+            </para>
+            </remarks>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamRateModel.#ctor">
+            <summary>
+            Initializes a new <see cref="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamRateModel"/> with neutral prior regime estimates.
+            </summary>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamRateModel.RecordSuccess(System.Double,System.Boolean,System.Int32,InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamThrottleOptions,System.Int64)">
+            <summary>
+            Records one completed valid upstream response into the active statistical observation epoch,
+            updating healthy minimum RTT baseline and triggering epoch scoring when the time/sample threshold is met.
+            </summary>
+            <param name="rttMs">Observed round-trip time in milliseconds.</param>
+            <param name="isHighLatency">Whether the observed RTT exceeded the configured high-latency threshold.</param>
+            <param name="configuredMaxRpm">Configured maximum background RPM ceiling (<c>0</c> if uncapped).</param>
+            <param name="throttle">Active upstream throttle configuration.</param>
+            <param name="nowTicks">Current monotonic millisecond clock (<see cref="P:System.Environment.TickCount64"/>).</param>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamRateModel.RecordFailure(System.Boolean,System.Int32,InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamThrottleOptions,System.Int64)">
+            <summary>
+            Records a failed upstream attempt into the active statistical epoch, differentiating overload/rate-limit signals
+            (timeouts, connection resets/refusals, <c>SERVFAIL</c>, <c>REFUSED</c>) from soft protocol/referral mismatches.
+            </summary>
+            <param name="isOverload"><see langword="true"/> for timeout, transport, or <c>SERVFAIL</c>/<c>REFUSED</c> overload signals.</param>
+            <param name="configuredMaxRpm">Configured maximum background RPM ceiling (<c>0</c> if uncapped).</param>
+            <param name="throttle">Active upstream throttle configuration.</param>
+            <param name="nowTicks">Current monotonic millisecond clock (<see cref="P:System.Environment.TickCount64"/>).</param>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamRateModel.GetEffectiveOptimalRpm(System.Int32,InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamThrottleOptions,System.Int64)">
+            <summary>
+            Computes the effective statistically optimal background requests-per-minute target for this upstream endpoint,
+            applying gradual idle relaxation when an endpoint has been quiet.
+            Returns <c>0.0</c> when <paramref name="configuredBaseBgRpm"/> is <c>0</c> and no congestion constraint has been learned.
+            </summary>
+            <param name="configuredBaseBgRpm">Configured baseline background RPM limit (<c>0</c> if uncapped).</param>
+            <param name="throttle">Active upstream throttle configuration.</param>
+            <param name="nowTicks">Current monotonic millisecond clock (<see cref="P:System.Environment.TickCount64"/>).</param>
+            <returns>Effective background RPM cap, or <c>0.0</c> when unconstrained.</returns>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamRateModel.GetMetrics(System.Int32,InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamThrottleOptions,System.Int64)">
+            <summary>
+            Returns the endpoint's current modeled optimal RPM capacity and predicted request success probability
+            (<c>0.0..1.0</c>) for capacity-weighted background load spreading.
+            </summary>
+            <param name="configuredBaseBgRpm">Configured baseline background RPM limit (<c>0</c> if uncapped).</param>
+            <param name="throttle">Active upstream throttle configuration.</param>
+            <param name="nowTicks">Current monotonic millisecond clock (<see cref="P:System.Environment.TickCount64"/>).</param>
+            <returns>Tuple of <c>OptimalRpm</c> and <c>PredictedSuccessRate</c>.</returns>
+        </member>
         <member name="T:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager">
             <summary>
             Thread-safe singleton manager tracking per-upstream <see cref="T:System.Net.IPEndPoint"/> health telemetry,
@@ -6636,42 +6730,72 @@
             <param name="socketError">Optional OS socket error code.</param>
             <param name="socketAgeMs">Observed lifetime of the TCP socket in milliseconds when dropped or timed out.</param>
         </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.GetStatisticalRateMetrics(System.Net.IPEndPoint)">
+            <summary>
+            Returns the modeled optimal background requests-per-minute capacity and predicted request success probability
+            (<c>0.0..1.0</c>) for <paramref name="endPoint"/>.
+            </summary>
+            <param name="endPoint">Target upstream server endpoint.</param>
+            <returns>Tuple containing modeled <c>OptimalRpm</c> and <c>PredictedSuccessRate</c>.</returns>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.GetEstimatedBackgroundWaitMs(System.Net.IPEndPoint,InfinityOfficialNetwork.Utilities.DnsServer.Models.UpstreamRequestPriority,System.Int64)">
+            <summary>
+            Estimates the remaining delay in milliseconds before <paramref name="endPoint"/> can immediately issue
+            another network request at <paramref name="priority"/> without waiting on per-endpoint concurrency,
+            sliding-window RPM, or leaky-bucket minute spreading gates.
+            </summary>
+            <param name="endPoint">Target upstream server endpoint.</param>
+            <param name="priority">Execution priority tier of the pending request.</param>
+            <param name="nowTicks">Current monotonic millisecond clock (<see cref="P:System.Environment.TickCount64"/>).</param>
+            <returns><c>0</c> when immediately ready; otherwise positive estimated wait duration in milliseconds.</returns>
+        </member>
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.MarkBackgroundCandidateSelected(System.Net.IPEndPoint)">
+            <summary>
+            Advances the global background dispatch sequence cursor on <paramref name="endPoint"/> so concurrent
+            workers spread domains across sibling servers instead of piling onto index zero.
+            </summary>
+            <param name="endPoint">Selected upstream server endpoint.</param>
+        </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.RecordEndpointSuccess(System.Net.IPEndPoint,System.Double,InfinityOfficialNetwork.Utilities.DnsServer.Models.UpstreamRequestPriority)">
             <summary>
             Records a valid upstream query completion, updating cumulative success stats, EWMA latency,
-            resetting exponential failure backoff for live client traffic, and adjusting the adaptive
-            background throttle multiplier based on observed latency vs
-            <see cref="P:InfinityOfficialNetwork.Utilities.DnsServer.Configuration.DnsUpstreamThrottleOptions.AdaptiveHighLatencyThresholdMs"/>.
+            per-endpoint statistical goodput modeling, live failure backoff reset, and adaptive throttle multiplier recovery.
             </summary>
             <param name="endPoint">Responding upstream endpoint.</param>
             <param name="rttMs">Observed round-trip latency in milliseconds.</param>
             <param name="priority">Execution priority tier of the completed request.</param>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.RecordEndpointFailure(System.Net.IPEndPoint,System.String,InfinityOfficialNetwork.Utilities.DnsServer.Models.UpstreamRequestPriority)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.RecordEndpointFailure(System.Net.IPEndPoint,System.String,InfinityOfficialNetwork.Utilities.DnsServer.Models.UpstreamRequestPriority,System.Boolean)">
             <summary>
             Records an upstream query or response-validation failure (<c>SERVFAIL</c>, <c>REFUSED</c>, timeout, drop, etc.),
-            decaying adaptive background rates and advancing exponential health backoff for live queries while isolating
-            background refresh/scrape traffic from poisoning live client endpoint selection.
+            feeding the per-endpoint statistical goodput model, decaying adaptive background rates, and advancing
+            exponential health backoff for live queries while isolating background traffic from poisoning live selection.
             </summary>
             <param name="endPoint">Failing upstream endpoint.</param>
             <param name="reason">Concise failure summary.</param>
             <param name="priority">Execution priority tier of the failed request.</param>
+            <param name="isOverload"><see langword="true"/> if failure signals timeout, drop, or overload/rate-limit rejection.</param>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.RecordEndpointFailure(System.Net.IPEndPoint,System.String,System.Boolean)">
             <summary>
-            Convenience overload forwarding to <see cref="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.RecordEndpointFailure(System.Net.IPEndPoint,System.String,InfinityOfficialNetwork.Utilities.DnsServer.Models.UpstreamRequestPriority)"/>.
+            Convenience overload forwarding to <see cref="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.RecordEndpointFailure(System.Net.IPEndPoint,System.String,InfinityOfficialNetwork.Utilities.DnsServer.Models.UpstreamRequestPriority,System.Boolean)"/>.
             </summary>
             <param name="endPoint">Failing upstream endpoint.</param>
             <param name="reason">Concise failure summary.</param>
             <param name="isScrapeRequest">Whether the failure occurred during background scraping.</param>
         </member>
-        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.RankCandidates(System.Collections.Generic.IReadOnlyList{System.Net.IPEndPoint},System.Boolean)">
+        <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.RankCandidates(System.Collections.Generic.IReadOnlyList{System.Net.IPEndPoint},System.Boolean,InfinityOfficialNetwork.Utilities.DnsServer.Models.UpstreamRequestPriority,System.Boolean)">
             <summary>
-            Ranks candidate upstream endpoints for the next dispatch round by prioritizing healthy (non-backed-off)
-            and non-TCP-rejected servers ordered by EWMA RTT plus tie-breaker jitter, leaving backed-off/rejected servers last.
+            Ranks candidate upstream endpoints for the next dispatch round:
+            <list type="bullet">
+            <item><description><b>Live client traffic:</b> prefers healthy non-backed-off endpoints ordered by EWMA RTT and tie-breaker jitter.</description></item>
+            <item><description><b>Background refresh/scrape traffic:</b> spreads domains and queries evenly across all healthy ready peers weighted by per-server statistical goodput capacity, immediate readiness (<c>WaitMs == 0</c>), and least-recently-dispatched sequence.</description></item>
+            </list>
             </summary>
             <param name="candidates">Candidate upstream endpoints.</param>
             <param name="preferUdp">Whether UDP is enabled as primary transport (reduces TCP-rejection penalty slightly when UDP can handle traffic).</param>
+            <param name="priority">Execution priority tier driving ranking policy.</param>
+            <param name="advanceDispatchSeq">Whether to advance the background dispatch sequence counter on the top candidate (<see langword="true"/> when immediately dispatching).</param>
             <returns>Sorted candidate list ensuring all candidates remain reachable for aggressive fallback.</returns>
         </member>
         <member name="M:InfinityOfficialNetwork.Utilities.DnsServer.Resolution.UpstreamServerHealthManager.AcquireUpstreamRequestPermitAsync(System.Net.IPEndPoint,InfinityOfficialNetwork.Utilities.DnsServer.Models.UpstreamRequestPriority,System.Threading.CancellationToken)">

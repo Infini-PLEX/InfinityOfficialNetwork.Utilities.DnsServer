@@ -2989,6 +2989,7 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
         var allIps = new List<IPAddress>();
         var uncachedNsNames = new List<string>();
         bool primaryPartition = _options.Dnssec.Enabled;
+        int resolvedTargetCount = 0;
 
         // Gather usable glue and cached A/AAAA records (checking both DO=Enabled and DO=false partitions).
         foreach (NsTarget ns in targets)
@@ -3030,31 +3031,54 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                 }
             }
 
-            if (!foundFromGlueOrCache)
+            if (foundFromGlueOrCache)
+            {
+                resolvedTargetCount++;
+            }
+            else
             {
                 uncachedNsNames.Add(ns.HostName);
             }
         }
 
         long now = Environment.TickCount64;
+        UpstreamRequestPriority currentPriority = UpstreamRequestContext.Current;
+        bool isBackgroundRootLookup = currentPriority != UpstreamRequestPriority.LiveClient && nsDepth == 0;
+        int desiredBackgroundDiversity = Math.Min(4, targets.Count);
+
         bool needMoreAddresses = forceResolveUncached ||
                                  allIps.Count == 0 ||
-                                 allIps.All(ip => _healthManager.IsBackedOff(new IPEndPoint(ip, 53), now));
+                                 allIps.All(ip => _healthManager.IsBackedOff(new IPEndPoint(ip, 53), now)) ||
+                                 (isBackgroundRootLookup && resolvedTargetCount < desiredBackgroundDiversity);
 
         int maxNsResolutionDepth = Math.Max(0, _options.Resolution.MaxNsResolutionDepth);
         if (needMoreAddresses && uncachedNsNames.Count > 0 && nsDepth < maxNsResolutionDepth)
         {
             Log_ResolvingGluelessNs(zoneCut, nsDepth, uncachedNsNames.Count, forceResolveUncached);
 
-            int newlyAddedIps = 0;
+            int hostAttempts = 0;
             foreach (string nsHost in uncachedNsNames.Take(6))
             {
+                if (isBackgroundRootLookup &&
+                    resolvedTargetCount >= desiredBackgroundDiversity)
+                {
+                    break;
+                }
+
+                // Once at least one NS IP exists, cap extra background glueless probing to bounded attempts.
+                if (isBackgroundRootLookup && allIps.Count > 0 && hostAttempts >= desiredBackgroundDiversity)
+                {
+                    break;
+                }
+
                 if (!activeNsResolutions.Add(nsHost))
                 {
                     Log_SkippingCyclicNs(nsHost);
                     continue;
                 }
 
+                hostAttempts++;
+                bool addedForHost = false;
                 try
                 {
                     DnsMessage nsResp = await ResolveWithChasingAsync(
@@ -3076,14 +3100,12 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                             if (rr.Type == 1 && rr.ParsedData is AddressRecordData addr && IsUsableNameserverIp(addr.Address, 53))
                             {
                                 allIps.Add(addr.Address);
-                                newlyAddedIps++;
+                                addedForHost = true;
                             }
                         }
                     }
 
-                    if (newlyAddedIps > 0) break;
-
-                    if (_options.EnableIPv6)
+                    if (!addedForHost && _options.EnableIPv6)
                     {
                         DnsMessage nsAaaaResp = await ResolveWithChasingAsync(
                             new DnsQuerySpec(nsHost, QType: 28, QClass: 1),
@@ -3104,12 +3126,19 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
                                 if (rr.Type == 28 && rr.ParsedData is AddressRecordData addr && IsUsableNameserverIp(addr.Address, 53))
                                 {
                                     allIps.Add(addr.Address);
-                                    newlyAddedIps++;
+                                    addedForHost = true;
                                 }
                             }
                         }
+                    }
 
-                        if (newlyAddedIps > 0) break;
+                    if (addedForHost)
+                    {
+                        resolvedTargetCount++;
+                        if (!isBackgroundRootLookup || resolvedTargetCount >= desiredBackgroundDiversity)
+                        {
+                            break;
+                        }
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -3128,7 +3157,11 @@ internal sealed partial class DnsRecursiveResolver : IDnsRecursiveResolver
             .Select(ip => new IPEndPoint(ip, 53))
             .ToList();
 
-        List<IPEndPoint> sorted = _healthManager.RankCandidates(distinct, preferUdp: _options.Upstream.EnableUdp);
+        List<IPEndPoint> sorted = _healthManager.RankCandidates(
+            distinct,
+            preferUdp: _options.Upstream.EnableUdp,
+            currentPriority,
+            advanceDispatchSeq: false);
         return (sorted, uncachedNsNames.Count > 0);
     }
 
