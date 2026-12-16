@@ -5,6 +5,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Channels;
+using System.Threading.Tasks;
 using InfinityOfficialNetwork.Utilities.DnsServer.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -13,7 +14,7 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Logging;
 /// <summary>
 /// Thread-safe non-blocking custom <see cref="ILoggerProvider"/> supporting structured DNS scopes,
 /// asynchronous background rendering, lossy backpressure protection against console stalls,
-/// automatic Windows QuickEdit suppression (preventing console selection freeze), and optional plain audit log files.
+/// and optional plain audit log files.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -22,18 +23,15 @@ namespace InfinityOfficialNetwork.Utilities.DnsServer.Logging;
 /// </para>
 /// <para>
 /// <b>Contract:</b> All emitted log records preserve synchronous <see cref="IExternalScopeProvider"/> context before enqueueing
-/// onto a bounded drop-write channel drained by a dedicated resilient background worker thread.
+/// onto a bounded drop-write channel drained by a dedicated asynchronous background worker task.
 /// </para>
 /// </remarks>
-internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExternalScope
+internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExternalScope, IAsyncDisposable
 {
-    private const int StdInputHandle = -10;
     private const int StdOutputHandle = -11;
     private const int StdErrorHandle = -12;
 
     private const uint EnableVirtualTerminalProcessing = 0x0004;
-    private const uint EnableQuickEditMode = 0x0040;
-    private const uint EnableExtendedFlags = 0x0080;
 
     private const string AnsiReset = "\x1b[0m";
     private const string AnsiBold = "\x1b[1m";
@@ -53,7 +51,7 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
     private readonly bool _useColorErr;
 
     private readonly Channel<LogMessagePayload> _channel;
-    private readonly Thread _workerThread;
+    private readonly Task _workerTask;
     private readonly CancellationTokenSource _cts = new();
 
     private IExternalScopeProvider _scopeProvider = new LoggerExternalScopeProvider();
@@ -61,8 +59,8 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
     private int _disposeState;
 
     /// <summary>
-    /// Initializes a new <see cref="DnsServerLoggerProvider"/>, starts the background logging consumer thread,
-    /// configures ANSI terminal modes, and disables Windows QuickEdit pause behavior.
+    /// Initializes a new <see cref="DnsServerLoggerProvider"/>, starts the background logging consumer task,
+    /// configures ANSI terminal modes, and enables non-blocking asynchronous console logging.
     /// </summary>
     /// <param name="runtimeControl">Runtime control specifying request logging toggles and audit log file path.</param>
     /// <param name="channelCapacity">Configured bounded log channel capacity (<c>&gt;= 100</c>).</param>
@@ -71,8 +69,8 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         _runtimeControl = runtimeControl ?? throw new ArgumentNullException(nameof(runtimeControl));
         int boundedCapacity = Math.Clamp(channelCapacity, 100, 1_000_000);
 
-        // Disable Windows QuickEdit mode to prevent selection freeze on mouse clicks.
-        DisableWindowsQuickEditMode();
+        // Re-assert QuickEdit mode and clear mouse-capture flags to ensure text selection is enabled.
+        EnableWindowsQuickEditMode();
 
         _useColorOut = DetectAnsiColorSupport(isErrorStream: false);
         _useColorErr = DetectAnsiColorSupport(isErrorStream: true);
@@ -101,14 +99,8 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
             FullMode = BoundedChannelFullMode.DropWrite
         });
 
-        // Dedicated background worker for writing to stdout/stderr and file.
-        _workerThread = new Thread(ProcessLogQueue)
-        {
-            Name = "DnsServerLoggerWorker",
-            IsBackground = true,
-            Priority = ThreadPriority.BelowNormal
-        };
-        _workerThread.Start();
+        // Dedicated background worker task for writing asynchronously to stdout/stderr and file.
+        _workerTask = Task.Run(ProcessLogQueueAsync);
     }
 
     /// <inheritdoc />
@@ -122,7 +114,7 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
 
     /// <summary>
     /// Captures the structured state and scopes synchronously (to preserve execution context),
-    /// then enqueues to the background writer thread without blocking.
+    /// then enqueues to the background writer queue without blocking.
     /// </summary>
     internal void WriteLog<TState>(
         string categoryName,
@@ -193,8 +185,7 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
             },
             collectorState);
 
-        // Fast-path drop all query-related logs (client requests, background scrapes/refreshes, and upstream transport queries)
-        // when request logging is disabled, preserving strictly operational server banners, cache/upstream stats, and fatal crashes.
+        // Fast-path drop all query-related logs when request logging is disabled, preserving strictly operational server banners.
         string? innermostScopeType = collectorState.InnermostScopeType;
         bool isRequestLog = innermostScopeType is not null
             ? string.Equals(innermostScopeType, "Request", StringComparison.OrdinalIgnoreCase)
@@ -233,7 +224,6 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
             message,
             exception?.ToString());
 
-        // TryWrite never blocks. Errors and Critical events bypass drops when possible.
         if (!_channel.Writer.TryWrite(payload))
         {
             Interlocked.Increment(ref _droppedLogsCount);
@@ -241,16 +231,16 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
     }
 
     /// <summary>
-    /// Background worker loop that drains the bounded log channel and writes formatted entries to console and file
-    /// without allowing formatting or broken-pipe I/O faults to crash the logger thread.
+    /// Asynchronous background worker loop that drains the bounded log channel and writes formatted entries
+    /// to console and file asynchronously without blocking worker threads or crashing on broken pipe faults.
     /// </summary>
-    private void ProcessLogQueue()
+    private async Task ProcessLogQueueAsync()
     {
         ChannelReader<LogMessagePayload> reader = _channel.Reader;
 
         try
         {
-            while (reader.WaitToReadAsync(_cts.Token).AsTask().GetAwaiter().GetResult())
+            while (await reader.WaitToReadAsync(_cts.Token).ConfigureAwait(false))
             {
                 while (reader.TryRead(out LogMessagePayload? item))
                 {
@@ -265,8 +255,11 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
                         if (dropped > 0)
                         {
                             string dropWarning = $"[DnsServerLogger] Warning: Dropped {dropped} log entries due to console/disk saturation.\n";
-                            Console.Error.Write(dropWarning);
-                            _fileWriter?.Write(dropWarning);
+                            await Console.Error.WriteAsync(dropWarning).ConfigureAwait(false);
+                            if (_fileWriter is not null)
+                            {
+                                await _fileWriter.WriteAsync(dropWarning).ConfigureAwait(false);
+                            }
                         }
 
                         bool isErrorStream = item.LogLevel >= LogLevel.Warning;
@@ -281,21 +274,22 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
                             : null;
 
                         TextWriter target = isErrorStream ? Console.Error : Console.Out;
-                        target.Write(coloredEntry ?? plainEntry!);
-                        if (plainEntry is not null)
+                        await target.WriteAsync(coloredEntry ?? plainEntry!).ConfigureAwait(false);
+
+                        if (plainEntry is not null && _fileWriter is not null)
                         {
-                            _fileWriter?.Write(plainEntry);
+                            await _fileWriter.WriteAsync(plainEntry).ConfigureAwait(false);
                         }
                     }
                     catch (Exception ex) when (ex is IOException or ObjectDisposedException)
                     {
-                        // Console pipe closed or file writer disposed during process teardown; keep draining remaining entries cleanly.
+                        // Console pipe closed or file writer disposed during process teardown; keep draining cleanly.
                     }
                     catch (Exception ex)
                     {
                         try
                         {
-                            Console.Error.WriteLine($"[DnsServerLogger] Failed rendering log entry: {ex.GetType().Name}: {ex.Message}");
+                            await Console.Error.WriteLineAsync($"[DnsServerLogger] Failed rendering log entry: {ex.GetType().Name}: {ex.Message}").ConfigureAwait(false);
                         }
                         catch (Exception innerEx) when (innerEx is IOException or ObjectDisposedException)
                         {
@@ -319,32 +313,35 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
         }
         finally
         {
-            // Close the file writer strictly on the sole consumer thread to avoid StreamWriter races with Dispose().
-            try
+            if (_fileWriter is not null)
             {
-                _fileWriter?.Flush();
-            }
-            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
-            {
-                // File stream may already be closed during process exit.
-            }
+                try
+                {
+                    await _fileWriter.FlushAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                {
+                    // File stream may already be closed during process exit.
+                }
 
-            try
-            {
-                _fileWriter?.Dispose();
-            }
-            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
-            {
-                // Ignore teardown I/O faults cleanly.
+                try
+                {
+                    await _fileWriter.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                {
+                    // Ignore teardown I/O faults cleanly.
+                }
             }
         }
     }
 
-    /// <summary>
-    /// Disables QuickEdit mode on Windows console hosts so clicking/highlighting inside the terminal
-    /// does not pause stdout writes.
-    /// </summary>
-    private static void DisableWindowsQuickEditMode()
+    private const int StdInputHandle = -10;
+    private const uint EnableMouseInput = 0x0010;
+    private const uint EnableQuickEditMode = 0x0040;
+    private const uint EnableExtendedFlags = 0x0080;
+
+    private static void EnableWindowsQuickEditMode()
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -361,15 +358,15 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
 
             if (GetConsoleMode(stdin, out uint mode) != 0)
             {
-                // Clear QuickEdit, and enable ExtendedFlags to apply the modification.
-                mode &= ~EnableQuickEditMode;
-                mode |= EnableExtendedFlags;
+                // Clear mouse input capture so the console host performs text selection,
+                // and apply QuickEdit mode using EnableExtendedFlags.
+                mode &= ~EnableMouseInput;
+                mode |= EnableQuickEditMode | EnableExtendedFlags;
                 SetConsoleMode(stdin, mode);
             }
         }
         catch (Exception ex) when (ex is ExternalException or DllNotFoundException or EntryPointNotFoundException or InvalidOperationException or IOException)
         {
-            // Silently ignore if stdin is redirected or running on non-standard console handle.
         }
     }
 
@@ -436,8 +433,57 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
     }
 
     /// <summary>
-    /// Completes the log queue channel, waits briefly for pending entries to flush, cancels stalled I/O if needed,
-    /// and disposes the file writer and cancellation source.
+    /// Completes the log queue channel, waits briefly for pending entries to flush asynchronously,
+    /// cancels stalled I/O if needed, and disposes provider resources.
+    /// </summary>
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+        {
+            return;
+        }
+
+        _channel.Writer.TryComplete();
+
+        bool workerExited = true;
+        try
+        {
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
+            await _workerTask.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                _cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            try
+            {
+                using var forceTimeoutCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                await _workerTask.WaitAsync(forceTimeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                workerExited = false;
+            }
+        }
+        catch (Exception)
+        {
+            workerExited = true;
+        }
+
+        if (workerExited)
+        {
+            _cts.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Synchronously completes the log queue channel, waits for pending logs to drain, and disposes provider resources.
     /// </summary>
     public void Dispose()
     {
@@ -448,20 +494,25 @@ internal sealed class DnsServerLoggerProvider : ILoggerProvider, ISupportExterna
 
         _channel.Writer.TryComplete();
 
-        // Wait up to 1.5 seconds for the background worker to drain pending items and dispose _fileWriter cleanly.
         bool workerExited = true;
-        if (_workerThread.IsAlive && !_workerThread.Join(TimeSpan.FromMilliseconds(1500)))
+        try
         {
-            try
+            if (!_workerTask.Wait(TimeSpan.FromMilliseconds(1500)))
             {
-                _cts.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Ignore if already canceled/disposed.
-            }
+                try
+                {
+                    _cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
 
-            workerExited = _workerThread.Join(TimeSpan.FromMilliseconds(500));
+                workerExited = _workerTask.Wait(TimeSpan.FromMilliseconds(500));
+            }
+        }
+        catch (AggregateException)
+        {
+            workerExited = true;
         }
 
         if (workerExited)
