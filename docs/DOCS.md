@@ -1,6 +1,13 @@
 # Codebase Reference Documentation (`DOCS.md`)
 
-Complete API, architecture, and contract documentation covering every namespace, class, record, interface, enum, and method (`public`, `internal`, and `private`) across `InfinityOfficialNetwork.Utilities.DnsServer` (.NET 10).
+Complete API, architecture, and contract documentation covering every project, namespace, class, record, interface, enum, and method (`public`, `internal`, and `private`) across the 4-project `InfinityOfficialNetwork.Utilities.DnsServer.slnx` (.NET 10) solution.
+
+## Solution Layout
+
+- **`InfinityOfficialNetwork.Utilities.DnsServer.Protocol`** (class library): Zero-dependency DNS wire codec, models, RDATA records, `DnsNameUtil`, DNSSEC crypto/validator (`DnssecValidationOptions`), and `TcpWorkerExchangeStatus`.
+- **`InfinityOfficialNetwork.Utilities.DnsServer.Services`** (class library): Configuration options/validation, mockable `Networking/` socket abstractions, logging/formatting, caching, TCP pool/workers, conditional routing, anomaly modeler, health manager, rate model, resolver, hosted services, and `DnsServerServiceCollectionExtensions`.
+- **`InfinityOfficialNetwork.Utilities.DnsServer`** (NativeAOT console Exe host, `PublishAot=True`): `Program.cs`, `DnsCliParser.cs`, `appsettings.json`, and `Properties/PublishProfiles/`.
+- **`InfinityOfficialNetwork.Utilities.DnsServer.Tests`** (MSTest 3.6 project): Unit tests across every component and integration tests using `FakeNetworkTransportFactory` and `InMemoryDuplexStream` (zero real OS socket bindings).
 
 ---
 
@@ -17,30 +24,27 @@ Complete API, architecture, and contract documentation covering every namespace,
 9. [`InfinityOfficialNetwork.Utilities.DnsServer.Transport`](#9-infinityofficialnetworkutilitiesdnsservertransport)
 10. [`InfinityOfficialNetwork.Utilities.DnsServer.Resolution`](#10-infinityofficialnetworkutilitiesdnsserverresolution)
 11. [`InfinityOfficialNetwork.Utilities.DnsServer.Hosting`](#11-infinityofficialnetworkutilitiesdnsserverhosting)
+12. [`InfinityOfficialNetwork.Utilities.DnsServer.Networking`](#12-infinityofficialnetworkutilitiesdnsservernetworking)
 
 ---
 
 ## 1. `InfinityOfficialNetwork.Utilities.DnsServer`
 
-### `internal static partial class Program` (`Program.cs`)
-- **Purpose**: Application entry point configuring .NET 10 Generic Host DI, strict configuration precedence (`appsettings.json` < Environment Variables < CLI overrides), strict CLI flag parsing, scoped multi-line console and plain-text file logging via custom `DnsServerLoggerProvider`, and DNS hosted services.
-- **Contract**: Validates CLI arguments and nested `DnsServerOptions` prior to socket binding. Emits lifecycle logs inside an explicit `Internal` (`Program.Main`) log scope. Returns exit code `0` on clean exit and `1` on CLI errors, validation errors, `SocketException (AccessDenied)`, or unhandled fatal host failures.
-- **Methods & Nested Types**:
-  - `public static async Task<int> Main(string[] args)`:
-    - Parses CLI overrides via `TryParseCliOverrides` (supporting `--test`, `--timeout=X`, `--log-file=path`, `--request-logging`, `--no-request-logging`, `--host`, `--udp-port`, `--tcp-port`, `--mode`, `--upstream`, `-v`/`--verbose`), filters custom flags (`FilterHostArgs`), initializes `Host.CreateApplicationBuilder`, inserts `AppContext.BaseDirectory/appsettings.json` *before* environment/CLI sources when differing from `ContentRootPath/appsettings.json`, configures `DnsServerRuntimeControl` and non-blocking `DnsServerLoggerProvider` with graceful file/path error handling (`DEBUG`: `Verbose ? Trace : Debug`; `RELEASE`: `Verbose ? Debug : Information`), registers `IValidateOptions<DnsServerOptions>`, singleton services (`DnsRoutingMatcher`, `DnsTrafficAnomalyModeler`, `IDnsRecordCache`, `IDnssecValidator`, `UpstreamServerHealthManager`, `IDnsTcpConnectionPool`, `UpstreamTransportExecutor`, `IDnsRecursiveResolver`), and hosted services (`DnsServerHost`, `DnsServerTelemetryService`, `DnsCacheScrubberService`), logs startup configuration banner (including `EnableIPv6`, `UpstreamTransport`, `MaxRetries`, `PriorityRefetch`, `MinTtl`, `ScrapeRpmPerUpstream`, `TrafficProtection`, and `Dnssec`) under `InternalScope=Program.Main`, and executes `await host.RunAsync()`.
-    - **Params**: `args` (process CLI arguments). **Returns**: Exit code `0` or `1`.
-  - `private sealed record CliOverrides(...)`:
-    - Immutable container holding validated CLI overrides prior to options binding.
-  - `private static bool TryParseCliOverrides(string[] args, out CliOverrides overrides, out string? error)`:
-    - Walks `args`, validating flags, ports (`1..65535`), resolution mode, durations, timeouts, log file paths, and boolean toggles.
-  - `private static bool TryParseFlexibleTimeout(string raw, out TimeSpan duration)`:
-    - Parses finite bounded timeout durations (`ms`, `s`, `m`, `h`, bare seconds, or `TimeSpan` syntax) without overflow exceptions.
-  - `private static bool TryMatchCliFlag(string[] args, ref int index, string flagName, out string? value, out string? error)`:
-    - Parses `--flag=value` and `--flag value` syntax safely.
-  - `private static string[] FilterHostArgs(string[] args)`:
-    - Strips custom DNS CLI flags before passing residual arguments to `Host.CreateApplicationBuilder`.
-  - **Source-Generated `[LoggerMessage]` Helpers (`private static partial`)**:
-    - `Log_ServerStarting`, `Log_ServerExitedCleanly`, `Log_InvalidConfiguration`, `Log_PermissionDeniedBinding`, `Log_FatalServerError`.
+### `internal static partial class Program` (`InfinityOfficialNetwork.Utilities.DnsServer/Program.cs`)
+- **Purpose**: Lean NativeAOT application entry point configuring .NET 10 Generic Host DI, strict configuration precedence (`appsettings.json` < Environment Variables < CLI overrides), non-blocking `DnsServerLoggerProvider`, startup banner logging, and `builder.Services.AddDnsServerServices(...)`.
+- **Contract**: Validates CLI arguments via `DnsCliParser` and nested `DnsServerOptions` prior to socket binding. Logs startup configuration (including `SocketKeepAlive`, `EnableIPv6`, `UpstreamTransport`, `MaxRetries`, `PriorityRefetch`, `MinTtl`, `ScrapeRpmPerUpstream`, `TrafficProtection`, and `Dnssec`) inside an explicit `Internal` (`Program.Main`) log scope. Returns exit code `0` on clean exit and `1` on CLI errors, validation errors, `SocketException (AccessDenied)`, or unhandled fatal host failures.
+- **Source-Generated `[LoggerMessage]` Helpers (`private static partial`)**:
+  - `Log_ServerStarting`, `Log_ServerExitedCleanly`, `Log_InvalidConfiguration`, `Log_PermissionDeniedBinding`, `Log_FatalServerError`.
+
+### `internal static class DnsCliParser` & `internal sealed record CliOverrides` (`InfinityOfficialNetwork.Utilities.DnsServer/DnsCliParser.cs`)
+- **Purpose**: Extracted CLI flag parser and host argument filter testable independently of `Program.Main`.
+- **Methods**:
+  - `public static bool TryParseCliOverrides(string[] args, out CliOverrides overrides, out string? error)`: Validates `--test`, `--timeout=X`, `--log-file=path`, `--request-logging`, `--no-request-logging`, `--host`, `--udp-port`, `--tcp-port`, `--mode`, `--upstream`, `-v`/`--verbose`.
+  - `public static bool TryParseFlexibleTimeout(string raw, out TimeSpan duration)`: Parses finite bounded timeout durations (`ms`, `s`, `m`, `h`, bare seconds, or `TimeSpan` syntax).
+  - `public static string[] FilterHostArgs(string[] args)`: Strips custom DNS CLI flags before passing residual arguments to `Host.CreateApplicationBuilder`.
+
+### `public static class DnsServerServiceCollectionExtensions` (`InfinityOfficialNetwork.Utilities.DnsServer.Services/Hosting/DnsServerServiceCollectionExtensions.cs`)
+- **Purpose**: Registers `IValidateOptions<DnsServerOptions>`, `INetworkTransportFactory` (`SocketNetworkTransportFactory`), `DnsRoutingMatcher`, `DnsTrafficAnomalyModeler`, `IDnsRecordCache`, `DnssecValidationOptions`/`IDnssecValidator`, `UpstreamServerHealthManager`, `IDnsTcpConnectionPool`, `UpstreamTransportExecutor`, `IDnsRecursiveResolver`, and hosted services (`DnsServerHost`, `DnsServerTelemetryService`, `DnsCacheScrubberService`).
 
 ---
 
@@ -50,22 +54,24 @@ Complete API, architecture, and contract documentation covering every namespace,
 - **Purpose**: Selects how the server resolves uncached external queries (over UDP-first/TCP-fallback or TCP-only upstream transport; never OS/system DNS).
 - **Members**:
   - `RecursiveFromRoots = 0`: Full iterative recursive resolution starting from hardcoded IANA Root Hints.
-  - `PredefinedUpstream = 1`: Forwarding (`RD=1`) to configured `PredefinedUpstreamServers`.
+  - `PredefinedUpstream = 1`: Forwarding (`RD=1`) to configured `UpstreamForwarders`.
 
 ### Modular Configuration Section Classes:
 1. **`internal sealed class DnsListenerOptions` (`Configuration/DnsListenerOptions.cs`)**:
-   - `BindHost` (`"127.0.0.1"`), `UdpPort` (`53`), `TcpPort` (`53`), `MaxConcurrentClientHandlers` (`4096`), `MaxConcurrentTcpConnections` (`1024`), `MaxInFlightQueriesPerTcpConnection` (`100`), `ServerTcpIdleTimeoutSeconds` (`120`), `MaxResponseUdpSize` (`1232`), optional nested `EnableIPv6` (`bool?`).
+   - `BindHost` (`"127.0.0.1"`), `UdpPort` (`53`), `TcpPort` (`53`), `MaxConcurrentClientHandlers` (`4096`), `MaxConcurrentTcpConnections` (`1024`), `MaxInFlightQueriesPerTcpConnection` (`100`), `ClientTcpIdleTimeoutSeconds` (`120`), `MaxUdpResponseSize` (`1232`).
 2. **`internal sealed class DnsResolutionOptions` (`Configuration/DnsResolutionOptions.cs`)**:
-   - `Mode` (`DnsResolutionMode.RecursiveFromRoots`), `PredefinedUpstreamServers` (`List<string>`), `PerClientQueryBudget` (`25s`), `MinimalResponses` (`false`), `EnableSpecialUseLocalDomains` (`true`), `MaxCnameDepth` (`16`), `MaxDelegationHops` (`24`), `MaxNsResolutionDepth` (`6`), `UnreachableZoneCacheTtl` (`30s`), `MaxUnreachableZoneCacheEntries` (`10000`), optional nested `EnableIPv6` (`bool?`).
+   - `Mode` (`DnsResolutionMode.RecursiveFromRoots`), `UpstreamForwarders` (`List<string>`), `QueryBudget` (`25s`), `MinimalResponses` (`false`), `EnableSpecialUseLocalDomains` (`true`), `MaxCnameDepth` (`16`), `MaxDelegationHops` (`24`), `MaxNsResolutionDepth` (`6`), `UnreachableZoneCacheTtl` (`30s`), `MaxUnreachableZoneCacheEntries` (`50000`).
 3. **`internal sealed class DnsUpstreamOptions`, `DnsUpstreamRetryOptions`, `DnsUpstreamThrottleOptions`, `DnsUpstreamKeepAliveOptions` (`Configuration/DnsUpstreamOptions.cs`)**:
-   - Replaces legacy `DnsUpstreamTcpOptions` under `DnsServer:Upstream`: `EnableUdp` (`true`, strict UDP-first without speculative parallel TCP sockets), `UdpFallbackDelay` (`500ms`, legacy compatibility field), `ConnectTimeout` (`1500ms`), `QueryTimeout` (`2500ms`).
-   - Nested `Retry`: `MaxRetries` (`3`), `RetryBaseDelay` (`75ms`), `RetryMaxDelay` (`800ms`), `BaseBackoffDuration` (`15s`), `MaxBackoffDuration` (`10m`), `TcpRejectionThreshold` (`2`), `TcpRejectionCooldown` (`3m`), `TcpEstablishmentFailureThreshold` (`3`), `TcpEstablishmentBanDuration` (`2h`), `TcpEstablishmentPermanentDisableCycles` (`2`).
-   - Nested `Throttle`: `MaxRequestsPerUpstreamPerMinute` (`0`), `MaxBackgroundRequestsPerUpstreamPerMinute` (`360`), `MaxConcurrentRequestsPerUpstream` (`16`), `LiveClientReservedConcurrency` (`4`), `SpreadBackgroundRequestsOverMinute` (`true`), `AdaptiveThrottleEnabled` (`true`), `AdaptiveThrottleMinMultiplier` (`0.25`), `AdaptiveThrottleDecayFactor` (`0.75`), `AdaptiveThrottleRecoveryStep` (`0.05`), `AdaptiveHighLatencyThresholdMs` (`1000`), `ClientTrafficQuietWindow` (`500ms`), `PrioritizeLiveRequestsInTcpPool` (`true`), `StatisticalRateModelingEnabled` (`true`), `StatisticalEpochDuration` (`10s`), `StatisticalMinSamplesPerEpoch` (`5`), `StatisticalMinAdaptiveRpm` (`6`), `StatisticalFailurePenaltyExponent` (`1.5`).
-   - Nested `KeepAlive`: `IdleTimeout` (`2m`), `MinAdaptiveIdleTimeout` (`10s`), `Interval` (`25s`), `MinAdaptiveInterval` (`5s`), `AdaptiveShrinkFactor` (`0.6`), `EnableDsoProbe` (`true`, active only when `CountActiveRealInFlight() > 1`), `DsoUnsupportedCacheTtl` (`30m`).
+   - `EnableUdp` (`true`, strict UDP-first without speculative parallel TCP sockets), `TcpConnectTimeout` (`1500ms`), `QueryTimeout` (`2500ms`). Obsolete `UdpFallbackDelay` and dummy-query options have been removed.
+   - Nested `Retry`: `MaxRetries`, `BaseDelay`, `MaxDelay`, `BackoffBaseDuration`, `BackoffMaxDuration`, `TcpRejectionThreshold`, `TcpRejectionCooldown`, `TcpEstablishmentFailureThreshold`, `TcpEstablishmentBanDuration`, `TcpEstablishmentPermanentDisableCycles`.
+   - Nested `Throttle`: `MaxGlobalRpm`, `MaxBackgroundRpm`, `MaxConcurrentRequests`, `ReservedLiveConcurrency`, `SpreadOverMinute`, `AdaptiveEnabled`, `AdaptiveMinMultiplier`, `AdaptiveDecayFactor`, `AdaptiveRecoveryStep`, `HighLatencyThresholdMs`, `ClientQuietWindow`, `PrioritizeLiveInTcpPool`, `StatisticalRateModelingEnabled`, `StatisticalEpochDuration`, `StatisticalMinSamplesPerEpoch`, `StatisticalMinAdaptiveRpm`, `StatisticalFailurePenaltyExponent`.
+   - Nested `KeepAlive`: `IdleTimeout` (`2m`), `MinAdaptiveIdleTimeout` (`10s`), `ProbeInterval` (`25s`), `MinAdaptiveProbeInterval` (`5s`), `AdaptiveShrinkFactor` (`0.6`), `EnableSocketKeepAlive` (`true`), `SocketKeepAliveTime` (`15s`), `SocketKeepAliveInterval` (`5s`), `SocketKeepAliveRetryCount` (`3`), `EnableDsoProbe` (`true`, active only when `CountActiveRealInFlight() > 1`), `DsoUnsupportedCacheTtl` (`30m`).
 4. **`internal sealed class DnssecOptions` (`Configuration/DnssecOptions.cs`)**:
-   - `Enabled` (`true`), `ClockSkewSeconds` (`300`), `MaxNsec3Iterations` (`150`), `MaxZoneTrustCacheEntries` (`20000`), `ChainFetchTimeout` (`15s`).
-5. **`internal sealed class DnsCacheOptions` (`Configuration/DnsCacheOptions.cs`)**:
-   - `MaximizeNamespaceResponses` (`true`), `ScrapeTimeout` (`8s`), `ScrapeTypes` (34 queryable non-meta types), `MaxScrapeRequestsPerUpstreamPerMinute` (`120`), `MaxConsecutiveScrapeFailures` (`10`), `ScrapeFailureDeferralDuration` (`10m`), `PriorityDomainRequestThreshold` (`10`), `PriorityRefetchTtlPercentElapsed` (`75`), `PriorityRefetchMaxLeadTimeSeconds` (`600`), `ScrubberIntervalSeconds` (`10`), `StatsIntervalSeconds` (`60`), `MinRecordTtlSeconds` (`300`), `MaxPositiveTtlSeconds` (`86400`), `MaxNegativeTtlSeconds` (`3600`), `FallbackNegativeTtlSeconds` (`30`), `MaxRecordCacheEntries` (`20000`, min `5000`), `MaxDelegationCacheEntries` (`10000`), `ScrapeQueueCapacity` (`250000`, `0` = unbounded), `StartupScrapeInitialDelay` (`2s`), `MaxScrapeDomainsPerMinute` (`120`), `MaxConcurrentDomainScrapes` (`2`), `MaxScrapeTypeWorkersPerDomain` (`2`), `MaxPrimaryScrapeTypeFailures` (`3`), `MaxSecondaryScrapeTypeFailures` (`4`), `ScrapeDedupWindow` (`1m`), `MaxConcurrentPriorityRefreshes` (`8`), `MaxPriorityRefreshesPerMinute` (`360`), `MaxPriorityRefreshTargetsPerCycle` (`300`), `PriorityRefreshJitterMaxPercent` (`10`), `PriorityRefreshMissingCooldown` (`10s`), `PriorityRefreshHistoryRetention` (`5m`), `PriorityDomainsPersistInterval` (`1m`), `PriorityDomainsFilePath` (`"PRIORITY_DOMAINS.txt"`), `MaxObservedQueryTypesPerDomain` (`24`), `MaxObservedQueryTypesForPriorityDomain` (`64`), `LruEvictionBatchSize` (`1000`), `DomainTrackerPruneBatchSize` (`2000`), `MinTrackedDomainsCapacity` (`50000`), `ObservedQueryPruneThreshold` (`5000`), `ObservedQueryStaleDuration` (`30m`).
+   - `Enabled`, `ClockSkewSeconds` (`300`), `MaxNsec3Iterations` (`150`), `MaxZoneTrustCacheEntries` (`50000`), `ChainFetchTimeout` (`15s`), plus `ToValidationOptions(int minRecordTtlSeconds, int maxPositiveTtlSeconds, int maxNegativeTtlSeconds)` projecting into `Protocol`'s `DnssecValidationOptions`.
+5. **`internal sealed class DnsCacheOptions` (`Configuration/DnsCacheOptions.cs`)** with nested **`DnsCachePriorityOptions`** (`Cache.Priority.*`) and **`DnsCacheScrapeOptions`** (`Cache.Scraping.*`):
+   - Top-level `Cache`: `MaximizeNamespaceResponses`, `ScrubberIntervalSeconds`, `StatsIntervalSeconds`, `MinRecordTtlSeconds` (`300`), `MaxPositiveTtlSeconds` (`86400`), `MaxNegativeTtlSeconds` (`3600`), `FallbackNegativeTtlSeconds` (`30`), `MaxRecordEntries`, `MaxDelegationEntries`, `LruEvictionBatchSize`, `DomainTrackerPruneBatchSize`, `MinTrackedDomainsCapacity`, `ObservedQueryPruneThreshold`, `ObservedQueryStaleDuration`.
+   - Nested `Cache.Priority`: `RequestThreshold`, `RefetchTtlPercentElapsed`, `RefetchMaxLeadTimeSeconds`, `MaxConcurrentRefreshes`, `MaxRefreshesPerMinute`, `MaxRefreshTargetsPerCycle`, `RefreshJitterMaxPercent`, `RefreshMissingCooldown`, `RefreshHistoryRetention`, `PersistInterval`, `FilePath`, `MaxObservedQueryTypesPerDomain`, `MaxObservedQueryTypesForPriorityDomain`.
+   - Nested `Cache.Scraping`: `Timeout`, `MaxRequestsPerUpstreamPerMinute`, `MaxConsecutiveFailures`, `FailureDeferralDuration`, `QueueCapacity`, `StartupInitialDelay`, `MaxDomainsPerMinute`, `MaxConcurrentDomains`, `MaxTypeWorkersPerDomain`, `MaxPrimaryTypeFailures`, `MaxSecondaryTypeFailures`, `DedupWindow`, `Types` (34 queryable non-meta types).
 6. **`internal sealed class DnsRoutingOptions` & `DnsRoutingRuleOptions` (`Configuration/DnsRoutingOptions.cs`, `DnsRoutingRuleOptions.cs`)**:
    - `Rules` (`List<DnsRoutingRuleOptions>`): Each rule defines `Zone` (domain, `.in-addr.arpa`, `.ip6.arpa`, or IPv4/IPv6 CIDR literal), `Nameservers` (list of IP or IP:Port endpoints), `BypassDnssecValidation` (`true`), and `RecursionDesired` (`true`).
 7. **`internal sealed class DnsSecurityOptions` (`Configuration/DnsSecurityOptions.cs`)**:
@@ -73,13 +79,13 @@ Complete API, architecture, and contract documentation covering every namespace,
 8. **`internal sealed class DnsTrafficProtectionOptions` (`Configuration/DnsTrafficProtectionOptions.cs`)**:
    - Under `DnsServer:TrafficProtection`: `Enabled` (`true`), `EwmaWindowSeconds` (`30.0`), `ClientBurstQpsThreshold` (`120.0`), `ClientErrorRatioThreshold` (`0.65`), `MaxMalformedPacketsPerClientWindow` (`8`), `MalformedClientMuteDuration` (`30s`), `WaterTortureSubdomainRateThreshold` (`25.0`), `WaterTortureFailureRatioThreshold` (`0.70`), `WaterTortureDampenDuration` (`3m`), `DomainFailureStreakThreshold` (`4`), `DomainFailureBaseCooldown` (`15s`), `DomainFailureMaxCooldown` (`10m`), `MaxTrackedClients` (`8192`), `MaxTrackedZonesAndDomains` (`16384`).
 9. **`internal sealed class DnsLoggingOptions` (`Configuration/DnsLoggingOptions.cs`)**:
-   - `EnableRequestLogging` (`true`), `TelemetryIntervalSeconds` (`30`), `UpstreamStatsIntervalSeconds` (`60`), `TopUpstreamServersLimit` (`50`), `LogChannelCapacity` (`10000`), `Verbose` (`false`).
+   - `EnableRequestLogging`, `TelemetryIntervalSeconds` (`30`), `UpstreamStatsIntervalSeconds` (`60`), `TopUpstreamServersLimit` (`50`), `LogChannelCapacity` (`10000`), `Verbose` (`false`).
 10. **`internal sealed class DnsServerOptions` (`Configuration/DnsServerOptions.cs`)**:
-   - Composite options POCO bound from `"DnsServer"` holding top-level `EnableIPv6` (`true` default; `false` in `appsettings.json`), `Listener`, `Resolution`, `Upstream`, `Dnssec`, `Cache`, `Routing`, `Security`, `TrafficProtection`, and `Logging`.
+   - Composite options POCO bound from `"DnsServer"` holding top-level `EnableIPv6`, `Listener`, `Resolution`, `Upstream`, `Dnssec`, `Cache`, `Routing`, `Security`, `TrafficProtection`, and `Logging`.
 
 ### `internal sealed class DnsServerOptionsValidator : IValidateOptions<DnsServerOptions>` (`Configuration/DnsServerOptionsValidator.cs`)
 - **Purpose**: Enforces configuration invariants across all nested sections before listener sockets bind.
-- **Contract**: Applies optional nested `Listener.EnableIPv6`/`Resolution.EnableIPv6` overrides, rejects literal IPv6 `Listener.BindHost` when `EnableIPv6 == false` (while mapping `IPv6Any` safely on host startup), validates port bounds (`1..65535`), non-hostname upstream IP endpoints, anti-self-loop rules, positive timeouts, `Upstream.Throttle` statistical rate bounds (`StatisticalEpochDuration` `1s..1h`, `StatisticalMinSamplesPerEpoch` `1..1000`, `StatisticalMinAdaptiveRpm >= 1`, `StatisticalFailurePenaltyExponent` `0.5..5.0`), `TrafficProtection` EWMA/threshold/capacity ranges, DNSSEC clock skew, cache capacities, `MinRecordTtlSeconds <= 2_592_000`, fallback negative TTL, and conditional forward/reverse CIDR routing syntax and endpoints.
+- **Contract**: Rejects literal IPv6 `Listener.BindHost` when `EnableIPv6 == false`, validates port bounds (`1..65535`), non-hostname upstream IP endpoints, anti-self-loop rules, positive timeouts, `Upstream.KeepAlive` OS keep-alive and probe bounds (`SocketKeepAliveRetryCount` `1..20`, `MinAdaptiveProbeInterval <= ProbeInterval`, `MinAdaptiveIdleTimeout <= IdleTimeout`), `Upstream.Throttle` statistical rate bounds, `TrafficProtection` EWMA/threshold/capacity ranges, DNSSEC clock skew, cache capacities, `MinRecordTtlSeconds <= 2_592_000`, fallback negative TTL, and conditional forward/reverse CIDR routing syntax and endpoints.
 - **Methods**:
   - `public ValidateOptionsResult Validate(string? name, DnsServerOptions options)`: Runs aggregated validation.
   - `public static bool TryParseUpstreamIpEndPoint(string raw, out IPEndPoint? endPoint)`: Parses bare IPs (default port `53`) or `IP:Port`/`[IPv6]:Port` strings.
@@ -279,10 +285,10 @@ Immutable data-transfer records representing parsed wire queries, headers, EDNS 
 ### `internal delegate Task<DnsMessage> DnssecRecordFetchAsync(...)` & `internal interface IDnssecValidator` (`Dnssec/IDnssecValidator.cs`)
 - **Purpose**: Abstraction decoupling cryptographic validation (`ValidateMessageAsync`, `ScrubExpiredZoneTrustStates`) from TCP-only chain record fetching (`DS`/`DNSKEY`).
 
-### `internal sealed partial class DnssecValidator : IDnssecValidator` (`Dnssec/DnssecValidator.cs`)
-- **Purpose**: Full top-down validator anchoring at IANA root KSKs, SingleFlight-caching per-zone key trust states, validating `RRSIG`s, wildcard expansions (`NSEC` & `NSEC3` Opt-Out), inline CNAME+NXDOMAIN chains, `NSEC` denial intervals (including wildcard `NODATA`), `NSEC3` hashed chains (strict RFC 5155 §7.2.2 closest-encloser/wildcard proofs, Opt-Out, and RFC 9276 iteration cap `<= 150`), deadlock-free `DS` denial checks, and intra-zone `CNAME`/`DNAME` alias trust transitions, using source-generated `[LoggerMessage]` diagnostics.
+### `internal sealed partial class DnssecValidator : IDnssecValidator` (`Protocol/Dnssec/DnssecValidator.cs`, `.Logs.cs`, `.Chain.cs`, `.Negative.cs`)
+- **Purpose**: Full top-down validator anchoring at IANA root KSKs, SingleFlight-caching per-zone key trust states, validating `RRSIG`s, wildcard expansions (`NSEC` & `NSEC3` Opt-Out), inline CNAME+NXDOMAIN chains, `NSEC` denial intervals (including wildcard `NODATA`), `NSEC3` hashed chains (strict RFC 5155 §7.2.2 closest-encloser/wildcard proofs, Opt-Out, and RFC 9276 iteration cap `<= 150`), deadlock-free `DS` denial checks, and intra-zone `CNAME`/`DNAME` alias trust transitions, using source-generated `[LoggerMessage]` diagnostics. Decoupled from `Configuration` via `DnssecValidationOptions` (carrying `MinRecordTtlSeconds`, `MaxPositiveTtlSeconds`, `MaxNegativeTtlSeconds`).
 - **Methods & Nested Types**:
-  - `public DnssecValidator(IOptions<DnsServerOptions> options, ILogger<DnssecValidator> logger)`
+  - `public DnssecValidator(DnssecValidationOptions options, ILogger<DnssecValidator> logger)`
   - `public int ScrubExpiredZoneTrustStates()`: Atomically compare-and-removes expired `_zoneTrustCache` entries.
   - `public async Task<DnssecStatus> ValidateMessageAsync(...)`: Validates `spec` & `message` preconditions, returns `Indeterminate` immediately when `!_options.Dnssec.Enabled` or for meta/direct `QType == 46` (`RRSIG`) queries, routes positive RRSets (matching exact `RawClass` `RRSIG`s, plus wildcard non-existence proofs via `VerifyWildcardNonExistenceProofAsync` and inline `RCODE=3` CNAME+NXDOMAIN proofs via `ResolveTerminalAliasTarget`) and pure negative responses (`ValidateNegativeResponseAsync`), strictly requiring every RRSet in `Answers` to be `Secure` before promoting response status to `Secure`.
   - `private async Task<DnssecStatus> VerifyWildcardNonExistenceProofAsync(...)`: Validates RFC 4035 §5.3.4 / RFC 5155 §7.2.6 `NSEC` and `NSEC3` wildcard proofs when `RRSIG.Labels < ownerLabels` under verified signer zone apex equality (`ZoneName == signerZone`), returning `DnssecStatus.Insecure` if a covering `nextCloser` NSEC3 has Opt-Out (`0x01`) set.
@@ -309,7 +315,7 @@ Immutable data-transfer records representing parsed wire queries, headers, EDNS 
 ## 9. `InfinityOfficialNetwork.Utilities.DnsServer.Transport`
 
 ### `internal sealed record ConnectionSnapshot` (`Transport/ConnectionSnapshot.cs`)
-- **Purpose**: Telemetry snapshot of an upstream `TcpServerWorker` (`ServerKey`, `RemoteEndPoint`, `IsUsable`, `ServerRequestedClose`, `IdleElapsed`, `IdleTimeout`, `TimeoutSource`, `QueriesCompleted`, `InFlightCount`).
+- **Purpose**: Telemetry snapshot of an upstream `TcpServerWorker` (`ServerKey`, `RemoteEndPoint`, `IsUsable`, `ServerRequestedClose`, `IdleElapsed`, `IdleTimeout`, `TimeoutSource`, `QueriesCompleted`, `InFlightCount`, `SocketKeepAliveEnabled`, `KeepAliveProbesSent`, `KeepAliveProbesSucceeded`, `KeepAliveProbesFailed`, `LastKeepAliveUtc`).
 
 ### `internal enum TcpFrameReadStatus` & `internal readonly record struct TcpFrameReadResult` (`Transport/TcpStreamFraming.cs`)
 - **Purpose**: Non-throwing async frame read outcome types (`Success`, `CleanEof`, `UnexpectedEof`, `Canceled`, `IoError`) carrying optional `SocketErrorCode` and error diagnostic without throwing exceptions across framing boundaries.
@@ -320,18 +326,14 @@ Immutable data-transfer records representing parsed wire queries, headers, EDNS 
   - `public static async Task<TcpFrameReadResult> ReadExactOrCleanEofAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)`: Returns `CleanEof` on clean 0-byte EOF, or `UnexpectedEof` / `IoError` / `Canceled` without throwing.
   - `public static async Task<TcpFrameReadResult> ReadExactAsync(Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)`: Populates full `buffer.Length` bytes or returns `UnexpectedEof` / `IoError` / `Canceled` on premature EOF/faults.
 
-### `internal enum TcpWorkerExchangeStatus`, `TcpWorkerExchangeResult` & `internal sealed class TcpQueryWorkItem` (`Transport/TcpQueryWorkItem.cs`)
+### `internal enum TcpWorkerExchangeStatus` (`Protocol/Models/TcpWorkerExchangeStatus.cs`), `TcpWorkerExchangeResult` & `internal sealed class TcpQueryWorkItem` (`Transport/TcpQueryWorkItem.cs`)
 - **Purpose**: Structured non-throwing upstream exchange statuses (`Success`, `ConnectRefused`, `ConnectTimedOut`, `ConnectFailed`, `ConnectionBroken`, `TimedOut`, `Canceled`, `ProtocolError`, `WorkerUnavailable`, `PoolDisposed`), clean peer-close attribution (`IsCleanPeerClose`), and per-query work item carrying payload factory (`Func<ushort, byte[]?>`), deadline ticks, caller cancellation vs timeout state (`MarkCallerCancelled`, `MarkTimedOut`), reused-socket flag, socket age, and captured `DnsLogScope` across `Channel<T>` boundaries.
 
-### `internal interface IDnsTcpConnectionPool : IAsyncDisposable` (`Transport/IDnsTcpConnectionPool.cs`)
-- **Purpose**: Abstraction managing strictly one persistent cached TCP socket and `TcpServerWorker` per upstream endpoint (`Task<UpstreamExchangeResult> QueryEndPointAsync(..., bool checkingDisabled = false)`, `GetSnapshots()`).
+### `internal readonly record struct KeepAliveSummary` & `internal interface IDnsTcpConnectionPool : IAsyncDisposable` (`Transport/IDnsTcpConnectionPool.cs`)
+- **Purpose**: Abstraction managing strictly one persistent cached TCP socket and `TcpServerWorker` per upstream endpoint (`QueryEndPointAsync`, `GetSnapshots()`, `GetKeepAliveSummary()`), aggregating OS TCP keep-alive worker counts and cumulative probe metrics (`Sent`, `Succeeded`, `Failed`) across active and retired workers.
 
 ### `internal sealed class DnsTcpConnectionPool : IDnsTcpConnectionPool` (`Transport/DnsTcpConnectionPool.cs`)
-- **Purpose**: Manages strictly one cached TCP socket and one `TcpServerWorker` per upstream `IPEndPoint`, with EDNS0 fallback, per-attempt `AcquireUpstreamRequestPermitAsync` throttling (linking pool disposal cancellation cleanly into caller tokens, with `exchangeDeadlineTicks` started after permit wait), single shared-budget non-throwing reconnect retry, endpoint-level DSO-unsupported caching (`Upstream.KeepAlive.DsoUnsupportedCacheTtl`), coordination with `UpstreamServerHealthManager` (ignoring `IsCleanPeerClose` EOF drops when accounting TCP faults), `LiveClient` worker queue priority propagation (`TcpQueryWorkItem.IsLivePriority`), and source-generated `[LoggerMessage]` logging.
-- **Methods**:
-  - `public DnsTcpConnectionPool(...)`, `public async Task<UpstreamExchangeResult> QueryEndPointAsync(..., UpstreamRequestPriority priority = LiveClient)`, `private async Task<UpstreamExchangeResult> SendViaWorkerWithRetryAsync(...)`, `private bool TryEnqueueToActiveOrReplacementWorker(...)`, `private bool IsDsoKnownUnsupported(IPEndPoint)`, `private void MarkDsoUnsupported(IPEndPoint)`, `public IReadOnlyList<ConnectionSnapshot> GetSnapshots()`, `public async ValueTask DisposeAsync()`.
-  - **Source-Generated `[LoggerMessage]` Helpers (`private partial`)**:
-    - `Log_EdnsFallbackToPlainDns`, `Log_ExchangeBudgetExhausted`, `Log_UpstreamKeepaliveCloseRequested`, `Log_UpstreamKeepaliveNegotiated`, `Log_ConnectionBrokenRetrying`, `Log_UpstreamQueryTimedOut`, `Log_CreatedTcpWorker`, `Log_DisposingConnectionPool`, `Log_DisposeWorkerWaitException`.
+- **Purpose**: Manages strictly one cached TCP socket and one `TcpServerWorker` per upstream `IPEndPoint` via injected `INetworkTransportFactory`, with EDNS0 fallback, per-attempt `AcquireUpstreamRequestPermitAsync` throttling, single shared-budget non-throwing reconnect retry, endpoint-level DSO-unsupported caching (`Upstream.KeepAlive.DsoUnsupportedCacheTtl`), retired worker keep-alive counter aggregation, coordination with `UpstreamServerHealthManager` (ignoring `IsCleanPeerClose` EOF drops when accounting TCP faults), `LiveClient` worker queue priority propagation, and source-generated `[LoggerMessage]` logging.
 
 ### `internal sealed partial class TcpServerWorker` (`Transport/TcpServerWorker.cs`)
 - **Purpose**: Dedicated priority-preempting dual-queue (`_liveQueue` / `_bgQueue`) worker triggered via bounded-1 `_wakeupChannel` under `_lifecycleLock`, owning a persistent upstream TCP `Socket`/`NetworkStream`, OS TCP keep-alive socket tuning, RFC 8490 DSO keep-alive probing (strictly gated on `CountActiveRealInFlight() > 1`, allowing `<= 1` or idle sockets to close naturally on remote close without triggering faults or dummy queries), adaptive per-endpoint idle/keep-alive cadence from `UpstreamServerHealthManager`, idle timeout clamping, 2-strike timeout reset, response frame demultiplexing, short-circuit bypass when `_healthManager.IsTcpDisabled`, clean exit on initial `OpenSocketAsync` failure (`attemptedConnect`), non-throwing `SocketAsyncEventArgs` connects & `Task.WhenAny` wait loops, non-throwing `TcpWorkerExchangeResult` completions (`IsCleanPeerClose`), and source-generated `[LoggerMessage]` logging (`#if DEBUG`-gated hex traces).
@@ -444,3 +446,27 @@ Immutable data-transfer records representing parsed wire queries, headers, EDNS 
 - **Test Mode Enhancements**:
   - Arms a precision timer for `TestTimeout` in `StartAsync`, initiating clean application shutdown (`IHostApplicationLifetime.StopApplication()`) when timeout expires.
   - Recognizes `0.0.0.0` or `0.0.0.0.in-addr.arpa` queries in `ProcessQueryPacketAsync` as deterministic test sentinels, returning an immediate synthetic answer (`0.0.0.0` for `A`, `sentinel.shutdown.` for `PTR`) and calling `StopApplication()`.
+
+### Split Partial Files Reference
+Large classes (> ~1000 lines) are split into cohesive partial files without altering public contracts:
+- `Protocol/Dnssec/DnssecValidator.cs` (`.Logs.cs`, `.Chain.cs`, `.Negative.cs`)
+- `Protocol/Protocol/DnsWireProtocol.cs` (`.Parsing.cs`, `.RData.cs`, `.Writer.cs`) + `WireParseResult.cs`
+- `Services/Caching/DnsRecordCache.cs` (`.Priority.cs`, `.Maintenance.cs`)
+- `Services/Hosting/DnsServerHost.cs` (`.Udp.cs`, `.Tcp.cs`, `.QueryPipeline.cs`)
+- `Services/Hosting/DnsCacheScrubberService.cs` (`.Workers.cs`)
+- `Services/Logging/DnsServerLoggerProvider.cs` + `DnsLogConsoleFormatter.cs`
+- `Services/Resolution/DnsRecursiveResolver.cs` (`.Scraping.cs`, `.Chasing.cs`, `.Iterative.cs`)
+- `Services/Resolution/UpstreamServerHealthManager.cs` (`.Throttling.cs`)
+- `Services/Resolution/UpstreamTransportExecutor.cs` (`.Transport.cs`)
+- `Services/Transport/TcpServerWorker.cs` (`.Connection.cs`, `.KeepAlive.cs`)
+
+---
+
+## 12. `InfinityOfficialNetwork.Utilities.DnsServer.Networking`
+
+Mockable singleton transport layer abstracting all UDP/TCP listener and upstream client sockets so `InfinityOfficialNetwork.Utilities.DnsServer.Tests` executes full integration pipelines in-memory without binding OS ports:
+- `INetworkTransportFactory` (`SocketNetworkTransportFactory` in production, `FakeNetworkTransportFactory` in tests): `BindUdpListener`, `BindTcpListener`, `CreateUdpClient`, `ConnectTcpAsync`.
+- `IUdpListenerSocket`: async datagram receive/send over `ArrayPool<byte>` buffers returning `Networking.UdpReceiveResult`.
+- `ITcpListenerSocket`: async client accept returning `ITcpConnection`.
+- `ITcpConnection`: duplex `Stream` + `LocalEndPoint`/`RemoteEndPoint` + OS TCP keep-alive configuration (`SocketKeepAliveEnabled`).
+- `IUdpClientSocket`: ephemeral upstream UDP exchange socket.

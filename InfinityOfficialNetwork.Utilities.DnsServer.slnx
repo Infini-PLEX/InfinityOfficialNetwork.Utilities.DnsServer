@@ -1,4 +1,6 @@
 <Solution>
-  <Project Path="InfinityOfficialNetwork.Utilities.DnsServer.Tests/InfinityOfficialNetwork.Utilities.DnsServer.Tests.csproj" Id="e00063b6-b892-4cff-9e32-c8d2e6f5807c" />
+  <Project Path="InfinityOfficialNetwork.Utilities.DnsServer.Protocol/InfinityOfficialNetwork.Utilities.DnsServer.Protocol.csproj" />
+  <Project Path="InfinityOfficialNetwork.Utilities.DnsServer.Services/InfinityOfficialNetwork.Utilities.DnsServer.Services.csproj" />
   <Project Path="InfinityOfficialNetwork.Utilities.DnsServer/InfinityOfficialNetwork.Utilities.DnsServer.csproj" />
+  <Project Path="InfinityOfficialNetwork.Utilities.DnsServer.Tests/InfinityOfficialNetwork.Utilities.DnsServer.Tests.csproj" Id="e00063b6-b892-4cff-9e32-c8d2e6f5807c" />
 </Solution>

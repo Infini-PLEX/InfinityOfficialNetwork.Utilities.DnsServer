@@ -6,7 +6,7 @@ This document describes the complete structured logging system used across `Infi
 
 ## 1. Provider Configuration, ANSI Colors, & Log Levels
 
-Configured in `Program.Main` (`Program.cs`) and implemented in `Logging/DnsServerLoggerProvider.cs`:
+Configured in `Program.Main` (`InfinityOfficialNetwork.Utilities.DnsServer/Program.cs`) and implemented in `InfinityOfficialNetwork.Utilities.DnsServer.Services/Logging/DnsServerLoggerProvider.cs` and `DnsLogConsoleFormatter.cs`:
 
 - **Custom Scoped Non-Blocking Provider**: `DnsServerLoggerProvider` implements `ILoggerProvider` and `ISupportExternalScope`, decoupling packet and resolver threads from terminal/disk I/O via a bounded (`10,000` capacity, `BoundedChannelFullMode.DropWrite`) channel drained by a dedicated `DnsServerLoggerWorker` background thread with Windows QuickEdit suspension (`ENABLE_QUICK_EDIT_MODE` cleared) and resilient unified formatting/I/O exception handling.
 - **ANSI Colorized Console Output**:
@@ -79,20 +79,20 @@ All background, startup, accept-loop, telemetry, cache scrubbing, priority refre
 
 | InternalScope Value | Component | Additional Scope Keys | Logged Actions & Telemetry Data |
 |---|---|---|---|
-| `"Program.Main"` | `Program` | `Service=Program` | Startup banner (`BindHost`, `UdpPort`, `TcpPort`, `ResolutionMode`, `Upstream`, `RoutingRules`, `EnableIPv6`, `UpstreamTransport` (`UDP-500ms-TCP` \| `TCP-Only`), `MaxRetries`, `Dnssec`, `MaximizeNamespace`, `PriorityThreshold`, `PriorityRefetch`, `ScrapeRpmPerUpstream`, `ScrubberInterval`, `CacheStatsInterval`, `FallbackNegTtl`, DSO & dummy keep-alive, `Verbose`, `RequestLogging`, `TestMode`, `TestTimeout`, `LogFile`, `BuildMode`), clean host exit, and startup errors. |
+| `"Program.Main"` | `Program` | `Service=Program` | Startup banner (`BindHost`, `UdpPort`, `TcpPort`, `ResolutionMode`, `Upstream`, `RoutingRules`, `EnableIPv6`, `UpstreamTransport` (`UDP-TCP` \| `TCP-Only`), `MaxRetries`, `Dnssec`, `MaximizeNamespace`, `PriorityThreshold`, `PriorityRefetch`, `ScrapeRpmPerUpstream`, `ScrubberInterval`, `CacheStatsInterval`, `FallbackNegTtl`, `SocketKeepAlive`, `DsoProbe`, `Verbose`, `RequestLogging`, `TestMode`, `TestTimeout`, `LogFile`, `BuildMode`), clean host exit, and startup errors. |
 | `"DnsServerHost.Start"` | `DnsServerHost` | `Service=DnsServerHost`, `BindIp`, `UdpPort`, `TcpPort` | UDP/TCP socket bind steps, listener endpoints, and test timeout timer arming (`TestTimeout`). |
 | `"DnsServerHost.Stop"` | `DnsServerHost` | `Service=DnsServerHost`, `Phase=Shutdown` | Active background task count, socket close steps, and listener shutdown. |
 | `"RunUdpAcceptLoopAsync"` | `DnsServerHost` | `Transport=UDP` | Loop active/exit endpoints (`Debug`), unexpected loop crashes (`Error`), and `EnableRequestLogging`-gated invalid-source packet drops & `SocketException`s. |
 | `"RunTcpAcceptLoopAsync"` | `DnsServerHost` | `Transport=TCP` | Loop active/exit endpoints (`Debug`), unexpected loop crashes (`Error`), and `EnableRequestLogging`-gated invalid-source rejections, connection-cap rejections, & `SocketException`s. |
 | `"TestTimeout"` | `DnsServerHost` | `Timeout=<duration>` | Emitted when `--timeout` expires in test mode, triggering automatic clean host shutdown. |
 | `"TestSentinel"` | `DnsServerHost` | `SentinelQuery=<0.0.0.0\|0.0.0.0.in-addr.arpa>`, `Transport=<UDP\|TCP>` | Emitted when receiving a sentinel shutdown query in test mode, initiating clean host shutdown. |
-| `"DnsServerTelemetryService"` | `DnsServerTelemetryService` | `Component=DnsServerTelemetryService` | Unconditional 60-second single-line combined `Upstream Stats ({ServerCount} servers): {Summary}` (`Information`), plus periodic aggregate telemetry and per-worker snapshots (`Debug`). |
+| `"DnsServerTelemetryService"` | `DnsServerTelemetryService` | `Component=DnsServerTelemetryService` | Unconditional configurable-interval single-line combined `Upstream Stats ({ServerCount} servers): {Summary}` (`Information`), plus periodic aggregate telemetry (`SocketKeepAliveWorkers`, `KeepAliveProbes` sent/ok/fail) and per-worker snapshots (`Debug`). |
 | `"DnsCacheScrubberService"` | `DnsCacheScrubberService` | `Component=DnsCacheScrubberService` | Activation cadence (scrub/refetch/scrape RPM/max failures/stats/capacity), startup `PRIORITY_DOMAINS.txt` load/enqueue summaries, expired sweep counts, unconditional periodic `Cache Stats`, and disk persistence diagnostics. |
 | `"DnsCacheScrubber.PriorityRefresh"` | `DnsCacheScrubberService` | `PriorityDomain=<fqdn>`, `PriorityQType=<mnemonic>` | Proactive pre-expiry refresh triggers (`75%` elapsed or `10m` lead) and outcome diagnostics (suppressed when `EnableRequestLogging=false`). |
 | `"DnsCacheScrubber.DomainScrape"` | `DnsCacheScrubberService` | `ScrapeDomain=<fqdn>`, `ScrapeQClass=<mnemonic>`, `DnssecOk=<bool>` | Background zone scrape worker consumption, NSEC bitmap type enumeration, tail requeues, 10-failure deferrals, due deferral releases, and RPM-throttled per-type queries (suppressed when `EnableRequestLogging=false`). |
 | `"TcpServerWorker"` | `TcpServerWorker`, `UpstreamServerHealthManager` | `UpstreamWorker=<ip:port>` | TCP connect timing, OS keep-alive tuning, idle eviction, connection resets, TCP rejection flags, temporary/permanent TCP establishment bans (`Log_TcpEstablishmentTemporarilyDisabled`, `Log_TcpEstablishmentPermanentlyDisabled`), and adaptive keep-alive shrinking/recovery (suppressed when `EnableRequestLogging=false`). |
 | `"TcpServerWorker.Reader"` | `TcpServerWorker` | `UpstreamWorker=<ip:port>` | Clean peer FIN/EOF, frame parsing, and idle resets. |
-| `"TcpKeepAliveProbe"` | `TcpServerWorker` | `ProbeType=<RFC8490-DSO-KeepAlive\|DummyDnsQuery>` | DSO KeepAlive (`Log_DsoProbeTimedOut` on probe timeout) and dummy query probe transmissions and timeout responses. |
+| `"TcpKeepAliveProbe"` | `TcpServerWorker` | `ProbeType=<RFC8490-DSO-KeepAlive>` | RFC 8490 DSO keep-alive probe transmissions (`CountActiveRealInFlight() > 1` only), responses, and timeouts (`Log_DsoProbeTimedOut`). |
 
 ---
 

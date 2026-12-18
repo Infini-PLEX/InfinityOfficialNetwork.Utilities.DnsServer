@@ -12,6 +12,15 @@
 	</PropertyGroup>
 
 	<ItemGroup>
+		<InternalsVisibleTo Include="InfinityOfficialNetwork.Utilities.DnsServer.Tests" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\InfinityOfficialNetwork.Utilities.DnsServer.Protocol\InfinityOfficialNetwork.Utilities.DnsServer.Protocol.csproj" />
+		<ProjectReference Include="..\InfinityOfficialNetwork.Utilities.DnsServer.Services\InfinityOfficialNetwork.Utilities.DnsServer.Services.csproj" />
+	</ItemGroup>
+
+	<ItemGroup>
 		<PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.1" />
 	</ItemGroup>
 

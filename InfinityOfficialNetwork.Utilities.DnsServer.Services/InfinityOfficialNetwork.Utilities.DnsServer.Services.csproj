@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<Nullable>enable</Nullable>
+		<GenerateDocumentationFile>True</GenerateDocumentationFile>
+		<AnalysisLevel>latest</AnalysisLevel>
+		<OptimizationPreference>Speed</OptimizationPreference>
+		<RootNamespace>InfinityOfficialNetwork.Utilities.DnsServer</RootNamespace>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="InfinityOfficialNetwork.Utilities.DnsServer" />
+		<InternalsVisibleTo Include="InfinityOfficialNetwork.Utilities.DnsServer.Tests" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\InfinityOfficialNetwork.Utilities.DnsServer.Protocol\InfinityOfficialNetwork.Utilities.DnsServer.Protocol.csproj" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Microsoft.Extensions.Configuration.Abstractions" Version="11.0.1" />
+		<PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="11.0.1" />
+		<PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.1" />
+		<PackageReference Include="Microsoft.Extensions.Options" Version="11.0.1" />
+		<PackageReference Include="Microsoft.Extensions.Options.ConfigurationExtensions" Version="11.0.1" />
+	</ItemGroup>
+
+</Project>
