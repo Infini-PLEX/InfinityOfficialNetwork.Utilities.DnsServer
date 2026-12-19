@@ -25,6 +25,7 @@ internal sealed class FakeNetworkTransportFactory : INetworkTransportFactory
     public Func<IPEndPoint, SocketError?>? TcpConnectFaultInjector { get; set; }
     public Func<IPEndPoint, SocketError?>? UdpSendFaultInjector { get; set; }
     public bool CloseTcpAfterEachFrame { get; set; }
+    public bool MultiplexTcpFrames { get; set; }
     public bool LastTcpKeepAliveEnabled { get; private set; }
     public ConcurrentQueue<(IPEndPoint EndPoint, byte[] Query)> ObservedUdpQueries { get; } = new();
     public ConcurrentQueue<(IPEndPoint EndPoint, byte[] Query)> ObservedTcpQueries { get; } = new();
@@ -80,8 +81,10 @@ internal sealed class FakeNetworkTransportFactory : INetworkTransportFactory
     private async Task RunFakeTcpServerAsync(IPEndPoint remoteEndPoint, InMemoryDuplexStream serverStream)
     {
         using (serverStream)
+        using (var writeLock = new SemaphoreSlim(1, 1))
         {
             byte[] lenBuf = new byte[2];
+            var pendingTasks = new List<Task>();
             try
             {
                 while (true)
@@ -101,26 +104,70 @@ internal sealed class FakeNetworkTransportFactory : INetworkTransportFactory
                     Interlocked.Increment(ref TcpFramesReceived);
                     ObservedTcpQueries.Enqueue((remoteEndPoint, query));
 
-                    byte[]? reply = TcpHandler is not null
-                        ? await TcpHandler(remoteEndPoint, query, CancellationToken.None)
-                        : null;
-
-                    if (reply is null)
+                    if (!MultiplexTcpFrames)
                     {
-                        // Simulate clean EOF (server closed connection).
-                        break;
+                        byte[]? reply = TcpHandler is not null
+                            ? await TcpHandler(remoteEndPoint, query, CancellationToken.None)
+                            : null;
+
+                        if (reply is null)
+                        {
+                            // Simulate clean EOF (server closed connection).
+                            break;
+                        }
+
+                        byte[] framed = new byte[2 + reply.Length];
+                        BinaryPrimitives.WriteUInt16BigEndian(framed.AsSpan(0, 2), (ushort)reply.Length);
+                        reply.CopyTo(framed.AsSpan(2));
+                        await serverStream.WriteAsync(framed);
+                        await serverStream.FlushAsync();
+
+                        if (CloseTcpAfterEachFrame)
+                        {
+                            break;
+                        }
                     }
-
-                    byte[] framed = new byte[2 + reply.Length];
-                    BinaryPrimitives.WriteUInt16BigEndian(framed.AsSpan(0, 2), (ushort)reply.Length);
-                    reply.CopyTo(framed.AsSpan(2));
-                    await serverStream.WriteAsync(framed);
-                    await serverStream.FlushAsync();
-
-                    if (CloseTcpAfterEachFrame)
+                    else
                     {
-                        break;
+                        byte[] capturedQuery = query;
+                        pendingTasks.Add(Task.Run(async () =>
+                        {
+                            try
+                            {
+                                byte[]? reply = TcpHandler is not null
+                                    ? await TcpHandler(remoteEndPoint, capturedQuery, CancellationToken.None)
+                                    : null;
+                                if (reply is null)
+                                {
+                                    serverStream.CompleteOutbound();
+                                    return;
+                                }
+
+                                byte[] framed = new byte[2 + reply.Length];
+                                BinaryPrimitives.WriteUInt16BigEndian(framed.AsSpan(0, 2), (ushort)reply.Length);
+                                reply.CopyTo(framed.AsSpan(2));
+                                await writeLock.WaitAsync();
+                                try
+                                {
+                                    await serverStream.WriteAsync(framed);
+                                    await serverStream.FlushAsync();
+                                }
+                                finally
+                                {
+                                    writeLock.Release();
+                                }
+                            }
+                            catch
+                            {
+                                // Connection torn down.
+                            }
+                        }));
                     }
+                }
+
+                if (pendingTasks.Count > 0)
+                {
+                    await Task.WhenAll(pendingTasks);
                 }
             }
             catch (Exception)

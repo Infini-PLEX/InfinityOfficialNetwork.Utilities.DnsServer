@@ -30,6 +30,7 @@ internal sealed partial class DnssecValidator : IDnssecValidator
 {
     private readonly DnssecValidationOptions _options;
     private readonly ILogger<DnssecValidator> _logger;
+    private readonly IReadOnlyList<DsRecordData> _rootTrustAnchors;
 
     private readonly ConcurrentDictionary<string, ZoneTrustEntry> _zoneTrustCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Lazy<Task<ZoneTrustEntry>>> _inFlightZoneChecks = new(StringComparer.Ordinal);
@@ -40,9 +41,21 @@ internal sealed partial class DnssecValidator : IDnssecValidator
     /// <param name="options">Validation options providing clock-skew tolerance, iteration limits, and cache TTL bounds.</param>
     /// <param name="logger">Structured logger for chain-of-trust and cryptographic verification diagnostics.</param>
     public DnssecValidator(DnssecValidationOptions options, ILogger<DnssecValidator> logger)
+        : this(options, logger, DnssecTrustAnchors.RootDsAnchors)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new <see cref="DnssecValidator"/> with custom root zone <c>DS</c> trust anchors.
+    /// </summary>
+    /// <param name="options">Validation options providing clock-skew tolerance, iteration limits, and cache TTL bounds.</param>
+    /// <param name="logger">Structured logger for chain-of-trust and cryptographic verification diagnostics.</param>
+    /// <param name="rootTrustAnchors">Root <c>DS</c> trust anchors; defaults to <see cref="DnssecTrustAnchors.RootDsAnchors"/> when empty or <see langword="null"/>.</param>
+    internal DnssecValidator(DnssecValidationOptions options, ILogger<DnssecValidator> logger, IReadOnlyList<DsRecordData>? rootTrustAnchors)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _rootTrustAnchors = (rootTrustAnchors is { Count: > 0 }) ? rootTrustAnchors : DnssecTrustAnchors.RootDsAnchors;
     }
 
     /// <summary>

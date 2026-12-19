@@ -53,14 +53,14 @@ internal static class Ed25519Verifier
             return false;
         }
 
-        // Decode compressed points A and R; reject out-of-range coordinates or off-curve points.
-        if (!TryDecompressPoint(publicKey, out ExtPoint pointA))
+        // Decode compressed points A and R; reject out-of-range coordinates, off-curve points, and small-order torsion points.
+        if (!TryDecompressPoint(publicKey, out ExtPoint pointA) || IsSmallOrder(in pointA))
         {
             return false;
         }
 
         ReadOnlySpan<byte> rBytes = signature[..32];
-        if (!TryDecompressPoint(rBytes, out ExtPoint pointR))
+        if (!TryDecompressPoint(rBytes, out ExtPoint pointR) || IsSmallOrder(in pointR))
         {
             return false;
         }
@@ -89,8 +89,16 @@ internal static class Ed25519Verifier
         ExtPoint diff = AddPoints(lhs, NegatePoint(rhs));
         ExtPoint eightDiff = DoublePoint(DoublePoint(DoublePoint(diff)));
 
-        // Identity in extended coordinates has Z != 0, X == 0, and Y == Z (modulo P).
-        return !eightDiff.Z.IsZero && eightDiff.X.IsZero && Mod(eightDiff.Y - eightDiff.Z).IsZero;
+        return IsIdentityPoint(in eightDiff);
+    }
+
+    private static bool IsIdentityPoint(in ExtPoint p) =>
+        !p.Z.IsZero && Mod(p.X).IsZero && Mod(p.Y - p.Z).IsZero;
+
+    private static bool IsSmallOrder(in ExtPoint p)
+    {
+        ExtPoint eightP = DoublePoint(DoublePoint(DoublePoint(in p)));
+        return IsIdentityPoint(in eightP);
     }
 
     /// <summary>Constructs the RFC 8032 base point <c>B</c> from <c>By = 4/5 mod p</c>.</summary>

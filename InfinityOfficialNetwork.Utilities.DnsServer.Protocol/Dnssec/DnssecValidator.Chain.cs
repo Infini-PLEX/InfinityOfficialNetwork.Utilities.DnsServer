@@ -243,7 +243,7 @@ internal sealed partial class DnssecValidator
             foreach (DnsResourceRecord keyRr in keys)
             {
                 var keyData = (DnskeyRecordData)keyRr.ParsedData!;
-                foreach (DsRecordData anchor in DnssecTrustAnchors.RootDsAnchors)
+                foreach (DsRecordData anchor in _rootTrustAnchors)
                 {
                     if (DnssecCryptoVerifier.VerifyDsMatchesDnskey(".", keyData, keyRr.RawRData, anchor))
                     {

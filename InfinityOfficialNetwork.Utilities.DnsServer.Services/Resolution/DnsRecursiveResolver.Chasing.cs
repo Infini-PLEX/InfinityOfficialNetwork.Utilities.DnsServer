@@ -532,7 +532,7 @@ internal sealed partial class DnsRecursiveResolver
                 {
                     CacheValidNegativeSoa(
                         terminalTarget, qtype, qclass, dnssecOk, isNxDomain: true, zoneCut,
-                        acceptedResponse.Authorities, dnssecStatus, allowFallbackWithoutSoa: true);
+                        acceptedResponse.Authorities, dnssecStatus, allowFallbackWithoutSoa: false);
                 }
             }
 

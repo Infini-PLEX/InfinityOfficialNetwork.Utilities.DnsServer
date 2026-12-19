@@ -7,7 +7,7 @@ Complete API, architecture, and contract documentation covering every project, n
 - **`InfinityOfficialNetwork.Utilities.DnsServer.Protocol`** (class library): Zero-dependency DNS wire codec, models, RDATA records, `DnsNameUtil`, DNSSEC crypto/validator (`DnssecValidationOptions`), and `TcpWorkerExchangeStatus`.
 - **`InfinityOfficialNetwork.Utilities.DnsServer.Services`** (class library): Configuration options/validation, mockable `Networking/` socket abstractions, logging/formatting, caching, TCP pool/workers, conditional routing, anomaly modeler, health manager, rate model, resolver, hosted services, and `DnsServerServiceCollectionExtensions`.
 - **`InfinityOfficialNetwork.Utilities.DnsServer`** (NativeAOT console Exe host, `PublishAot=True`): `Program.cs`, `DnsCliParser.cs`, `appsettings.json`, and `Properties/PublishProfiles/`.
-- **`InfinityOfficialNetwork.Utilities.DnsServer.Tests`** (MSTest 3.6 project): Unit tests across every component and integration tests using `FakeNetworkTransportFactory` and `InMemoryDuplexStream` (zero real OS socket bindings).
+- **`InfinityOfficialNetwork.Utilities.DnsServer.Tests`** (MSTest 3.6 project): 130 comprehensive unit and integration tests across 16 test suites covering every component and protocol/network edge case via `FakeNetworkTransportFactory` and `InMemoryDuplexStream` (zero real OS socket bindings; documented across `docs/TESTS-1.md` through `docs/TESTS-6.md`).
 
 ---
 

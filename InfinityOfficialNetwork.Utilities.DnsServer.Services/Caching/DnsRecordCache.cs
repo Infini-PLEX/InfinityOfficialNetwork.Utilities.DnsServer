@@ -88,7 +88,7 @@ internal sealed partial class DnsRecordCache : IDnsRecordCache
             })
             : Channel.CreateBounded<DomainScrapeTarget>(new BoundedChannelOptions(queueCapacity)
             {
-                FullMode = BoundedChannelFullMode.DropWrite,
+                FullMode = BoundedChannelFullMode.Wait,
                 SingleReader = false,
                 SingleWriter = false
             });
